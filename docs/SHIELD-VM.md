@@ -343,7 +343,10 @@ falls back. The subset:
   both unlabeled and to a label on an enclosing loop, `switch`, or block. A
   `finally` runs on normal completion, a `throw`, and a `return` that leaves the
   try, with its completion record replayed by `END_FINALLY`; a `return` in the
-  `finally` overrides the pending one. A lexical
+  `finally` overrides the pending one. A `for`/`of` iterator is a handler on the
+  runtime handler stack, so a `return` that leaves a `try`/`finally` while the
+  iterator is open runs the finally and closes the iterator in handler-stack
+  order (a finally inside the loop first, one outside it after). A lexical
   block pushes a runtime scope (`ENTER_SCOPE`/`EXIT_SCOPE`); a block with no
   lexical declaration is elided. A `break` or `continue` that jumps out of blocks
   emits the `EXIT_SCOPE`s it skips, so the scope chain is at the depth its
@@ -395,16 +398,20 @@ falls back. The subset:
   resumes with the value `next` was given, and spread, `for`/`of`, and manual
   `next`/`return` all consume it (a `for`/`of` break calls the generator's
   `return`). `yield*` delegates to another iterator, forwarding its values and
-  return. The body may use `try`, `for`/`of`, or `for`/`in` when no `yield` or
-  `await` runs inside it: the handler then pushes and pops within one resume, like
-  an ordinary function. One with a `yield` or `await` inside would keep a handler
-  on the frame across a suspension, which is not ported, so it declines.
+  return. The body may use `try`, `for`/`of`, or `for`/`in`, including with a
+  `yield` inside: the frame persists across the yield, so its handler stack
+  survives intact. A consumer `return()` at a suspension runs the pending
+  `finally` (which may itself yield) and closes an open for-of iterator through
+  the handler unwind before the generator completes, and a `throw()` routes to a
+  catch or finally. An iterator close that throws ends the generator.
 - Async generators: an `async function*` runs on the runtime's async-generator
   driver. Calling it returns an async iterator whose `next`/`throw`/`return`
   return promises of `{ value, done }`, queued so they settle in order. The body
   may both `await` and `yield`; an awaited rejection propagates out of the
   pending `next`. `yield*` in an async generator and a consumer `for await` are
-  not ported, and the same `try`/`for`/`of`/`for`/`in` restriction applies.
+  not ported, and a `try`, `for`/`of`, or `for`/`in` whose handler is live across
+  an `await` or `yield` still declines, since its return and throw would settle a
+  promise through an async close that is not ported.
 
 Falls back (declines, so the literal and name passes run instead):
 
@@ -422,9 +429,10 @@ Falls back (declines, so the literal and name passes run instead):
   static object-property key, and the empty string in a bare position, the way a
   function does. An anonymous class under a computed key or as a default value
   declines when the chunk observes a name, since the name is set at run time. An
-  async or generator method whose own body
-  holds a handler across a `yield` declines the same way a standalone generator
-  does. Native
+  async generator method whose own body
+  holds a handler across a suspension declines the same way a standalone async
+  generator does; a sync generator method with a handler across a `yield`
+  compiles. Native
   static imports and reexports work, and a local `export const`, an
   `export { a as b }` list, `export default`, and a declaration-form
   `export function`/`export class` compile through the hybrid
@@ -440,15 +448,17 @@ Falls back (declines, so the literal and name passes run instead):
   runs first, through `ABRUPT_JUMP`. A labeled `break`/`continue` compiles the
   same way when it crosses a finally without also crossing a `for`/`of`; a labeled
   jump across a bare catch, or one that also crosses a `for`/`of`, still declines.
-  Still declining: a `return` that leaves a `try` while a `for`/`of` iterator is
-  still open; a `switch` case that declares a lexical binding; and a labeled jump
-  that would close more than one `for`/`of` iterator at once. A `return` that
-  leaves more than one open `for`/`of` compiles: each iterator is closed innermost
-  first, and a `return()` that throws propagates while the outer iterators still
-  close.
-- A generator whose own `try`, `for`/`of`, or `for`/`in` can suspend inside it,
-  where a `yield` or `await` under the handler would need it to survive the
-  suspension; `yield*` inside an async generator; and a `for await` loop.
+  A `return` that leaves a `try`/`finally` while a `for`/`of` iterator is still
+  open compiles: the iterator is a handler on the runtime stack, so the finally
+  runs and the iterator closes in stack order. Still declining: a `switch` case
+  that declares a lexical binding; and a labeled jump that would close more than
+  one `for`/`of` iterator at once. A `return` that leaves more than one open
+  `for`/`of` compiles: each iterator is closed innermost first, and a `return()`
+  that throws propagates while the outer iterators still close.
+- An async generator whose own `try`, `for`/`of`, or `for`/`in` can suspend
+  inside it on an `await` or `yield`, where the async return or throw would settle
+  a promise through an async close; `yield*` inside an async generator; and a
+  `for await` loop. A sync generator with such a handler now compiles.
 - A `for (let ...)` whose update makes a closure. A test or body closure compiles:
   each iteration opens a fresh scope, the loop bindings are copied in, the test
   and body run there so a closure captures that iteration's value, any mutation is
