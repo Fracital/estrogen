@@ -152,6 +152,27 @@ encrypted pool. Every local binding name is gone, because locals compile to slot
 indices. So a VM chunk carries no plaintext from the canary list, which the
 obfuscator's output scan checks the same way it checks every other chunk.
 
+### Compressing a large program
+
+The encrypted pool entry is incompressible to a web server's transport gzip, so
+a large program otherwise pays its full base64 size on the wire. For a program
+over 1024 bytes, `emit_chunk` compresses the JSON with a small LZSS codec
+(`vm/compress.rs`) before the pool encrypts it, and the chunk decompresses after
+it decrypts. The codec is a 4096-byte window, matches of 3 to 18 bytes, and one
+flag bit per token for a literal byte or a two-byte back reference, after a
+leading unsigned LEB128 length. The pool carries the compressed bytes raw, not
+re-encoded to text, through a bytes-returning decoder (`Pool::emit_decoder_bytes`
+and `PoolBuilder::push_bytes`), and the chunk's program argument becomes
+`JSON.parse(<td>.decode(<d>(<pool>(0))))`, where `<d>` is the emitted
+decompressor and `<td>` a `TextDecoder`.
+
+The decision is per chunk and automatic: compression runs only when the saved
+base64 beats the bytes the decompressor adds, so a chunk that does not win is
+byte-identical to the uncompressed form and ships no decompressor. On the real
+197 KB ruffle program the chunk dropped from 296 KB to 129 KB (a 56% cut). A
+Huffman layer would approach gzip but needs a larger decoder, so it is left as a
+later option.
+
 The runtime execution core ships mangled and minified. `vm/runtime.js` is the
 maintainable source, with comments and Prettier formatting (tabs, single quotes).
 `vm/mod.rs` `mangle_minify` parses it with OXC, renames every binding in it with

@@ -1441,6 +1441,68 @@ fn import_namespace(module_src: &str, observe: &str, tag: &str) -> (String, Stri
     (stdout, stderr)
 }
 
+/// The signature of the emitted LZSS decompressor's opening, used to tell a
+/// compressed chunk from an uncompressed one.
+const DECOMPRESSOR_MARK: &str = "var s=0,h=0,n=0,b;do{";
+
+#[test]
+fn a_large_program_compresses_and_runs_identically() {
+    // A program big enough to clear the size gate takes the compressed path: its
+    // output carries the decompressor, and it must still run to the same value
+    // as the source, proving the chunk decompresses its program correctly.
+    let mut source = String::new();
+    for i in 0..600 {
+        source.push_str(&format!(
+            "function f{i}(a,b){{let s=0;for(let k=0;k<b;k++)s+=a*k+{i};return s}}\n"
+        ));
+    }
+    source.push_str("export const total = f0(2,3)+f250(4,5)+f599(1,7);\n");
+
+    let output = try_compile_chunk(
+        &source,
+        &Options {
+            seed: Some(b"vm-compress".to_vec()),
+            ..Options::default()
+        },
+    )
+    .expect("VM compile failed")
+    .expect("VM declined a large export module");
+    assert!(
+        output.contains(DECOMPRESSOR_MARK),
+        "a large program should have compressed"
+    );
+
+    if !node_available("a_large_program_compresses_and_runs_identically") {
+        return;
+    }
+    let native = import_namespace(&source, "[m.total]", "compress-native");
+    let vm = import_namespace(&output, "[m.total]", "compress-vm");
+    assert_eq!(
+        native.0, vm.0,
+        "compressed program ran differently\n{}",
+        vm.1
+    );
+}
+
+#[test]
+fn a_small_program_is_not_compressed() {
+    // A tiny program stays under the gate: it ships no decompressor, so a small
+    // chunk never pays for compression.
+    let output = try_compile_chunk(
+        "export const x = 1 + 2;",
+        &Options {
+            seed: Some(b"vm-compress".to_vec()),
+            ..Options::default()
+        },
+    )
+    .expect("VM compile failed")
+    .expect("VM declined a small module");
+    assert!(
+        !output.contains(DECOMPRESSOR_MARK),
+        "a small program should not have compressed: {output}"
+    );
+}
+
 #[test]
 fn static_imports_use_native_linking_and_vm_bytecode() {
     if !node_available("static_imports_use_native_linking_and_vm_bytecode") {

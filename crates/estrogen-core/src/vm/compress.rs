@@ -169,7 +169,12 @@ mod tests {
 
     fn round_trip(input: &[u8]) {
         let c = compress(input);
-        assert_eq!(decompress(&c), input, "round trip failed for {} bytes", input.len());
+        assert_eq!(
+            decompress(&c),
+            input,
+            "round trip failed for {} bytes",
+            input.len()
+        );
     }
 
     #[test]
@@ -212,7 +217,9 @@ mod tests {
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut v = Vec::new();
         for _ in 0..20_000 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             v.push((state >> 33) as u8);
         }
         round_trip(&v);

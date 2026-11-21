@@ -432,7 +432,7 @@ const NONCE_LEN: usize = 12;
 /// carries is this many characters, so the compression gate compares it for the
 /// compressed and uncompressed program.
 fn b64_len(n: usize) -> usize {
-    (n + 2) / 3 * 4
+    n.div_ceil(3) * 4
 }
 
 /// The LZSS decompressor, emitted into a chunk only when its program is
