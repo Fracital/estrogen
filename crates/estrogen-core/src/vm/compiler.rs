@@ -1234,8 +1234,16 @@ impl Compiler {
         // or await inside it never suspends while its handler is live, so it
         // pushes and pops within one resume like an ordinary function and
         // compiles; one that can suspend inside declines.
-        if self.fns.last().expect("frame").is_generator && try_statement_suspends(stmt) {
-            return Err(Unsupported("try in a generator"));
+        // A sync generator's frame persists across a yield, so a try whose
+        // handler is live across the yield resumes with its handler stack intact:
+        // the consumer's return runs the pending finally through doReturn and its
+        // throw routes through the handler unwind. An async generator also
+        // suspends on await and its return/throw settle a promise through an
+        // async close that is not ported, so it still declines when it can
+        // suspend while the handler is live.
+        let frame = self.fns.last().expect("frame");
+        if frame.is_generator && frame.is_async && try_statement_suspends(stmt) {
+            return Err(Unsupported("try in an async generator"));
         }
         let catch = stmt.handler.as_ref();
         let finalizer = stmt.finalizer.as_ref();
@@ -1569,8 +1577,13 @@ impl Compiler {
         // Not ported. The handler is live only while the body runs, so a body
         // with no yield or await inside never suspends under it and compiles like
         // an ordinary function's loop; a body that can suspend declines.
-        if self.fns.last().expect("frame").is_generator && statement_suspends(body) {
-            return Err(Unsupported("for-of or for-in in a generator"));
+        // A sync generator closes an open for-of iterator through the handler
+        // unwind on a consumer return or throw, so a for-of whose iterator is
+        // live across a yield compiles. An async generator's await close is not
+        // ported, so it still declines when its body can suspend.
+        let gen_frame = self.fns.last().expect("frame");
+        if gen_frame.is_generator && gen_frame.is_async && statement_suspends(body) {
+            return Err(Unsupported("for-of or for-in in an async generator"));
         }
         // The loop head is either a fresh binding declaration or an existing
         // assignment target. `for (let x of it)` declares a per-iteration

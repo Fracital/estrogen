@@ -221,18 +221,20 @@ mod tests {
 
     #[test]
     fn a_chunk_off_the_vm_subset_falls_back_with_a_map() {
-        // A generator whose body uses try is outside the VM subset (it would hold
-        // a handler across a yield), so the whole chunk takes the literal
+        // An async generator whose body holds a handler across a suspension is
+        // outside the VM subset (its return/throw would settle a promise through
+        // an async close that is not ported), so the whole chunk takes the literal
         // edit-and-splice path instead of compiling to bytecode. That path keeps
         // an edit list, so the private debug map is written. (Imports and local
-        // exports on their own now compile through the VM wrapper.)
+        // exports on their own now compile through the VM wrapper, and a sync
+        // generator with a try now compiles too.)
         let opts = Options {
             seed: Some(b"vm".to_vec()),
             minify: false,
             ..Options::default()
         };
         let out = obfuscate_js(
-            "export const s = 'hello world'; function* g() { try { yield s; } finally {} }",
+            "export const s = 'hello world'; async function* g() { try { yield s; } finally {} }",
             &opts,
         )
         .unwrap();

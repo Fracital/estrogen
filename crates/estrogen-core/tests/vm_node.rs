@@ -878,19 +878,20 @@ fn unsupported_constructs_decline() {
     let unsupported = [
         "var z = 1; z",
         "import x from './y.js'; x",
-        // an async or generator method's body still declines when it would hold a
-        // handler across a yield, the same limit a standalone generator has
-        "class C { *g() { try { yield 1; } finally {} } }",
+        // an async generator method still declines when it would hold a handler
+        // across a suspension (its async return/throw close is not ported); a sync
+        // generator method with a try or for-of now compiles.
+        "class C { async *g() { try { await 1; } finally {} } }",
         "class C { async *g() { for (const x of [1]) yield x; } }",
         // an anonymous class under a computed key, or as a default value, names
         // itself after the key/binding at run time; this path cannot name it, so
         // an observed name still declines rather than ship the empty string
         "const k = 'C'; const object = { [k]: class {} }; object.C.name",
         "function f(C = class {}) { return C.name; } f()",
-        // a generator (sync or async) declines when its own frame would hold a
-        // handler across a yield (try, for-of, for-in)
-        "function* g() { try { yield 1; } finally {} }",
-        "function* g() { for (const x of [1, 2]) yield x; }",
+        // an async generator declines when its own frame would hold a handler
+        // across a suspension (try, for-of, for-in); a sync generator with these
+        // now compiles, since its consumer return/throw runs the finally and
+        // closes the iterator through the handler unwind
         "async function* g() { try { yield 1; } finally {} }",
         // an await inside a generator's try or for-of body is a suspension while
         // the handler is live too, so it declines the same as a yield does
@@ -1157,6 +1158,61 @@ fn vm_return_across_nested_iterators_matches_native() {
         assert_eq!(
             vm_out, native_out,
             "nested-iterator return behavior changed: {source}"
+        );
+    }
+}
+
+/// A sync generator whose `try` or `for-of` holds a handler across a `yield`
+/// resumes with its handler stack intact: a consumer `return()` runs the pending
+/// finally and closes an open for-of iterator through the handler unwind, a
+/// `throw()` routes to a catch or finally, a finally may itself yield during a
+/// return, and normal iteration is unchanged. Each case drives the generator and
+/// its observed values, side-effect log, and errors are compared to native.
+#[test]
+fn vm_generator_handlers_across_yield_match_native() {
+    if !node_available("vm_generator_handlers_across_yield_match_native") {
+        return;
+    }
+    let cases = [
+        // return() at a yield inside try/finally runs the finally, then completes.
+        "const log=[]; function* g(){ try { log.push('t'); yield 1; log.push('after'); } finally { log.push('f'); } } const it=g(); const a=it.next(); const b=it.return(99); globalThis.__r=[a,b,log];",
+        // throw() is caught by the generator's own catch, which then yields.
+        "const log=[]; function* g(){ try { yield 1; } catch(e){ log.push('caught:'+e); yield 2; } } const it=g(); it.next(); const r=it.throw('boom'); globalThis.__r=[r,log];",
+        // throw() runs the finally, then the error propagates out of throw().
+        "const log=[]; function* g(){ try { yield 1; } finally { log.push('f'); } } const it=g(); it.next(); let e=null; try { it.throw('boom'); } catch(x){ e=x; } globalThis.__r=[e,log];",
+        // return() while a for-of is suspended closes the iterable's iterator.
+        "const log=[]; const iterable={ [Symbol.iterator](){ let i=0; return { next(){ return i<3?{value:i++,done:false}:{value:undefined,done:true}; }, return(){ log.push('close'); return {done:true}; } }; } }; function* g(){ for (const x of iterable) yield x; } const it=g(); it.next(); it.next(); const r=it.return(7); globalThis.__r=[r,log];",
+        // a finally that yields during a return(): it yields, then completes.
+        "function* g(){ try { yield 1; } finally { yield 2; } } const it=g(); const a=it.next(); const b=it.return(9); const c=it.next(); globalThis.__r=[a,b,c];",
+        // normal iteration of a for-of that yields is unchanged.
+        "globalThis.__r=[...(function*(){ for (const x of [10,20,30]) yield x*2; })()];",
+        // nested try/finally: return() runs the inner finally then the outer one.
+        "const log=[]; function* g(){ try { try { yield 1; } finally { log.push('in'); } } finally { log.push('out'); } } const it=g(); it.next(); it.return(5); globalThis.__r=[log];",
+        // the iterable's return() throws during the generator return(): the throw
+        // wins and the generator is left done.
+        "const log=[]; const iterable={ [Symbol.iterator](){ let i=0; return { next(){ return {value:i++,done:false}; }, return(){ log.push('c'); throw new Error('boom'); } }; } }; function* g(){ for (const x of iterable) yield x; } const it=g(); it.next(); let e=null; try { it.return(1); } catch(x){ e=x.message; } const after=it.next(); globalThis.__r=[e,log,after];",
+    ];
+    for (i, source) in cases.iter().enumerate() {
+        let full = format!("import 'data:text/javascript,';\n{source}");
+        let output = try_compile_chunk(
+            &full,
+            &Options {
+                seed: Some(b"vm-gen-handlers".to_vec()),
+                ..Options::default()
+            },
+        )
+        .expect("VM compile")
+        .unwrap_or_else(|| panic!("VM declined a sync generator with a handler: {source}"));
+        assert!(output.contains("JSON.parse("), "not VM bytecode: {source}");
+        let native = format!("{full}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let vm = format!("{output}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let (ok_native, native_out, native_err) = run_node(&native, &format!("gen-native-{i}"));
+        assert!(ok_native, "native generator case failed: {native_err}");
+        let (ok_vm, vm_out, vm_err) = run_node(&vm, &format!("gen-vm-{i}"));
+        assert!(ok_vm, "VM generator case failed: {vm_err}");
+        assert_eq!(
+            vm_out, native_out,
+            "generator handler-across-yield behavior changed: {source}"
         );
     }
 }

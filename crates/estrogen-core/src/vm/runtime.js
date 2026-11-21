@@ -1877,8 +1877,23 @@
 					return runStep();
 				}
 				if (mode === 'return') {
+					// A return at a suspension runs the frame's pending finally
+					// blocks and closes any open for-of iterator before the
+					// generator completes. doReturn unwinds the handler stack: it
+					// returns a signal when nothing is pending, or jumps into a
+					// finally (which may itself yield) and returns null, so the
+					// frame is stepped until it settles. An iterator close that
+					// throws ends the generator and propagates.
+					let sig;
+					try {
+						sig = doReturn(frame, value);
+					} catch (error) {
+						done = true;
+						throw error;
+					}
+					if (!sig) return runStep();
 					done = true;
-					return { value: value, done: true };
+					return { value: sig.value, done: true };
 				}
 				return resumeFrame(value, mode);
 			}
