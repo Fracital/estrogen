@@ -1042,6 +1042,47 @@ fn a_declaration_form_export_marks_the_chunk_a_module() {
 }
 
 #[test]
+fn a_reexport_whose_public_name_equals_an_import_local_does_not_redeclare() {
+    // `import { D as t }` binds the local `t`; `export { m as t }` re-exports the
+    // public name `t`. Re-exposing it as `export const t` would redeclare the
+    // import and fail to parse. The export tail must take the specifier form for
+    // a name an import already binds.
+    let opts = Options {
+        seed: Some(b"vm-import-export-clash".to_vec()),
+        ..Options::default()
+    };
+    let src = "import { D as t } from \"./dep.mjs\"; const m = t + 1; export { m as t, m as n };";
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+    // The colliding name takes the specifier form, never a const that redeclares.
+    assert!(
+        !out.contains("export const t"),
+        "a const binding redeclares the import: {out}"
+    );
+
+    if !node_available("a_reexport_whose_public_name_equals_an_import_local_does_not_redeclare") {
+        return;
+    }
+    // node --check runs the early-error pass that catches the redeclaration.
+    let mut path = std::env::temp_dir();
+    path.push(format!("estrogen-vm-clash-{}.mjs", std::process::id()));
+    std::fs::write(&path, &out).expect("write temp");
+    let out_node = Command::new("node")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .expect("run node");
+    std::fs::remove_file(&path).ok();
+    assert!(
+        out_node.status.success(),
+        "obfuscated output did not parse: {}",
+        String::from_utf8_lossy(&out_node.stderr)
+    );
+}
+
+#[test]
 fn class_chunks_require_known_module_scope() {
     let opts = Options {
         seed: Some(b"vm-class-module".to_vec()),

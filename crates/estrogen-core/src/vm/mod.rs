@@ -433,9 +433,12 @@ fn emit_chunk(
         // the run above; re-export them so a consumer links to them. A plain
         // identifier name re-exports as a const binding, which also makes the
         // name readable in the module (as `export const` does). `default`, a
-        // reserved word, or a string export name cannot be a const binding, so
-        // each binds a fresh local and re-exports through a specifier, and
-        // `default` through `export default`. The value is settled by here.
+        // reserved word, a string export name, or a name an import already binds
+        // (a public name equal to an import local, as in `import { D as t }` with
+        // `export { m as t }`) cannot be a const binding, since the const would
+        // redeclare it, so each binds a fresh local and re-exports through a
+        // specifier, and `default` through `export default`. The value is settled
+        // by here.
         let mut const_bindings = Vec::new();
         let mut spec_decls = Vec::new();
         let mut spec_exports = Vec::new();
@@ -444,7 +447,10 @@ fn emit_chunk(
             let literal = serde_json::to_string(name).expect("export name JSON");
             if name == "default" {
                 default_literal = Some(literal);
-            } else if is_plain_identifier_name(name) && !is_reserved_word(name) {
+            } else if is_plain_identifier_name(name)
+                && !is_reserved_word(name)
+                && !imports.bindings.iter().any(|b| b == name)
+            {
                 const_bindings.push(format!("{name}={exports_name}[{literal}]"));
             } else {
                 let tmp = fresh(&format!("{exports_name}x{i}"), source, &pool_name);
