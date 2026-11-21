@@ -31,9 +31,7 @@ estrogen is written in Rust on [OXC](https://oxc.rs) and published to npm as
 [`@sysce/estrogen`](https://www.npmjs.com/package/@sysce/estrogen). The binary is
 `estrogen`.
 
-estrogen transforms a shipped build into something more fun to read, for
-crawlers, scrapers and the casual copy/paste. The engine is an obfuscator, not
-encryption: a decoder key ships in each file, so lean on TLS for transport.
+estrogen transforms a shipped build into something more fun to read for crawlers.
 
 Try it in your browser at [estro.help](https://estro.help): the real engine
 compiled to WebAssembly, running locally on what you paste. Nothing is uploaded.
