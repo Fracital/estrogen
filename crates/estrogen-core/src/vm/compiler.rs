@@ -626,11 +626,22 @@ impl Compiler {
                             MethodDefinitionKind::Set => "set",
                             MethodDefinitionKind::Constructor => unreachable!(),
                         };
+                        // A private method or accessor is keyed by its `#name` in
+                        // the class private env and brand-checked, not installed as
+                        // a prototype property. A get and set that share one name
+                        // reuse one env entry.
+                        let private = if let PropertyKey::PrivateIdentifier(id) = &method.key {
+                            Some(format!("#{}", id.name))
+                        } else {
+                            None
+                        };
                         // A computed key is evaluated at class definition and read
                         // from the keys array by index. A computed getter or setter
                         // key works the same way; the runtime installs the accessor
                         // under the evaluated key, including a symbol key.
-                        let (key, ckey) = if method.computed {
+                        let (key, ckey) = if private.is_some() {
+                            (serde_json::Value::Null, None)
+                        } else if method.computed {
                             let ke = method
                                 .key
                                 .as_expression()
@@ -664,6 +675,12 @@ impl Compiler {
                         if let Some(idx) = ckey {
                             entry["ckey"] = json!(idx);
                         }
+                        if let Some(pn) = private {
+                            if !priv_names.contains(&pn) {
+                                priv_names.push(pn.clone());
+                            }
+                            entry["priv"] = json!(pn);
+                        }
                         methods.push(entry);
                     }
                 }
@@ -671,22 +688,22 @@ impl Compiler {
                     if !field.decorators.is_empty() {
                         return Err(Unsupported("decorated class field"));
                     }
-                    // A private instance field lives in the class's per-field
-                    // WeakMap, not as a string property. Private static fields are
-                    // not ported.
+                    // A private field lives in the class's per-name WeakMap, not
+                    // as a string property. An instance field is keyed by the
+                    // instance; a static field is keyed by the class object.
                     if let PropertyKey::PrivateIdentifier(id) = &field.key {
-                        if field.r#static {
-                            return Err(Unsupported("private static field"));
-                        }
                         let pn = format!("#{}", id.name);
                         let initializer = match &field.value {
                             Some(value) => Some(self.compile_field_initializer(value, &pn)?),
                             None => None,
                         };
                         priv_names.push(pn.clone());
-                        fields.push(
-                            json!({"key": null, "static": false, "priv": pn, "fn": initializer}),
-                        );
+                        fields.push(json!({
+                            "key": null,
+                            "static": field.r#static,
+                            "priv": pn,
+                            "fn": initializer,
+                        }));
                         continue;
                     }
                     let (key, ckey, init_name) = if field.computed {
@@ -2361,8 +2378,23 @@ impl Compiler {
                 self.emit1("LOAD_SLOT", pack_addr(0, t_v));
                 self.emit0("SET_PROP_DYN");
             }
-            MemberExpression::PrivateFieldExpression(_) => {
-                return Err(Unsupported("private field assignment"))
+            MemberExpression::PrivateFieldExpression(m) => {
+                // `obj.#x <op>= rhs`: read through the private env, combine, write
+                // back. The receiver runs once and the brand check happens on
+                // both the read and the write.
+                let t_o = self.declare_temp();
+                let t_v = self.declare_temp();
+                let i = self.consts.add_str(format!("#{}", m.field.name).as_str());
+                self.compile_expr(&m.object)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_o));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                self.emit1("GET_PRIVATE", i as i64);
+                self.compile_expr(rhs)?;
+                self.emit0(bin);
+                self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                self.emit1("SET_PRIVATE", i as i64);
             }
         }
         Ok(())
@@ -2422,8 +2454,25 @@ impl Compiler {
                 self.patch_here(keep);
                 self.patch_here(to_end);
             }
-            MemberExpression::PrivateFieldExpression(_) => {
-                return Err(Unsupported("private field assignment"))
+            MemberExpression::PrivateFieldExpression(m) => {
+                // `obj.#x &&= rhs` and the other logical compounds: read through
+                // the private env, assign only when the short-circuit fails.
+                let t_o = self.declare_temp();
+                let i = self.consts.add_str(format!("#{}", m.field.name).as_str());
+                self.compile_expr(&m.object)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_o));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                self.emit1("GET_PRIVATE", i as i64);
+                let keep = self.emit_jump(keep_jump);
+                let t_v = self.declare_temp();
+                self.compile_expr(rhs)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                self.emit1("SET_PRIVATE", i as i64);
+                let to_end = self.emit_jump("JMP");
+                self.patch_here(keep);
+                self.patch_here(to_end);
             }
         }
         Ok(())
@@ -2654,8 +2703,39 @@ impl Compiler {
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
                 }
             }
-            MemberExpression::PrivateFieldExpression(_) => {
-                return Err(Unsupported("private field update"))
+            MemberExpression::PrivateFieldExpression(m) => {
+                // `obj.#x++` / `++obj.#x`: coerce the current value to a number,
+                // write the incremented value, and leave the pre- or post-value.
+                let t_o = self.declare_temp();
+                let i = self.consts.add_str(format!("#{}", m.field.name).as_str());
+                self.compile_expr(&m.object)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_o));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                self.emit1("GET_PRIVATE", i as i64);
+                self.emit0("POS");
+                let old = self.consts.add_num(delta);
+                if prefix {
+                    self.emit1("PUSH_CONST", old as i64);
+                    self.emit0("ADD");
+                    let t_v = self.declare_temp();
+                    self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                    self.emit1("SET_PRIVATE", i as i64);
+                } else {
+                    let t_old = self.declare_temp();
+                    self.emit1("INIT_SLOT", pack_addr(0, t_old));
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_old));
+                    self.emit1("PUSH_CONST", old as i64);
+                    self.emit0("ADD");
+                    let t_v = self.declare_temp();
+                    self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_o));
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                    self.emit1("SET_PRIVATE", i as i64);
+                    self.emit0("POP");
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_old));
+                }
             }
         }
         Ok(())
@@ -3271,8 +3351,13 @@ impl Compiler {
                         self.emit1("LOAD_SLOT", pack_addr(0, tmp));
                         self.emit0("SET_PROP_DYN");
                     }
-                    MemberExpression::PrivateFieldExpression(_) => {
-                        return Err(Unsupported("private field assignment"));
+                    MemberExpression::PrivateFieldExpression(m) => {
+                        // `[this.#x] = arr` and `({ a: this.#x } = o)`: store the
+                        // destructured value through the private env brand check.
+                        self.compile_expr(&m.object)?;
+                        self.emit1("LOAD_SLOT", pack_addr(0, tmp));
+                        let i = self.consts.add_str(format!("#{}", m.field.name).as_str());
+                        self.emit1("SET_PRIVATE", i as i64);
                     }
                 }
                 self.emit0("POP");

@@ -518,12 +518,23 @@
 		const obj = s.pop();
 		const pn = consts[arg];
 		const e = frame.privs && frame.privs[pn];
-		if (!e || obj === null || typeof obj !== 'object' || !e.map.has(obj))
+		// `map.has` is the brand check: it is false for a primitive or an object
+		// whose class did not declare the name, and true for a branded instance
+		// or the class itself (a static member brands the class, a function).
+		if (!e || !e.map.has(obj))
 			throw new TypeError(
 				'Cannot read private member ' +
 					pn +
 					' from an object whose class did not declare it',
 			);
+		if (e.kind === 'accessor') {
+			if (!e.get)
+				throw new TypeError(
+					'Cannot read private member ' + pn + ' which has no getter',
+				);
+			s.push(e.get.call(obj));
+			return;
+		}
 		s.push(e.map.get(obj));
 	};
 	HANDLERS[OP_SET_PRIVATE] = (frame, arg, consts) => {
@@ -532,13 +543,25 @@
 		const obj = s.pop();
 		const pn = consts[arg];
 		const e = frame.privs && frame.privs[pn];
-		if (!e || obj === null || typeof obj !== 'object' || !e.map.has(obj))
+		if (!e || !e.map.has(obj))
 			throw new TypeError(
 				'Cannot write private member ' +
 					pn +
 					' to an object whose class did not declare it',
 			);
-		e.map.set(obj, v);
+		if (e.kind === 'accessor') {
+			if (!e.set)
+				throw new TypeError(
+					'Cannot write private member ' + pn + ' which has no setter',
+				);
+			e.set.call(obj, v);
+		} else if (e.kind === 'method') {
+			throw new TypeError(
+				'Cannot write private member ' + pn + ' which is a method',
+			);
+		} else {
+			e.map.set(obj, v);
+		}
 		s.push(v);
 	};
 	HANDLERS[OP_HAS_PRIVATE] = (frame, arg, consts) => {
@@ -546,7 +569,7 @@
 		const obj = s.pop();
 		const pn = consts[arg];
 		const e = frame.privs && frame.privs[pn];
-		s.push(!!(e && obj !== null && typeof obj === 'object' && e.map.has(obj)));
+		s.push(!!(e && e.map.has(obj)));
 	};
 	HANDLERS[OP_SET_PROP_DYN] = (frame) => {
 		const s = frame.stack;
@@ -1326,13 +1349,41 @@
 						' is not a constructor or null',
 				);
 			}
-			// The class private environment: one WeakMap per private field, keyed
-			// by instance. Method frames carry it so `this.#x` resolves and
-			// brand-checks. Only private fields are compiled, so every entry is a
-			// field map.
+			// The class private environment: one WeakMap per private name, keyed
+			// by the instance (or the class, for a static member). Method frames
+			// carry it so `this.#x` resolves and brand-checks. `kind` tells a
+			// read or write how to resolve: a field reads and writes the map, a
+			// method reads the stored function and rejects a write, an accessor
+			// runs its get/set. A get and a set that share one name merge here.
 			const privEnv = {};
 			for (const pn of desc.privNames || [])
-				privEnv[pn] = { map: new WeakMap() };
+				privEnv[pn] = { map: new WeakMap(), kind: 'field' };
+			// Private methods and accessors are branded onto each instance (or the
+			// class) when it is built, so a brand check never finds them missing.
+			const instancePrivs = [];
+			const staticPrivs = [];
+			// Build a private method or accessor function with the right home for
+			// `super` and the class private env, driving async and generator
+			// bodies like any other method.
+			const privFn = (def, home, name) => {
+				const drive = def.g
+					? def.a
+						? makeAsyncGenerator
+						: makeGenerator
+					: def.a
+						? runAsync
+						: runSync;
+				return {
+					[name](...args) {
+						return drive(
+							makeFrame(def, classScope, this, args, {
+								home,
+								privs: privEnv,
+							}),
+						);
+					},
+				}[name];
+			};
 			const defineField = (receiver, field) => {
 				const value =
 					field.fn === null
@@ -1357,6 +1408,10 @@
 				}
 			};
 			const initInstanceFields = (receiver) => {
+				// Private methods and accessors are branded before the field
+				// initializers run, so a field initializer may call `this.#m()`.
+				for (const b of instancePrivs)
+					privEnv[b.pn].map.set(receiver, b.val);
 				for (const field of desc.fields) {
 					if (!field.static) defineField(receiver, field);
 				}
@@ -1405,9 +1460,7 @@
 						);
 					return f.thisVal;
 				}
-				for (const field of desc.fields) {
-					if (!field.static) defineField(this, field);
-				}
+				initInstanceFields(this);
 				if (desc.ctor !== null) {
 					const value = runSync(
 						makeFrame(functions[desc.ctor], classScope, this, args, {
@@ -1475,6 +1528,30 @@
 				const def = functions[method.fn];
 				const target = method.static ? Class : proto;
 				const kind = method.kind || 'method';
+				if (method.priv) {
+					// A private method or accessor lives in the private env, keyed
+					// by `#name`, not on the prototype. The function carries the
+					// class home, so `super` and nested privates resolve. A method
+					// is stored per instance (read-only); an accessor stores its
+					// get/set and brands the instance with a sentinel.
+					const home = method.static ? Class : proto;
+					const e = privEnv[method.priv];
+					const list = method.static ? staticPrivs : instancePrivs;
+					if (kind === 'method') {
+						const fn = privFn(def, home, method.priv);
+						Object.defineProperty(fn, 'length', {
+							value: def.p || 0,
+							configurable: true,
+						});
+						e.kind = 'method';
+						list.push({ pn: method.priv, val: fn });
+					} else {
+						e.kind = 'accessor';
+						e[kind] = privFn(def, home, kind + ' ' + method.priv);
+						list.push({ pn: method.priv, val: true });
+					}
+					continue;
+				}
 				if (kind === 'method') {
 					// Concise methods have no own prototype and are not constructable.
 					const fn = conciseFn(key, def);
@@ -1533,6 +1610,10 @@
 				slot.v = Class;
 				slot.init = true;
 			}
+			// Brand the class with its static private methods and accessors before
+			// the static field initializers run, so a static field initializer may
+			// call a static private method.
+			for (const b of staticPrivs) privEnv[b.pn].map.set(Class, b.val);
 			for (const field of desc.fields) {
 				if (!field.static) continue;
 				if (field.block) {

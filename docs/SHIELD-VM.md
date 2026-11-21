@@ -323,14 +323,21 @@ falls back. The subset:
 - Class accessors: a `get` or `set`, instance or static, installs a merged
   accessor descriptor (`enumerable` false, `configurable` true) on the prototype
   or the class. A plain method still installs a value property.
-- Private instance fields (`#x`): each private name is one per-class `WeakMap`
-  keyed by the instance, not a string property, so it never shows in
-  `Object.keys` or `JSON`. `BUILD_CLASS` creates the maps and threads the private
-  env through every class frame and nested closure, so `this.#x` resolves inside
-  a method or a closure it returns. `GET_PRIVATE`, `SET_PRIVATE`, and
-  `HAS_PRIVATE` read, write, and brand-check (`#x in obj`), throwing a
-  `TypeError` on a receiver whose class did not declare the name. A private field
-  holding a function keeps its receiver when called as `this.#x()`.
+- Private members (`#x`): each private name is one per-class `WeakMap`, keyed by
+  the instance, or by the class object for a static member, not a string
+  property, so it never shows in `Object.keys` or `JSON`. `BUILD_CLASS` creates
+  the maps and threads the private env through every class frame and nested
+  closure, so `this.#x` resolves inside a method or a closure it returns. The env
+  entry carries a `kind`: a field reads and writes the map; a method stores the
+  shared function (a write throws, matching the spec); an accessor runs its
+  get/set, with a getter-only or setter-only member throwing on the missing half.
+  `GET_PRIVATE`, `SET_PRIVATE`, and `HAS_PRIVATE` read, write, and brand-check
+  (`#x in obj`), throwing a `TypeError` on a receiver whose class did not declare
+  the name. Private methods and accessors are branded onto an instance (or the
+  class, for a static one) before the field initializers run, so a field
+  initializer may call `this.#m()`. A private field holding a function keeps its
+  receiver when called as `this.#x()`. Fields support compound, logical, and
+  update assignment (`this.#x += 1`, `&&=`, `++`).
 - Control flow: `if`/`else`, `while`, `do`/`while`, C-style `for`, `for`/`of`,
   `for`/`in`, `switch`, `try`/`catch`/`finally`, `throw`, and `break`/`continue`,
   both unlabeled and to a label on an enclosing loop, `switch`, or block. A
@@ -401,7 +408,7 @@ falls back. The subset:
 
 Falls back (declines, so the literal and name passes run instead):
 
-- A decorated class, private class members, and a
+- A decorated class and a
   computed super member (`super[x]`). A computed method, field, getter, or setter
   key compiles, each key expression evaluated in source order into the array
   BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
@@ -517,8 +524,9 @@ does, is still a large amount of further work. In rough dependency order:
    still needs a port. A real Vite graph also has
    third-party code with unsupported syntax, so the main estro.help editor
    bundle still uses literal-pool fallback.
-4. The rest of the class surface: private state and a computed super member.
-   Computed method, field, getter, and setter keys, `async` and
+4. The rest of the class surface: a computed super member. Private members
+   (fields, methods, accessors, static members, `#x in obj`), computed method,
+   field, getter, and setter keys, `async` and
    generator methods, a spread in `super()`, and an anonymous class expression
    now compile. The common derived
    case (`extends`, `super(...)`, `super.method()`/`super.prop`, `new.target`,

@@ -332,6 +332,30 @@ const CLASSES: &[&str] = &[
     "class C { #a = 2; #b = this.#a * 3; get() { return this.#b; } } new C().get()",
     // a private field in a nested closure inside a method
     "class C { #x = 4; make() { return () => this.#x * 2; } } new C().make()()",
+    // a private field compound-assigns and updates through the brand
+    "class C { #x = 1; m() { this.#x += 4; this.#x++; return this.#x; } } new C().m()",
+    // a private field logical-assigns through the brand
+    "class C { #x = 5; m() { this.#x **= 2; this.#x &&= 3; return this.#x; } } new C().m()",
+    // a private method is callable through the brand
+    "class C { #m() { return 7; } call() { return this.#m(); } } new C().call()",
+    // a private getter and setter pair run through the brand
+    "class C { #v = 2; get #g() { return this.#v + 1; } set #g(n) { this.#v = n * 2; } run() { this.#g = 10; return this.#g; } } new C().run()",
+    // a private static field and method, accessed through the class
+    "class C { static #s = 4; static #m() { return C.#s + 1; } static run() { return C.#m(); } } C.run()",
+    // a private static field compound-assigns on the class brand
+    "class C { static #s = 1; static bump() { C.#s += 9; return C.#s; } } C.bump()",
+    // writing a private method throws a TypeError
+    "class C { #m() {} static w(o) { o.#m = 1; } } let e = ''; try { C.w(new C()); } catch (x) { e = x.constructor.name; } e",
+    // reading a private method off a wrong-brand object throws a TypeError
+    "class C { #m() { return 1; } static read(o) { return o.#m; } } let e = ''; try { C.read({}); } catch (x) { e = x.constructor.name; } e",
+    // `#s in obj` brand-checks a static private name against the class
+    "class C { static #s = 1; static has(o) { return #s in o; } } [C.has(C), C.has({})]",
+    // writing a getter-only private accessor throws a TypeError
+    "class C { get #g() { return 1; } run() { try { this.#g = 2; return 'nope'; } catch (e) { return e.constructor.name; } } } new C().run()",
+    // a private method in a derived class reaches super and its own private field
+    "class A { base() { return 10; } } class B extends A { #x = 5; #m() { return this.#x + super.base(); } run() { return this.#m(); } } new B().run()",
+    // a private field as a destructuring assignment target
+    "class C { #x = 0; m() { [this.#x] = [7]; ({ a: this.#x } = { a: 9 }); return this.#x; } } new C().m()",
     // a generator method returns an iterator, spread to a value
     "class K { *g() { yield 1; yield 2; yield 3; } } [...new K().g()]",
     // a generator method reads this across yields
@@ -854,8 +878,6 @@ fn unsupported_constructs_decline() {
     let unsupported = [
         "var z = 1; z",
         "import x from './y.js'; x",
-        "class C { #m() { return 1; } }",
-        "class C { static #s = 1; }",
         // an async or generator method's body still declines when it would hold a
         // handler across a yield, the same limit a standalone generator has
         "class C { *g() { try { yield 1; } finally {} } }",
@@ -1665,10 +1687,13 @@ fn unsupported_chunk_still_declines_at_the_api() {
         seed: Some(b"fallback-seed".to_vec()),
         ..Options::default()
     };
-    // A private method is still outside the subset, so the VM declines it (a
-    // private field now compiles).
-    let declined = try_compile_chunk("class C { #m() { return 1; } }\n", &opts)
-        .expect("compile should not error");
+    // A for-await-of loop is still outside the subset, so the VM declines it
+    // (private members now compile).
+    let declined = try_compile_chunk(
+        "async function f() { for await (const x of []) { x; } }\n",
+        &opts,
+    )
+    .expect("compile should not error");
     assert!(
         declined.is_none(),
         "an out-of-subset class chunk must decline to the fallback path"
