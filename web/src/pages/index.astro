@@ -74,7 +74,7 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 	<main class="wrap">
 		<p class="lede">
 			Estrogen transforms your JavaScript to be more fun for internet
-			crawlers. Running <code>@sysce/estrogen</code> in WASM.
+			crawlers. It runs <code>@sysce/estrogen</code> compiled to WebAssembly.
 		</p>
 
 		<section class="panel" id="app">
@@ -114,7 +114,7 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 					</svg>
 					<span class="big">Pick a folder, or drop files here</span>
 					<span class="sub"
-						>drop in your codebase and we will take care of the rest! (html, js,
+						>drop in your codebase and estrogen rewrites it (html, js,
 						and css supported)</span
 					>
 				</div>
@@ -202,7 +202,7 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 						<span class="grow">
 							<span class="title">Virtual Machine</span>
 							<span class="summary"
-								>makes the JS really nice, minor performance overhead, doesn't produce
+								>compiles the JS to encrypted bytecode, minor performance overhead, no
 					sourcemaps</span
 							>
 						</span>
@@ -235,34 +235,27 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 			<li>
 				<span class="title">Why obfuscate your JavaScript?</span>
 				<span class="summary"
-					>To make a shipped build harder to read for crawlers, scrapers and the
-					casual copy and paste. estrogen takes the plain string and template
-					literals out of the source and stores them in an encrypted pool, so a
-					reader cannot grep for a message, a URL or a key name and land on the
-					line that uses it.</span
+					>To make it massively difficult for crawlers to read.</span
 				>
 			</li>
 			<li>
 				<span class="title">Is this foolproof?</span>
 				<span class="summary"
 					>No. The browser has to run the code, so a reader with time and
-					patience can work it back. estrogen makes that a lot more work, which
-					is the point.</span
+					patience can work it back. estrogen makes that take time.</span
 				>
 			</li>
 			<li>
 				<span class="title">Why is the output larger than the source?</span>
 				<span class="summary"
-					>The pass prepends a decoder and stores the literals as an encrypted
-					base64 pool, which is bigger than the plain text it replaced. The
-					decoder repeats a lot, so the output compresses well with gzip or
-					brotli, which most servers already send.</span
+					>The code needs to fit our obfuscation techniques, an ultra small VM, and your code represented as bytecode.</span
 				>
 			</li>
 			<li>
 				<span class="title">Does it work on any JavaScript?</span>
 				<span class="summary"
-					>It works on standard JavaScript and Node source that parses, including
+					>It works on your entire pipeline, any JavaScript and Node source that
+					parses, web assets, including
 					.mjs and .cjs. This page runs one source string at a time, or every
 					.js, .mjs and .cjs file when you upload a folder. If the engine finds
 					nothing to rewrite, it returns the input unchanged. In a folder, a file
