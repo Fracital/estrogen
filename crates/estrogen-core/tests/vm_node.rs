@@ -1093,6 +1093,66 @@ fn strict_code_and_class_bodies_keep_an_undefined_this() {
 }
 
 #[test]
+fn a_nullish_assignment_as_a_call_argument_matches_native() {
+    // `(ND ??= v)` as an argument evaluated after a sibling argument. The
+    // assignment's extra POP ate the sibling value, so the call read a shifted
+    // callee and arguments. This is the SRI helper that broke a powerMouse worker.
+    let src = "let ND;\nfunction Za(a, b) { return a + ':' + b.length; }\nfunction Rm(t, e) { return Za(t, (ND ??= new TextEncoder()).encode(e)); }\nexport const out = Rm('sha256', 'hello');\n";
+    let opts = Options {
+        seed: Some(b"vm-logical-call".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a module: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("a_nullish_assignment_as_a_call_argument_matches_native") {
+        return;
+    }
+    let native = import_namespace(src, "m.out", "logical-call-native");
+    let vm = import_namespace(&out, "m.out", "logical-call-vm");
+    assert_eq!(
+        native.0, vm.0,
+        "nullish assignment in a call argument ran differently\n{}",
+        vm.1
+    );
+    assert_eq!(native.0.trim(), "\"sha256:5\"");
+}
+
+#[test]
+fn every_logical_assignment_form_as_an_operand_matches_native() {
+    // `??=`, `||=`, and `&&=` each as a call argument, on the assign path and the
+    // short-circuit (keep) path, inside `new`, nested in another call, and on a
+    // member target. Each keeps the sibling values on the stack, so each must
+    // leave exactly one value for its enclosing expression.
+    let src = "let A = null;\nlet B = 5;\nlet C;\nlet D = 0;\nlet E = 0;\nconst obj = { k: null };\nfunction Za(a, b) { return a + ':' + b; }\nfunction Wrap(x) { return '<' + x + '>'; }\nclass Box { constructor(p, q) { this.v = p + '|' + q; } }\nexport const r = [\n  Za('s', (C ??= 'c1')),\n  Za('t', (A ||= 'a1')),\n  Za('u', (B &&= 'b1')),\n  Wrap(Za('v', (D ||= 'd1'))),\n  new Box('n', (C ??= 'c2')).v,\n  Za('w', (A ||= 'zz')),\n  Za('x', (E &&= 9)),\n  Za('m', (obj.k ??= 'mm')),\n];\n";
+    let opts = Options {
+        seed: Some(b"vm-logical-forms".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a module: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("every_logical_assignment_form_as_an_operand_matches_native") {
+        return;
+    }
+    let native = import_namespace(src, "m.r", "logical-forms-native");
+    let vm = import_namespace(&out, "m.r", "logical-forms-vm");
+    assert_eq!(
+        native.0, vm.0,
+        "a logical assignment operand ran differently\n{}",
+        vm.1
+    );
+    assert_eq!(
+        native.0.trim(),
+        r#"["s:c1","t:a1","u:b1","<v:d1>","n|c1","w:a1","x:0","m:mm"]"#
+    );
+}
+
+#[test]
 fn a_declaration_form_export_marks_the_chunk_a_module() {
     // A chunk whose only module syntax is a declaration-form export (`export
     // const`, this is the `ExportDeclaration` variant, not a specifier list) is

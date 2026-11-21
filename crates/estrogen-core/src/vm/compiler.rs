@@ -2834,8 +2834,12 @@ impl Compiler {
                 match &node.left {
                     AssignmentTarget::AssignmentTargetIdentifier(id) => {
                         self.emit_load_name(id.name.as_str())?;
+                        // The KEEP jump pops the read value on the assign path and
+                        // keeps it on the short-circuit path, so the branch below
+                        // must not pop again. A second POP here ate the value below
+                        // on the stack (an earlier call argument), corrupting a
+                        // `f(x, (a ??= b))` call.
                         let to_end = self.emit_jump(short);
-                        self.emit0("POP");
                         self.compile_expr(&node.right)?;
                         self.emit_store_name(id.name.as_str());
                         self.patch_here(to_end);
