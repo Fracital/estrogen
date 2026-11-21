@@ -654,7 +654,10 @@
 	// throw unwind) close it in handler-stack order on an abrupt completion.
 	// Normal per-iteration completion drops it with POP_HANDLER.
 	HANDLERS[OP_PUSH_ITERATOR] = (frame) => {
-		frame.handlers.push({ type: HANDLER_ITERATOR, iterator: frame.stack.pop() });
+		frame.handlers.push({
+			type: HANDLER_ITERATOR,
+			iterator: frame.stack.pop(),
+		});
 	};
 	// A finally handler. It stays on the stack while the try body and any catch
 	// run, so an abrupt completion (throw, return) that crosses it routes a
@@ -898,7 +901,9 @@
 		// superclass, and pass the keys to buildClass.
 		const computedKeys = frame.stack.pop();
 		const superClass = frame.stack.pop();
-		frame.stack.push(buildClass(consts[arg], frame.scope, superClass, computedKeys));
+		frame.stack.push(
+			buildClass(consts[arg], frame.scope, superClass, computedKeys),
+		);
 	};
 	// `new.target` in the active frame.
 	HANDLERS[OP_LOAD_NEW_TARGET] = (frame) => {
@@ -1358,8 +1363,7 @@
 			const hasSuper = !!desc.hasSuper;
 			// A member with a computed key reads its key from the evaluated array
 			// by index; a static-keyed member uses its own string key.
-			const memberKey = (m) =>
-				m.ckey == null ? m.key : computedKeys[m.ckey];
+			const memberKey = (m) => (m.ckey == null ? m.key : computedKeys[m.ckey]);
 			if (hasSuper && superClass !== null && typeof superClass !== 'function') {
 				throw new TypeError(
 					'Class extends value ' +
@@ -1428,8 +1432,7 @@
 			const initInstanceFields = (receiver) => {
 				// Private methods and accessors are branded before the field
 				// initializers run, so a field initializer may call `this.#m()`.
-				for (const b of instancePrivs)
-					privEnv[b.pn].map.set(receiver, b.val);
+				for (const b of instancePrivs) privEnv[b.pn].map.set(receiver, b.val);
 				for (const field of desc.fields) {
 					if (!field.static) defineField(receiver, field);
 				}
@@ -1530,7 +1533,7 @@
 					: def.a
 						? runAsync
 						: runSync;
-				return ({
+				return {
 					[name](...args) {
 						return drive(
 							makeFrame(def, classScope, this, args, {
@@ -1539,7 +1542,7 @@
 							}),
 						);
 					},
-				})[name];
+				}[name];
 			};
 			for (const method of desc.methods) {
 				const key = memberKey(method);
