@@ -461,14 +461,17 @@ Falls back (declines, so the literal and name passes run instead):
   the wrapper re-exports. A `let` export reassigned after an importer reads it
   reflects only that final value, since the full live-binding loader is not
   ported.
-- An escaping `break`/`continue` out of a `for`/`of` across a `try` (its iterator
-  close is not routed through the finally chain), and a `break`/`continue` inside
-  a `finally` that leaves it (which would abandon the pending completion). An
-  unlabeled `break`/`continue` that escapes a plain loop through a `try`/`catch`
-  or `try`/`finally` compiles: a crossed catch is popped and a crossed finally
-  runs first, through `ABRUPT_JUMP`. A labeled `break`/`continue` compiles the
-  same way when it crosses a finally without also crossing a `for`/`of`; a labeled
-  jump across a bare catch, or one that also crosses a `for`/`of`, still declines.
+- A `break`/`continue` inside a `finally` that leaves it (which would abandon the
+  pending completion) still declines. An unlabeled `break`/`continue` that escapes
+  a plain loop through a `try`/`catch` or `try`/`finally` compiles: a crossed
+  catch is popped and a crossed finally runs first, through `ABRUPT_JUMP`. An
+  unlabeled `break`/`continue` that leaves a `for`/`of` from inside a `try` also
+  compiles: the finallys run through the trampoline, then the loop's iterator
+  handler (just below the loop base) is handled in stack order, a `break` closing
+  it and a `continue` leaving it open for the next iteration. A labeled
+  `break`/`continue` compiles the same way when it crosses a finally without also
+  crossing or targeting a `for`/`of`; a labeled jump across a bare catch, one that
+  crosses a `for`/`of`, or one whose target is a `for`/`of`, still declines.
   A `return` that leaves a `try`/`finally` while a `for`/`of` iterator is still
   open compiles: the iterator is a handler on the runtime stack, so the finally
   runs and the iterator closes in stack order. Still declining: a `switch` case
