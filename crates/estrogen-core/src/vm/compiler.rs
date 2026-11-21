@@ -42,7 +42,7 @@ use oxc_ast::ast::{
     AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BinaryOperator,
     BindingPattern, ChainElement, ChainExpression, Class, ClassElement, ComputedMemberExpression,
     Declaration, ExportDefaultDeclarationKind, Expression, ForStatement, ForStatementInit,
-    ForStatementLeft, FormalParameters, Function, IfStatement, ImportOrExportKind,
+    ForStatementLeft, FormalParameters, Function, FunctionBody, IfStatement, ImportOrExportKind,
     LabeledStatement, LogicalOperator, MemberExpression, MethodDefinitionKind, ModuleExportName,
     ObjectPropertyKind, Program, PropertyKey, PropertyKind, SimpleAssignmentTarget, Statement,
     StaticMemberExpression, SwitchStatement, TryStatement, UnaryOperator, UpdateOperator,
@@ -66,7 +66,7 @@ type R<T> = Result<T, Unsupported>;
 /// function expression, or block-body arrow) or a single expression (an arrow
 /// with an expression body).
 enum FnBody<'a> {
-    Block(&'a [Statement<'a>]),
+    Block(&'a FunctionBody<'a>),
     Expr(&'a Expression<'a>),
 }
 
@@ -84,6 +84,7 @@ pub fn compile_program(program: &Program<'_>, seed: &str, known_module: bool) ->
         exports: Vec::new(),
         export_writes: Vec::new(),
         keep_names: names_observable(program),
+        strict: false,
     };
     let main_index = c.compile_main(program, known_module)?;
     Ok(VmProgram {
@@ -224,6 +225,11 @@ struct Compiler {
     /// the empty string, which nothing observes. When true, names are kept so
     /// reflection keeps working.
     keep_names: bool,
+    /// Whether the chunk runs in strict mode: a module is always strict, and a
+    /// classic script with a top-level `"use strict"` is too. In a sloppy chunk a
+    /// plain function call binds `this` to the global object, not undefined, so
+    /// every function the chunk emits carries this as its sloppy flag.
+    strict: bool,
 }
 
 impl Compiler {
@@ -258,6 +264,15 @@ impl Compiler {
         // decline is enforced after the body compiles, once `import.meta` usage
         // is known (it proves module scope, where the binding is module-local).
         let has_top_level_declaration = program.body.iter().any(is_top_level_declaration);
+        // A module is always strict; a classic script is strict only with a
+        // top-level `"use strict"`. In a sloppy chunk a plain call binds `this` to
+        // the global object, so every function the chunk emits records this.
+        self.strict = known_module
+            || allow_module_var
+            || program
+                .directives
+                .iter()
+                .any(|d| d.directive == "use strict");
         self.fns.push(FnState {
             code: Vec::new(),
             loops: Vec::new(),
@@ -307,6 +322,7 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            is_sloppy: false,
         }))
     }
 
@@ -334,14 +350,25 @@ impl Compiler {
             finally_floors: Vec::new(),
         });
         self.scopes.push(Scope::default());
+        // Strictness propagates: a function is strict if its enclosing scope is,
+        // or it carries its own `"use strict"` directive. The flag drives `this`
+        // binding, so it must be set before `add_function` reads it below. It is
+        // restored on the success path so a sibling function sees the enclosing
+        // strictness; an error aborts the whole compile, so no restore is needed.
+        let saved_strict = self.strict;
+        if let FnBody::Block(fb) = &body {
+            if fb.directives.iter().any(|d| d.directive == "use strict") {
+                self.strict = true;
+            }
+        }
         let num_params = self.compile_params(params)?;
         // A non-arrow function that references `arguments` binds a local
         // arguments object from the call args. Arrows inherit it through the
         // scope chain, so they never bind their own.
         if !is_arrow {
-            if let FnBody::Block(stmts) = &body {
-                if references_arguments(stmts) && !params_bind_arguments(params) {
-                    if body_binds_arguments(stmts) {
+            if let FnBody::Block(fb) = &body {
+                if references_arguments(&fb.statements) && !params_bind_arguments(params) {
+                    if body_binds_arguments(&fb.statements) {
                         return Err(Unsupported("arguments shadowed by a local binding"));
                     }
                     let slot = self.add_local("arguments");
@@ -351,12 +378,12 @@ impl Compiler {
                 }
             }
         }
-        if let FnBody::Block(stmts) = &body {
-            self.predeclare_vars(stmts)?;
+        if let FnBody::Block(fb) = &body {
+            self.predeclare_vars(&fb.statements)?;
         }
         match body {
-            FnBody::Block(stmts) => {
-                self.compile_scope_body(stmts, false)?;
+            FnBody::Block(fb) => {
+                self.compile_scope_body(&fb.statements, false)?;
                 self.emit0("RETURN_UNDEF");
             }
             FnBody::Expr(e) => {
@@ -366,14 +393,17 @@ impl Compiler {
         }
         self.scopes.pop();
         let st = self.fns.pop().expect("function frame");
-        Ok(self.add_function(FunctionDef {
+        let idx = self.add_function(FunctionDef {
             code: st.code,
             name,
             is_async: st.is_async,
             is_arrow,
             is_generator: st.is_generator,
             num_params,
-        }))
+            is_sloppy: false,
+        });
+        self.strict = saved_strict;
+        Ok(idx)
     }
 
     /// Bind the formal parameters into the fresh function scope and return the
@@ -466,6 +496,10 @@ impl Compiler {
         if !self.keep_names {
             def.name = None;
         }
+        // The chunk's strictness decides whether a plain call binds `this` to the
+        // global object (sloppy) or leaves it undefined (strict). The runtime
+        // reads this on the closure it builds.
+        def.is_sloppy = !self.strict;
         let idx = self.functions.len();
         self.functions.push(def);
         idx
@@ -482,7 +516,7 @@ impl Compiler {
                 let body = func.body.as_ref().ok_or(Unsupported("function body"))?;
                 let index = self.compile_function(
                     &func.params,
-                    FnBody::Block(&body.statements),
+                    FnBody::Block(body),
                     Some(name.to_string()),
                     false,
                     func.r#async,
@@ -493,7 +527,7 @@ impl Compiler {
             }
             Expression::ArrowFunctionExpression(arrow) => {
                 let body = match &arrow.body {
-                    ArrowFunctionBody::FunctionBody(body) => FnBody::Block(&body.statements),
+                    ArrowFunctionBody::FunctionBody(body) => FnBody::Block(body),
                     _ => FnBody::Expr(arrow.get_expression().ok_or(Unsupported("arrow body"))?),
                 };
                 let index = self.compile_function(
@@ -540,6 +574,7 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            is_sloppy: false,
         }))
     }
 
@@ -574,6 +609,7 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            is_sloppy: false,
         }))
     }
 
@@ -581,6 +617,21 @@ impl Compiler {
     /// holds function indices rather than values; BUILD_CLASS creates all
     /// methods and initializes the class binding before evaluating static fields.
     fn compile_class(
+        &mut self,
+        class: &Class<'_>,
+        inferred_name: Option<&str>,
+        bind: Option<i64>,
+    ) -> R<()> {
+        // Every part of a class body is strict code, whatever the chunk is, so a
+        // method called without a receiver keeps `this` undefined.
+        let saved_strict = self.strict;
+        self.strict = true;
+        let result = self.compile_class_body(class, inferred_name, bind);
+        self.strict = saved_strict;
+        result
+    }
+
+    fn compile_class_body(
         &mut self,
         class: &Class<'_>,
         inferred_name: Option<&str>,
@@ -619,7 +670,7 @@ impl Compiler {
                         }
                         constructor = Some(self.compile_function(
                             &method.value.params,
-                            FnBody::Block(&body.statements),
+                            FnBody::Block(body),
                             None,
                             false,
                             false,
@@ -669,7 +720,7 @@ impl Compiler {
                         // generator machinery a standalone function uses.
                         let index = self.compile_function(
                             &method.value.params,
-                            FnBody::Block(&body.statements),
+                            FnBody::Block(body),
                             None,
                             false,
                             method.value.r#async,
@@ -799,7 +850,7 @@ impl Compiler {
                 let name = func.id.as_ref().map(|id| id.name.as_str().to_string());
                 let idx = self.compile_function(
                     &func.params,
-                    FnBody::Block(&fb.statements),
+                    FnBody::Block(fb),
                     name,
                     false,
                     func.r#async,
@@ -984,7 +1035,7 @@ impl Compiler {
                 .ok_or(Unsupported("function without a body"))?;
             let idx = self.compile_function(
                 &func.params,
-                FnBody::Block(&fb.statements),
+                FnBody::Block(fb),
                 name,
                 false,
                 func.r#async,
@@ -1899,9 +1950,7 @@ impl Compiler {
                 self.emit_store_name(decl_head_name(left));
                 self.emit0("POP");
             } else {
-                self.assign_leaf(
-                    left.as_assignment_target().expect("assignment target"),
-                )?;
+                self.assign_leaf(left.as_assignment_target().expect("assignment target"))?;
             }
         }
 
@@ -1939,7 +1988,11 @@ impl Compiler {
         self.emit0("PUSH_COMPLETION_NORMAL");
         self.patch_here(finally_handler);
         let floor = self.fns.last().expect("frame").loops.len();
-        self.fns.last_mut().expect("frame").finally_floors.push(floor);
+        self.fns
+            .last_mut()
+            .expect("frame")
+            .finally_floors
+            .push(floor);
 
         // if (abrupt && it.return != null) { try { await it.return() } catch (ce) { if (!didErr) throw ce } }
         self.emit1("LOAD_SLOT", pack_addr(0, abrupt));
@@ -2215,7 +2268,7 @@ impl Compiler {
                     None => {
                         let idx = self.compile_function(
                             &func.params,
-                            FnBody::Block(&fb.statements),
+                            FnBody::Block(fb),
                             None,
                             false,
                             func.r#async,
@@ -2235,7 +2288,7 @@ impl Compiler {
                         self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 2);
                         let idx = self.compile_function(
                             &func.params,
-                            FnBody::Block(&fb.statements),
+                            FnBody::Block(fb),
                             Some(name),
                             false,
                             func.r#async,
@@ -2270,7 +2323,7 @@ impl Compiler {
                 let idx = match &arrow.body {
                     ArrowFunctionBody::FunctionBody(fb) => self.compile_function(
                         &arrow.params,
-                        FnBody::Block(&fb.statements),
+                        FnBody::Block(fb),
                         None,
                         true,
                         arrow.r#async,

@@ -61,14 +61,17 @@ pub struct FunctionDef {
     pub is_generator: bool,
     /// Declared parameter count. Zero for the main.
     pub num_params: usize,
+    /// Whether the function runs in sloppy mode. A plain call then binds `this`
+    /// to the global object instead of undefined. False (strict) for a module.
+    pub is_sloppy: bool,
 }
 
 impl FunctionDef {
     /// Serialize with single-character keys and no default fields, so a
     /// function costs the fewest bytes in the encrypted program. The runtime
     /// defaults every omitted field: `c`=code, `n`=name, `a`=isAsync,
-    /// `r`=isArrow, `g`=isGenerator, `p`=numParams. A false flag, a zero param
-    /// count, and a missing name are left out.
+    /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy. A false flag, a
+    /// zero param count, and a missing name are left out.
     fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
@@ -86,6 +89,9 @@ impl FunctionDef {
         }
         if self.num_params > 0 {
             obj.insert("p".to_string(), Value::from(self.num_params as u64));
+        }
+        if self.is_sloppy {
+            obj.insert("s".to_string(), Value::from(1u8));
         }
         Value::Object(obj)
     }

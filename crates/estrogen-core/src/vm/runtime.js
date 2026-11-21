@@ -1380,11 +1380,17 @@
 						)
 				: function (...callArgs) {
 						return drive(
-							makeFrame(def, ctx.scope, this, callArgs, {
-								newTarget: new.target,
-								home: ctx.home,
-								privs: ctx.privs,
-							}),
+							makeFrame(
+								def,
+								ctx.scope,
+								def.s && this == null ? globals : this,
+								callArgs,
+								{
+									newTarget: new.target,
+									home: ctx.home,
+									privs: ctx.privs,
+								},
+							),
 						);
 					};
 			try {

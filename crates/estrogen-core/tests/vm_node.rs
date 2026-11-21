@@ -1032,6 +1032,67 @@ fn a_classic_script_implicit_global_write_reaches_the_page() {
 }
 
 #[test]
+fn a_sloppy_plain_call_binds_this_to_the_global_object() {
+    // A function called without a receiver in sloppy code sees `this` as the
+    // global object, so `this.x = v` creates a global. A sloppy UMD bundle does
+    // exactly this, so the VM must bind the global, not undefined, to match.
+    let opts = Options {
+        seed: Some(b"vm-sloppy-this".to_vec()),
+        ..Options::default()
+    };
+    let src = "(function () { this.estroSloppy = 7; })(); console.log(estroSloppy);";
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a classic IIFE: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("a_sloppy_plain_call_binds_this_to_the_global_object") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node_classic(src, "sloppy-this-native");
+    assert!(ok_n, "native classic script failed: {err_n}");
+    let (ok, stdout, stderr) = run_node_classic(&out, "sloppy-this");
+    assert!(ok, "sloppy-this chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "sloppy this differs from native"
+    );
+    assert_eq!(stdout.trim(), "7");
+}
+
+#[test]
+fn strict_code_and_class_bodies_keep_an_undefined_this() {
+    // A "use strict" function and a class method are strict even inside a sloppy
+    // chunk, so a plain call leaves `this` undefined: the write throws, and a
+    // method pulled off its instance and called bare sees undefined. Binding the
+    // global here would be a regression for both.
+    let opts = Options {
+        seed: Some(b"vm-strict-this".to_vec()),
+        ..Options::default()
+    };
+    let src = "(function () { 'use strict'; try { this.estroStrict = 1; console.log('no-throw'); } catch (e) { console.log('threw'); } })();\n(function () { class C { m() { return this; } } const f = new C().m; console.log(f() === undefined); })();";
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a strict IIFE: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("strict_code_and_class_bodies_keep_an_undefined_this") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node_classic(src, "strict-this-native");
+    assert!(ok_n, "native classic script failed: {err_n}");
+    let (ok, stdout, stderr) = run_node_classic(&out, "strict-this");
+    assert!(ok, "strict-this chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "strict this differs from native"
+    );
+    assert_eq!(stdout.trim(), "threw\ntrue");
+}
+
+#[test]
 fn a_declaration_form_export_marks_the_chunk_a_module() {
     // A chunk whose only module syntax is a declaration-form export (`export
     // const`, this is the `ExportDeclaration` variant, not a specifier list) is

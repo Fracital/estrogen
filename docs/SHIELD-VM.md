@@ -70,7 +70,10 @@ A program is the shield's `ShieldProgram`, minus the module descriptor the slice
 does not emit yet. The keys are single characters and a default field is left
 out, to keep the encrypted payload small: `l`=layout, `k`=consts, `f`=functions,
 `m`=mainIndex (omitted when 0); a function is `c`=code, `n`=name, `a`=isAsync,
-`r`=isArrow, `g`=isGenerator, `p`=numParams, each omitted when false, null, or 0.
+`r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy, each omitted when false,
+null, or 0. `s` marks a sloppy-mode function, whose plain call binds `this` to the
+global object; a module, a `"use strict"` function, and every class body are strict,
+so they omit `s`.
 The unused version tag is gone. The runtime defaults every omitted field, so a
 plain sync function with no name and no parameters is just `{ "c": "…" }` rather
 than the seven-key form, which saves about seventy bytes per function. `c` is not
