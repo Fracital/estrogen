@@ -584,9 +584,9 @@ does, is still a large amount of further work. In rough dependency order:
 6. The rest of the expression surface: computed or method object-literal keys, a
    BigInt operand of `++`/`--`, tagged templates, and the other forms the
    compiler declines.
-Until those land, the default-on VM protects the chunks it can compile and falls
-back for the rest, and the canary scan and re-parse keep every chunk safe either
-way.
+   Until those land, the default-on VM protects the chunks it can compile and falls
+   back for the rest, and the canary scan and re-parse keep every chunk safe either
+   way.
 
 ## Shared runtime (`--shared-runtime`)
 
