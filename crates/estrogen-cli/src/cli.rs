@@ -88,6 +88,13 @@ pub struct Common {
     #[arg(long = "top-level")]
     pub top_level: bool,
 
+    /// Emit the VM runtime once as a shared module that each ES-module VM chunk
+    /// imports, instead of inlining a copy in every chunk. Off by default. It
+    /// shrinks a build with many VM chunks (each otherwise carries its own
+    /// runtime); a classic-script chunk keeps the inline copy.
+    #[arg(long = "shared-runtime")]
+    pub shared_runtime: bool,
+
     /// Do not collapse the edit-and-splice JS output to a single line; keep the
     /// edit-preserving output and its private source map. Minification is on by
     /// default; it reprints the literal and proxy pass output as one line, with
@@ -180,6 +187,9 @@ impl Cli {
         }
         if common.top_level {
             options.top_level_names = true;
+        }
+        if common.shared_runtime {
+            options.shared_runtime = true;
         }
         if common.no_minify {
             options.minify = false;

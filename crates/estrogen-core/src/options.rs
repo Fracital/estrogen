@@ -193,6 +193,7 @@ struct ConfigOptions {
     minify_html: Option<bool>,
     minify_css: Option<bool>,
     top_level_names: Option<bool>,
+    shared_runtime: Option<bool>,
     /// Where `build` writes the vendor manifest. Absent uses
     /// [`DEFAULT_VENDOR_MANIFEST`]; an empty string turns it off. A relative path
     /// lands under the dist root, an absolute path is used as is.
@@ -365,6 +366,15 @@ pub struct Options {
     /// call is renamed, while an exported or observed name is still kept. The CLI
     /// exposes `--top-level` and the web demo the top-level toggle.
     pub top_level_names: bool,
+    /// Emit the bytecode VM runtime once as a shared module that each ES-module
+    /// VM chunk imports, instead of inlining a copy in every chunk. Off by
+    /// default. A VM chunk carries its own runtime, so a directory of many VM
+    /// chunks repeats it many times; with this on, a chunk that already has
+    /// `import`/`export` syntax (so it is loaded as a module) imports the runtime
+    /// from one shared file written at the dist root, and only a classic-script
+    /// chunk keeps the inline copy. It applies to the directory walk, not to a
+    /// single in-memory chunk. The CLI exposes `--shared-runtime`.
+    pub shared_runtime: bool,
 }
 
 impl Default for Options {
@@ -385,6 +395,7 @@ impl Default for Options {
             minify_html: true,
             minify_css: true,
             top_level_names: false,
+            shared_runtime: false,
         }
     }
 }
@@ -417,6 +428,7 @@ impl Options {
             minify_html: file.options.minify_html.unwrap_or(true),
             minify_css: file.options.minify_css.unwrap_or(true),
             top_level_names: file.options.top_level_names.unwrap_or(false),
+            shared_runtime: file.options.shared_runtime.unwrap_or(false),
         };
         opts.canaries.retain(|c| !c.value.is_empty());
         if opts.jobs == 0 {
@@ -610,6 +622,19 @@ sourcemap = "/tmp/private-maps"
         // A config can turn it off.
         let b = tmp_file("minb.toml", "[options]\nminify = false\n");
         assert!(!Options::from_config(&b).unwrap().minify);
+        fs::remove_file(&b).ok();
+    }
+
+    #[test]
+    fn shared_runtime_defaults_off_and_is_configurable() {
+        // Default off, and a config that omits it stays off.
+        assert!(!Options::default().shared_runtime);
+        let a = tmp_file("sra.toml", "");
+        assert!(!Options::from_config(&a).unwrap().shared_runtime);
+        fs::remove_file(&a).ok();
+        // A config can turn it on.
+        let b = tmp_file("srb.toml", "[options]\nshared_runtime = true\n");
+        assert!(Options::from_config(&b).unwrap().shared_runtime);
         fs::remove_file(&b).ok();
     }
 

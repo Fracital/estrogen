@@ -63,11 +63,34 @@ impl Obfuscator {
     /// written. The run aborts on the first file that cannot be handled.
     pub fn obfuscate_dir(&self, dir: &Path) -> Result<Report> {
         let files = walk_files(dir);
+        let shared = self.shared_runtime_target();
         let mut report = Report::new(vec![dir.to_path_buf()]);
-        for fr in self.process_files(&files, &HashSet::new(), dir)? {
+        for fr in self.process_files(&files, &HashSet::new(), dir, shared.as_deref())? {
             report.push(fr);
         }
+        self.write_shared_runtime(dir, shared.as_deref())?;
         Ok(report)
+    }
+
+    /// The shared runtime file name when `shared_runtime` is on and the VM runs,
+    /// else `None`. The eligible chunks import it and [`write_shared_runtime`]
+    /// writes it after the walk.
+    fn shared_runtime_target(&self) -> Option<String> {
+        (self.options.vm && self.options.shared_runtime).then(crate::vm::shared_runtime_filename)
+    }
+
+    /// Write the shared runtime module at `root`, after the walk so it is never
+    /// itself obfuscated. Check mode writes nothing.
+    fn write_shared_runtime(&self, root: &Path, shared: Option<&str>) -> Result<()> {
+        if self.options.check {
+            return Ok(());
+        }
+        if let Some(filename) = shared {
+            let dest = root.join(filename);
+            fs::write(&dest, crate::vm::shared_runtime_module())
+                .map_err(|e| Error::io(&dest, e))?;
+        }
+        Ok(())
     }
 
     /// Obfuscate each file in `files` in parallel, skipping any path in
@@ -78,6 +101,7 @@ impl Obfuscator {
         files: &[PathBuf],
         exclude: &HashSet<PathBuf>,
         root: &Path,
+        shared: Option<&str>,
     ) -> Result<Vec<FileReport>> {
         let pool = ThreadPoolBuilder::new()
             .num_threads(self.options.jobs.max(1))
@@ -91,7 +115,7 @@ impl Obfuscator {
             files
                 .par_iter()
                 .filter(|p| !exclude.contains(*p))
-                .map(|p| self.obfuscate_file_in(p, root))
+                .map(|p| self.obfuscate_file_in(p, root, shared))
                 .collect()
         });
         results.into_iter().collect()
@@ -132,9 +156,11 @@ impl Obfuscator {
 
         // Obfuscate everything else under dist (the app chunks and shells),
         // leaving the vendored files exactly as they were brought in.
-        for fr in self.process_files(&walk_files(dist), &vendored, dist)? {
+        let shared = self.shared_runtime_target();
+        for fr in self.process_files(&walk_files(dist), &vendored, dist, shared.as_deref())? {
             report.push(fr);
         }
+        self.write_shared_runtime(dist, shared.as_deref())?;
 
         // Write the manifest last, after the walk, so it is never itself walked
         // or obfuscated. In check mode nothing is written.
@@ -272,13 +298,19 @@ impl Obfuscator {
     /// roots the relative path at the processed directory instead.
     pub fn obfuscate_file(&self, path: &Path) -> Result<FileReport> {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
-        self.obfuscate_file_in(path, root)
+        // A single file is one chunk, so there is nothing to share a runtime with.
+        self.obfuscate_file_in(path, root, None)
     }
 
     /// Obfuscate one file, rooting the emitted source map's relative path at
     /// `root`. The public [`obfuscate_file`](Self::obfuscate_file) roots it at the
     /// file's own directory; the directory walk roots it at the walked dir.
-    fn obfuscate_file_in(&self, path: &Path, root: &Path) -> Result<FileReport> {
+    fn obfuscate_file_in(
+        &self,
+        path: &Path,
+        root: &Path,
+        shared: Option<&str>,
+    ) -> Result<FileReport> {
         // CSS is not an obfuscation target, so it never reaches the eligibility
         // gate; it is minified here as a size-only asset step when enabled. The
         // asset steps are compiled out for wasm32 (see [`Self::css_intercept`]).
@@ -323,7 +355,12 @@ impl Obfuscator {
             FileKind::Js => {
                 if self.proxy.is_vendor(path) {
                     collect_proxy_edits(&ctx, &self.proxy)?
-                } else if let Some(replacement) = self.try_vm(&source)? {
+                } else if let Some(replacement) = self.try_vm(
+                    &source,
+                    shared
+                        .and_then(|f| shared_runtime_specifier(path, root, f))
+                        .as_deref(),
+                )? {
                     vm_replaced = true;
                     let mut set = EditSet::new();
                     set.push(Edit::replace(0, source.len(), replacement));
@@ -529,11 +566,11 @@ impl Obfuscator {
     /// `None` when the VM is off or the chunk uses a construct outside the VM's
     /// subset, in which case the caller falls back to the literal-pool and name
     /// passes. See [`crate::vm`].
-    fn try_vm(&self, source: &str) -> Result<Option<String>> {
+    fn try_vm(&self, source: &str, shared: Option<&str>) -> Result<Option<String>> {
         if !self.options.vm {
             return Ok(None);
         }
-        crate::vm::try_compile_chunk(source, &self.options)
+        crate::vm::try_compile_chunk_shared(source, &self.options, shared)
     }
 
     /// Reprint an edited JS chunk as a single line, or `None` to keep the
@@ -610,6 +647,27 @@ impl Obfuscator {
 fn sourcemap_strip_edit(source: &str) -> Option<Edit> {
     let (del_start, _, line_end) = locate_sourcemap_comment(source)?;
     Some(Edit::replace(del_start, line_end, String::new()))
+}
+
+/// The module specifier a VM chunk at `path` uses to import the shared runtime
+/// file `filename` at `root`: a relative path with one `../` per directory
+/// between the chunk and the root, or `./<filename>` when the chunk sits at the
+/// root. Returns `None` if `path` is not under `root` (it then inlines instead).
+fn shared_runtime_specifier(path: &Path, root: &Path, filename: &str) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    // Directories between the root and the chunk: the relative path's components
+    // minus the file name itself.
+    let depth = rel.components().count().saturating_sub(1);
+    let mut spec = String::new();
+    if depth == 0 {
+        spec.push_str("./");
+    } else {
+        for _ in 0..depth {
+            spec.push_str("../");
+        }
+    }
+    spec.push_str(filename);
+    Some(spec)
 }
 
 /// Find a trailing `sourceMappingURL` comment. Returns the byte offset to start

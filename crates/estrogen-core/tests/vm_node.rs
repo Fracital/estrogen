@@ -2058,3 +2058,83 @@ fn a_small_chunk_ships_a_pruned_runtime() {
     assert!(ok, "the pruned chunk failed in node:\n{stderr}");
     assert_eq!(stdout.trim(), "41", "pruned chunk ran wrong: {stdout}");
 }
+
+#[test]
+fn shared_runtime_chunks_import_one_runtime_and_run() {
+    // Two ES-module chunks obfuscated together with shared_runtime on import the
+    // VM from one shared file instead of each inlining it, and both still run.
+    // A chunk in a subdirectory proves the relative import gets the right `../`.
+    let dir = std::env::temp_dir().join(format!("estrogen-shared-rt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).expect("mkdir");
+    // package.json so node treats the .js chunks and the shared file as modules,
+    // resolving the relative import the way a browser's module loader does.
+    std::fs::write(dir.join("package.json"), "{\"type\":\"module\"}").expect("pkg");
+    std::fs::write(
+        dir.join("a.js"),
+        "export const r = (() => { let s = 0; for (const x of [1, 2, 3]) s += x; return s; })();",
+    )
+    .expect("a");
+    std::fs::write(
+        dir.join("sub").join("b.js"),
+        "export const r = [1, 2, 3].map((n) => n * n).join(',');",
+    )
+    .expect("b");
+
+    let opts = Options {
+        seed: Some(b"shared-rt".to_vec()),
+        shared_runtime: true,
+        ..Options::default()
+    };
+    estrogen_core::Obfuscator::new(opts)
+        .expect("obf")
+        .obfuscate_dir(&dir)
+        .expect("obfuscate");
+
+    let shared = estrogen_core::vm::shared_runtime_filename();
+    assert!(dir.join(&shared).is_file(), "shared runtime file missing");
+
+    let a = std::fs::read_to_string(dir.join("a.js")).expect("read a");
+    let b = std::fs::read_to_string(dir.join("sub").join("b.js")).expect("read b");
+    // Each is a VM chunk that imports the shared runtime instead of inlining it.
+    assert!(a.contains("JSON.parse("), "a not a vm chunk: {a}");
+    assert!(
+        a.contains(&format!("from\"./{shared}\"")),
+        "a does not import the shared runtime: {a}"
+    );
+    assert!(
+        b.contains(&format!("from\"../{shared}\"")),
+        "b does not import the shared runtime with ../: {b}"
+    );
+    // Without the inline runtime the importing chunk is small.
+    assert!(
+        a.len() < 4000,
+        "a still carries an inline runtime ({} B)",
+        a.len()
+    );
+
+    if node_available("shared_runtime_chunks_import_one_runtime_and_run") {
+        let run = |rel: &str| -> (bool, String) {
+            let drv = dir.join("drv.mjs");
+            std::fs::write(
+                &drv,
+                format!("import {{ r }} from '{rel}'; console.log(r);"),
+            )
+            .expect("drv");
+            let out = Command::new("node")
+                .current_dir(&dir)
+                .arg(&drv)
+                .output()
+                .expect("node");
+            std::fs::remove_file(&drv).ok();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success(), "{rel} failed in node: {stderr}");
+            (true, stdout)
+        };
+        assert_eq!(run("./a.js").1.trim(), "6");
+        assert_eq!(run("./sub/b.js").1.trim(), "1,4,9");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}

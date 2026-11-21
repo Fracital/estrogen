@@ -112,6 +112,27 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
 /// uses a construct outside the subset (the caller then falls back), and `Err`
 /// only on an internal failure drawing the pool key.
 pub fn try_compile_chunk(source: &str, options: &Options) -> Result<Option<String>> {
+    compile_chunk(source, options, None)
+}
+
+/// Like [`try_compile_chunk`], but an eligible ES-module chunk imports the VM
+/// from the shared runtime module at `shared_import` (a module specifier such as
+/// `../a1b2.js`) instead of inlining its own copy. A chunk with no `import` or
+/// `export` syntax is not a module, so it ignores `shared_import` and inlines the
+/// runtime as usual. `None` is exactly [`try_compile_chunk`].
+pub fn try_compile_chunk_shared(
+    source: &str,
+    options: &Options,
+    shared_import: Option<&str>,
+) -> Result<Option<String>> {
+    compile_chunk(source, options, shared_import)
+}
+
+fn compile_chunk(
+    source: &str,
+    options: &Options,
+    shared_import: Option<&str>,
+) -> Result<Option<String>> {
     if crate::watermark::marked_js(source) {
         return Ok(None);
     }
@@ -165,7 +186,13 @@ pub fn try_compile_chunk(source: &str, options: &Options) -> Result<Option<Strin
     let used = program.used_opcode_names();
     let json = program.into_json_string();
     Ok(Some(emit_chunk(
-        &json, source, options, &imports, &module, &used,
+        &json,
+        source,
+        options,
+        &imports,
+        &module,
+        &used,
+        shared_import,
     )?))
 }
 
@@ -267,6 +294,7 @@ fn emit_chunk(
     imports: &NativeImports,
     module: &ModuleContext,
     used_opcodes: &HashSet<&'static str>,
+    shared_import: Option<&str>,
 ) -> Result<String> {
     let mut keys = FileKeys::new(options, source.as_bytes())?;
     // The short generated name the chunk binds the runtime to, drawn from the
@@ -451,11 +479,59 @@ fn emit_chunk(
     // module is not considered evaluated until it settles. The wrapper is an ES
     // module whenever this is reached, so a top-level await is valid.
     let await_kw = if module.main_is_async { "await " } else { "" };
+    // An ES-module chunk (it already has import or export syntax, so the browser
+    // loads it as a module) can import the runtime from the one shared file
+    // instead of inlining its own pruned copy. The module graph guarantees the
+    // shared file evaluates first. A chunk with neither import nor export may be a
+    // classic script, where adding an `import` would change how it loads, so it
+    // keeps the inline runtime.
+    let is_module = !imports.statements.is_empty() || !module.exports.is_empty();
+    let (runtime_import, runtime_binding) = match shared_import.filter(|_| is_module) {
+        Some(spec) => {
+            let literal = serde_json::to_string(spec).expect("specifier JSON");
+            (
+                format!("import{{{SHARED_EXPORT} as {vm_name}}}from{literal};"),
+                String::new(),
+            )
+        }
+        None => (
+            String::new(),
+            format!("const {vm_name}={};", runtime_iife_pruned(used_opcodes)),
+        ),
+    };
     Ok(format!(
-        "/* {MARKER} */{imports}const {vm_name}={runtime};{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
+        "/* {MARKER} */{runtime_import}{imports}{runtime_binding}{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
         imports = imports.statements,
-        runtime = runtime_iife_pruned(used_opcodes),
     ))
+}
+
+/// The export name the shared runtime module provides and each importing chunk
+/// binds under its own generated runtime name.
+const SHARED_EXPORT: &str = "V";
+
+/// The file name of the shared runtime module, written at the dist root when
+/// `shared_runtime` is on. It is stable across a build so every chunk imports the
+/// same file. The runtime is the same public interpreter for every build, so the
+/// name need not be secret; it is a fixed hashed token that is unlikely to clash
+/// with a dist's own files.
+pub fn shared_runtime_filename() -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in b"estrogen-shared-runtime" {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}.js")
+}
+
+/// The shared runtime module written at the dist root. It defines the full
+/// runtime once and exports it under [`SHARED_EXPORT`]; each eligible VM chunk
+/// imports it rather than inlining a copy. The marker keeps a re-run from
+/// processing it again.
+pub fn shared_runtime_module() -> String {
+    format!(
+        "/* {MARKER} */export const {SHARED_EXPORT}={};",
+        runtime_iife()
+    )
 }
 
 /// A program smaller than this many bytes never compresses: the decompressor

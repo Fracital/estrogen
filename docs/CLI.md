@@ -74,6 +74,15 @@ number of available CPUs.
 any file. Exit nonzero if any file would fail. Use it in CI to confirm a
 directory is clean without mutating it.
 
+`--shared-runtime`
+: Emit the bytecode VM runtime once as a shared module and have each ES-module VM
+chunk import it, instead of inlining a copy in every chunk. Off by default. A VM
+chunk carries its own runtime, so a build with many VM chunks repeats it many
+times; sharing it writes one file at the dist root that each module chunk
+imports. A classic-script chunk cannot import, so it keeps the inline copy. It
+helps a build with several VM chunks and does nothing for one. On website2's
+client bundle (45 VM chunks) it cut the total JavaScript by 452 KB, 28.8%.
+
 `--no-minify`
 : Do not collapse the JavaScript output to a single line. Minification is on by
 default: after the literal and name passes edit a chunk, estrogen reparses it and

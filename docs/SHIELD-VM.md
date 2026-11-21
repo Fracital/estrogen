@@ -584,15 +584,31 @@ does, is still a large amount of further work. In rough dependency order:
 6. The rest of the expression surface: computed or method object-literal keys, a
    BigInt operand of `++`/`--`, tagged templates, and the other forms the
    compiler declines.
-7. A shared runtime bootstrap. Today a VM chunk inlines the runtime, which is
-   fine for the import-free chunks the slice compiles but would duplicate the
-   runtime across many chunks once the loader lands. The shield emits one
-   bootstrap and per-chunk register artifacts; estrogen's vendor pipeline is the
-   place to ship a shared runtime once there is more than one VM chunk per build.
-
 Until those land, the default-on VM protects the chunks it can compile and falls
 back for the rest, and the canary scan and re-parse keep every chunk safe either
 way.
+
+## Shared runtime (`--shared-runtime`)
+
+A VM chunk inlines its own runtime, pruned to the opcodes it uses but still the
+bulk of a small chunk: a one-line `export const a = 1 + 2;` compiles to about
+13.5 KB, almost all runtime. A directory of many VM chunks repeats it many times.
+
+`--shared-runtime` (the `shared_runtime` option, off by default) emits the full
+runtime once as a module at the dist root, under a stable hashed name, exporting
+the factory as `V`. Each eligible chunk drops its inline `const <vm> = <runtime>`
+and instead does `import { V as <vm> } from "<relative>/<hashed>.js"`. The module
+graph loads the shared file first, and the runtime reads each program's layout
+from its own `l` field, so one runtime runs chunks of every per-build layout.
+
+Only a chunk that already has `import` or `export` syntax is eligible, because it
+is already loaded as a module; a classic-script chunk cannot import, so it keeps
+the inline runtime. The per-file ChaCha pool and its decoder stay per chunk,
+since the key is per file; only the runtime is shared. The shared file is written
+after the walk (so it is never itself obfuscated) and carries the marker, so a
+re-run skips it. It applies to the directory walk, not a single in-memory chunk,
+and a build with one VM chunk gains nothing, so it is opt-in. On website2's
+client bundle (45 VM chunks) it cut the total JavaScript by 452 KB, 28.8%.
 
 ## estro.help build coverage
 
