@@ -1213,8 +1213,15 @@ impl Compiler {
                 self.exports.push("default".to_string());
                 Ok(())
             }
-            Statement::ForOfStatement(_) => {
-                Err(Unsupported("for-await-of loop outside the subset"))
+            Statement::ForOfStatement(s) => {
+                // A `for await` is only parsed in an async function, an async
+                // generator, or a module top level. Compile it everywhere except
+                // an async generator, which holds a handler across a suspension.
+                if self.fns.last().expect("frame").is_generator {
+                    Err(Unsupported("for-await-of in an async generator"))
+                } else {
+                    self.compile_for_await(&s.left, &s.right, &s.body, None)
+                }
             }
             Statement::WithStatement(_) => Err(Unsupported("with statement outside the subset")),
             Statement::DebuggerStatement(_) => {
@@ -1756,6 +1763,228 @@ impl Compiler {
         let loop_state = self.pop_loop();
         self.patch_all(&loop_state.break_sites, break_exit);
         self.patch_all(&loop_state.continue_sites, top);
+        Ok(())
+    }
+
+    fn emit_await(&mut self) {
+        let top = self.fns.last().expect("frame").is_module_main;
+        self.fns.last_mut().expect("frame").is_async = true;
+        self.emit0(if top { "AWAIT_TOP" } else { "AWAIT" });
+    }
+
+    /// Lower `for await (left of right) body`. The async iterator close lives in a
+    /// `finally`, whose `await` the async driver already drives, so the unwind
+    /// core needs no change. Equivalent to:
+    /// `const it = GetAsyncIterator(right); let abrupt=false, didErr=false, errVal;
+    ///  try { for(;;){ abrupt=false; const step=await it.next(); if(step.done) break;
+    ///  abrupt=true; <bind step.value>; <body> } } catch(e){ didErr=true; errVal=e }
+    ///  finally { if(abrupt && it.return){ try{ await it.return() }catch(ce){ if(!didErr) throw ce } }
+    ///  if(didErr) throw errVal }`. Only an identifier head (lexical, var, or an
+    /// assignment target) is supported; a destructuring or member head declines.
+    fn compile_for_await(
+        &mut self,
+        left: &ForStatementLeft<'_>,
+        right: &Expression<'_>,
+        body: &Statement<'_>,
+        label: Option<&str>,
+    ) -> R<()> {
+        if self.fns.last().expect("frame").is_generator {
+            return Err(Unsupported("for-await-of in a generator"));
+        }
+        // Validate the head up front so an unsupported head declines before any
+        // code is emitted.
+        let lexical_kind = match left {
+            ForStatementLeft::VariableDeclaration(decl) => {
+                if decl.declarations.len() != 1 || decl.declarations[0].init.is_some() {
+                    return Err(Unsupported("iterated binding declaration"));
+                }
+                if !matches!(
+                    &decl.declarations[0].id,
+                    BindingPattern::BindingIdentifier(_)
+                ) {
+                    return Err(Unsupported("for-await destructuring head"));
+                }
+                match decl.kind {
+                    VariableDeclarationKind::Let | VariableDeclarationKind::Const => {
+                        Some(lexical_kind(decl.kind)?)
+                    }
+                    VariableDeclarationKind::Var => None,
+                    _ => return Err(Unsupported("iterated declaration kind")),
+                }
+            }
+            _ => {
+                let target = left
+                    .as_assignment_target()
+                    .ok_or(Unsupported("for-await head kind"))?;
+                if !matches!(target, AssignmentTarget::AssignmentTargetIdentifier(_)) {
+                    return Err(Unsupported("for-await assignment head"));
+                }
+                None
+            }
+        };
+        let is_var_decl = matches!(left, ForStatementLeft::VariableDeclaration(_));
+
+        self.open_scope();
+        let it = self.declare_temp();
+        let abrupt = self.declare_temp();
+        let did_err = self.declare_temp();
+        let err_val = self.declare_temp();
+        let step = self.declare_temp();
+        let ret = self.declare_temp();
+
+        self.compile_expr(right)?;
+        self.emit0("GET_ASYNC_ITERATOR");
+        self.emit1("INIT_SLOT", pack_addr(0, it));
+        self.emit0("PUSH_FALSE");
+        self.emit1("INIT_SLOT", pack_addr(0, abrupt));
+        self.emit0("PUSH_FALSE");
+        self.emit1("INIT_SLOT", pack_addr(0, did_err));
+        self.emit0("PUSH_UNDEF");
+        self.emit1("INIT_SLOT", pack_addr(0, err_val));
+
+        // try { <loop> } catch (e) { didErr = true; errVal = e } finally { <close> }
+        let try_scope_depth = self.scopes.len();
+        let finally_handler = self.emit_jump("PUSH_FINALLY");
+        self.push_handler(HandlerKind::Finally {
+            scope_depth: try_scope_depth,
+        });
+        let catch_jump = self.emit_jump("PUSH_HANDLER");
+        self.push_handler(HandlerKind::Catch);
+
+        let l_top = self.code_len();
+        // abrupt = false
+        self.emit0("PUSH_FALSE");
+        self.emit1("STORE_SLOT", pack_addr(0, abrupt));
+        self.emit0("POP");
+        // step = await it.next()
+        self.emit1("LOAD_SLOT", pack_addr(0, it));
+        self.emit0("DUP");
+        let next_i = self.consts.add_str("next");
+        self.emit1("GET_PROP", next_i as i64);
+        self.emit1("CALL_METHOD", 0);
+        self.emit_await();
+        self.emit1("STORE_SLOT", pack_addr(0, step));
+        self.emit0("POP");
+        // if step.done: break
+        self.emit1("LOAD_SLOT", pack_addr(0, step));
+        let done_i = self.consts.add_str("done");
+        self.emit1("GET_PROP", done_i as i64);
+        let done_exit = self.emit_jump("JMP_IF_TRUE");
+        // abrupt = true
+        self.emit0("PUSH_TRUE");
+        self.emit1("STORE_SLOT", pack_addr(0, abrupt));
+        self.emit0("POP");
+
+        // A break/continue in the body targets this loop. break lands after the
+        // loop (still inside the try, so its abrupt=true reaches the finally);
+        // continue lands at l_cont (closing a per-iteration scope first).
+        let loop_base = self.scopes.len();
+        self.push_loop(loop_base, loop_base, false, label);
+
+        // bind step.value to the head
+        if let Some(kind) = lexical_kind {
+            let name = decl_head_name(left);
+            self.open_scope();
+            let slot = self.add_local(name);
+            self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
+            self.emit1("LOAD_SLOT", pack_addr(1, step));
+            let value_i = self.consts.add_str("value");
+            self.emit1("GET_PROP", value_i as i64);
+            self.emit1("INIT_SLOT", pack_addr(0, slot));
+        } else {
+            self.emit1("LOAD_SLOT", pack_addr(0, step));
+            let value_i = self.consts.add_str("value");
+            self.emit1("GET_PROP", value_i as i64);
+            if is_var_decl {
+                self.emit_store_name(decl_head_name(left));
+                self.emit0("POP");
+            } else {
+                self.assign_leaf(
+                    left.as_assignment_target().expect("assignment target"),
+                )?;
+            }
+        }
+
+        self.compile_statement(body, false)?;
+        let l_cont = self.code_len();
+        if lexical_kind.is_some() {
+            self.close_scope();
+        }
+        self.emit1("JMP", l_top as i64);
+
+        let loop_end = self.code_len();
+        self.patch_to(done_exit, loop_end);
+        let lp = self.pop_loop();
+        self.patch_all(&lp.break_sites, loop_end);
+        self.patch_all(&lp.continue_sites, l_cont);
+
+        // end of try body: drop the catch handler and jump past the catch.
+        self.emit0("POP_HANDLER");
+        self.pop_handler();
+        let after_catch = self.emit_jump("JMP");
+        // catch (e): the exception is on the stack. errVal = e; didErr = true.
+        self.patch_here(catch_jump);
+        self.emit1("STORE_SLOT", pack_addr(0, err_val));
+        self.emit0("POP");
+        self.emit0("PUSH_TRUE");
+        self.emit1("STORE_SLOT", pack_addr(0, did_err));
+        self.emit0("POP");
+        self.patch_here(after_catch);
+
+        // finally: run with the completion record on the stack. The body below is
+        // stack neutral, leaving that record for END_FINALLY, except on a throw
+        // path, which unwinds.
+        self.emit0("POP_HANDLER");
+        self.pop_handler();
+        self.emit0("PUSH_COMPLETION_NORMAL");
+        self.patch_here(finally_handler);
+        let floor = self.fns.last().expect("frame").loops.len();
+        self.fns.last_mut().expect("frame").finally_floors.push(floor);
+
+        // if (abrupt && it.return != null) { try { await it.return() } catch (ce) { if (!didErr) throw ce } }
+        self.emit1("LOAD_SLOT", pack_addr(0, abrupt));
+        let skip_close = self.emit_jump("JMP_IF_FALSE");
+        self.emit1("LOAD_SLOT", pack_addr(0, it));
+        let return_i = self.consts.add_str("return");
+        self.emit1("GET_PROP", return_i as i64);
+        self.emit1("STORE_SLOT", pack_addr(0, ret));
+        self.emit0("POP");
+        self.emit1("LOAD_SLOT", pack_addr(0, ret));
+        let no_return = self.emit_jump("JMP_IF_FALSE");
+        // try { await it.return() } catch (ce) { if (!didErr) throw ce }
+        let close_catch = self.emit_jump("PUSH_HANDLER");
+        self.push_handler(HandlerKind::Catch);
+        self.emit1("LOAD_SLOT", pack_addr(0, it));
+        self.emit1("LOAD_SLOT", pack_addr(0, ret));
+        self.emit1("CALL_METHOD", 0);
+        self.emit_await();
+        self.emit0("POP");
+        self.emit0("POP_HANDLER");
+        self.pop_handler();
+        let after_close = self.emit_jump("JMP");
+        self.patch_here(close_catch);
+        // catch (ce): [ce]. if didErr swallow, else rethrow.
+        self.emit1("LOAD_SLOT", pack_addr(0, did_err));
+        let swallow = self.emit_jump("JMP_IF_TRUE");
+        self.emit0("THROW");
+        self.patch_here(swallow);
+        self.emit0("POP");
+        self.patch_here(after_close);
+        self.patch_here(no_return);
+        self.patch_here(skip_close);
+
+        // if (didErr) throw errVal
+        self.emit1("LOAD_SLOT", pack_addr(0, did_err));
+        let no_rethrow = self.emit_jump("JMP_IF_FALSE");
+        self.emit1("LOAD_SLOT", pack_addr(0, err_val));
+        self.emit0("THROW");
+        self.patch_here(no_rethrow);
+
+        self.fns.last_mut().expect("frame").finally_floors.pop();
+        let end = self.emit_jump("END_FINALLY");
+        self.patch_here(end);
+
+        self.close_scope();
         Ok(())
     }
 
@@ -3998,6 +4227,18 @@ fn binding_identifier<'a, 'b>(
     match pat {
         BindingPattern::BindingIdentifier(id) => Ok(id),
         _ => Err(Unsupported("destructuring binding")),
+    }
+}
+
+/// The single identifier name of a `for-await` declaration head. Only called
+/// after the head is validated as a one-binding identifier declaration.
+fn decl_head_name<'a>(left: &'a ForStatementLeft<'a>) -> &'a str {
+    match left {
+        ForStatementLeft::VariableDeclaration(decl) => match &decl.declarations[0].id {
+            BindingPattern::BindingIdentifier(id) => id.name.as_str(),
+            _ => unreachable!("for-await head validated as an identifier"),
+        },
+        _ => unreachable!("for-await decl head"),
     }
 }
 

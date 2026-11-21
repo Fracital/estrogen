@@ -817,6 +817,16 @@ const ASYNC_CASES: &[&str] = &[
     "class A { async base() { return await Promise.resolve(10); } } class B extends A { async run() { return (await super.base()) + 5; } } new B().run()",
     // an async generator method, driven by hand
     "class K { async *ag() { yield await Promise.resolve(3); yield 4; } } const it = new K().ag(); (async () => { const r = []; r.push((await it.next()).value); r.push((await it.next()).value); const d = await it.next(); r.push(d.done); return r; })()",
+    // for-await over a plain async generator, normal completion (no close call)
+    "async function* g() { yield 1; yield await Promise.resolve(2); yield 3; } (async () => { let s = 0; for await (const x of g()) s += x; return s; })()",
+    // for-await over a sync iterable of promises and plain values (async-from-sync)
+    "(async () => { const r = []; for await (const x of [Promise.resolve(1), 2, Promise.resolve(3)]) r.push(x); return r; })()",
+    // a manual async iterator records next()/return(); break closes it after x=2
+    "(async () => { let i = 0; const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { log.push('n'); const d = i >= 3; const v = i + 1; i++; return Promise.resolve(d ? { value: 0, done: true } : { value: v, done: false }); }, return() { log.push('r'); return Promise.resolve({ value: 0, done: true }); } }; for await (const x of it) { log.push('b' + x); if (x === 2) break; } return log; })()",
+    // return from the body closes the iterator; the returned value is the result
+    "(async () => { let i = 0; const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { log.push('n'); const v = i + 1; i++; return Promise.resolve({ value: v, done: false }); }, return() { log.push('r'); return Promise.resolve({ value: 0, done: true }); } }; const run = async () => { for await (const x of it) { log.push('b' + x); if (x === 1) return 'early'; } return 'done'; }; const out = await run(); return [out, log]; })()",
+    // a body throw closes the iterator and propagates; a close that also throws is swallowed
+    "(async () => { let i = 0; const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { log.push('n'); const v = i + 1; i++; return Promise.resolve({ value: v, done: false }); }, return() { log.push('r'); throw new Error('closeErr'); } }; try { for await (const x of it) { log.push('b' + x); throw new Error('bodyErr'); } } catch (e) { log.push('c:' + e.message); } return log; })()",
 ];
 
 #[test]
@@ -897,9 +907,11 @@ fn unsupported_constructs_decline() {
         // the handler is live too, so it declines the same as a yield does
         "async function* g() { try { await 1; } finally {} }",
         "async function* g() { for (const x of [1]) { await x; } }",
-        // yield* in an async generator and a consumer for-await still decline
+        // yield* in an async generator still declines; a for-await in an async
+        // generator declines (it holds a handler across the await), while a plain
+        // async function's for-await compiles (see the for-await parity test).
         "async function* g() { yield* [1, 2]; }",
-        "async function f() { for await (const x of []) {} }",
+        "async function* g() { for await (const x of []) { yield x; } }",
         "const o = { value: 7, get: function () { return this.value; } }; (o?.get)()",
         "function f() { const x = 7; return eval('x'); } f()",
         // a break or continue inside a finally that escapes it would abandon the
@@ -2055,16 +2067,17 @@ fn unsupported_chunk_still_declines_at_the_api() {
         seed: Some(b"fallback-seed".to_vec()),
         ..Options::default()
     };
-    // A for-await-of loop is still outside the subset, so the VM declines it
-    // (private members now compile).
+    // A direct eval is outside the subset, so the VM declines it (for-await-of
+    // now compiles; an async generator holding a handler across a suspension
+    // still declines).
     let declined = try_compile_chunk(
-        "async function f() { for await (const x of []) { x; } }\n",
+        "function f() { const x = 7; return eval('x'); } f();\n",
         &opts,
     )
     .expect("compile should not error");
     assert!(
         declined.is_none(),
-        "an out-of-subset class chunk must decline to the fallback path"
+        "an out-of-subset chunk must decline to the fallback path"
     );
 }
 

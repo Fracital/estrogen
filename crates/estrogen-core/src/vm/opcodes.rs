@@ -156,6 +156,7 @@ pub const OP_NAMES: &[&str] = &[
     "OBJ_DEFINE_SETTER_DYN",
     "BUILD_CLASS_DYN",
     "PUSH_ITERATOR",
+    "GET_ASYNC_ITERATOR",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -309,7 +310,9 @@ pub fn arity(name: &str) -> usize {
         | "OBJ_DEFINE_GETTER_DYN"
         | "OBJ_DEFINE_SETTER_DYN"
         // Pops the iterator wrapper into a new iterator handler; no operand.
-        | "PUSH_ITERATOR" => 0,
+        | "PUSH_ITERATOR"
+        // Replaces the top object with its async iterator; no operand.
+        | "GET_ASYNC_ITERATOR" => 0,
         other => panic!("estrogen vm: unknown opcode {other}"),
     }
 }

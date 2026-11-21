@@ -441,9 +441,16 @@ falls back. The subset:
   driver. Calling it returns an async iterator whose `next`/`throw`/`return`
   return promises of `{ value, done }`, queued so they settle in order. The body
   may both `await` and `yield`; an awaited rejection propagates out of the
-  pending `next`. `yield*` in an async generator and a consumer `for await` are
-  not ported, and a `try`, `for`/`of`, or `for`/`in` whose handler is live across
-  an `await` or `yield` still declines, since its return and throw would settle a
+  pending `next`. A `for await (x of obj)` loop in an async function (or at a
+  module top level) compiles: it lowers to a `try`/`catch`/`finally` around a
+  loop whose finally runs `await it.return()` on an abrupt exit, so the async
+  close rides the finally the async driver already drives, with no change to the
+  unwind core. A `GET_ASYNC_ITERATOR` op gets `obj[Symbol.asyncIterator]()`, or
+  wraps a sync iterator as async-from-sync. Only an identifier head (lexical,
+  `var`, or an assignment target) is supported; a destructuring or member head
+  declines. `yield*` in an async generator is not ported, and a `try`, `for`/`of`,
+  `for`/`in`, or `for await` whose handler is live across an `await` or `yield` in
+  an async generator still declines, since its return and throw would settle a
   promise through an async close that is not ported.
 
 Falls back (declines, so the literal and name passes run instead):

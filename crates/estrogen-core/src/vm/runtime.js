@@ -128,7 +128,7 @@
 		OP_DYNAMIC_IMPORT = _n++, OP_IMPORT_META = _n++, OP_AWAIT_TOP = _n++, OP_SET_COMPLETION = _n++,
 		OP_LOAD_ARGUMENTS = _n++, OP_YIELD = _n++, OP_YIELD_STAR = _n++,
 		OP_OBJ_DEFINE_GETTER_DYN = _n++, OP_OBJ_DEFINE_SETTER_DYN = _n++,
-		OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++;
+		OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++, OP_GET_ASYNC_ITERATOR = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -1137,6 +1137,48 @@
 			},
 		});
 	};
+	// GetIterator(obj, async): the async iterator, or a sync iterator wrapped as
+	// async-from-sync so `await it.next()`/`it.return()` give {value, done} with
+	// the value awaited. for-await-of calls .next()/.return() on the pushed object
+	// directly and awaits each result.
+	HANDLERS[OP_GET_ASYNC_ITERATOR] = (frame) => {
+		const obj = frame.stack.pop();
+		const asyncMethod = obj == null ? undefined : obj[Symbol.asyncIterator];
+		if (asyncMethod != null) {
+			if (typeof asyncMethod !== 'function')
+				throw new TypeError('Value is not async iterable');
+			const it = Reflect.apply(asyncMethod, obj, []);
+			if (it == null || (typeof it !== 'object' && typeof it !== 'function'))
+				throw new TypeError('Iterator method must return an object');
+			frame.stack.push(it);
+			return;
+		}
+		const syncMethod = obj == null ? undefined : obj[Symbol.iterator];
+		if (typeof syncMethod !== 'function')
+			throw new TypeError('Value is not async iterable');
+		const sync = Reflect.apply(syncMethod, obj, []);
+		if (
+			sync == null ||
+			(typeof sync !== 'object' && typeof sync !== 'function')
+		)
+			throw new TypeError('Iterator method must return an object');
+		const wrap = (r) => {
+			if (r == null || (typeof r !== 'object' && typeof r !== 'function'))
+				throw new TypeError('Iterator result must be an object');
+			const done = !!r.done;
+			return Promise.resolve(r.value).then((v) => ({ value: v, done }));
+		};
+		frame.stack.push({
+			next() {
+				return wrap(Reflect.apply(sync.next, sync, []));
+			},
+			return(value) {
+				const method = sync.return;
+				if (method == null) return Promise.resolve({ value, done: true });
+				return wrap(Reflect.apply(method, sync, []));
+			},
+		});
+	};
 	// Array destructuring steps. The iterator wrapper (from GET_ITERATOR) stays
 	// on the stack so later elements keep pulling from it; the value, or the
 	// remaining values as an array, is pushed above it.
@@ -1276,7 +1318,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'00000001000001111111111111111111111111110000000000000000000000000000010101011111111111000100000010011100100000110011010101010111111100000000010';
+			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
