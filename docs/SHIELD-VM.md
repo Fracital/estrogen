@@ -166,12 +166,24 @@ and `PoolBuilder::push_bytes`), and the chunk's program argument becomes
 `JSON.parse(<td>.decode(<d>(<pool>(0))))`, where `<d>` is the emitted
 decompressor and `<td>` a `TextDecoder`.
 
-The decision is per chunk and automatic: compression runs only when the saved
-base64 beats the bytes the decompressor adds, so a chunk that does not win is
-byte-identical to the uncompressed form and ships no decompressor. On the real
-197 KB ruffle program the chunk dropped from 296 KB to 129 KB (a 56% cut). A
-Huffman layer would approach gzip but needs a larger decoder, so it is left as a
-later option.
+A second stage can shrink the program further: a canonical Huffman pass over the
+LZSS bytes (`huffman_pack`). Its layout is the byte count as unsigned LEB128, 256
+bytes of per-symbol code lengths, then the codes packed most significant bit
+first; a code is capped at 24 bits, and a rarer skew that would need a longer one
+makes the pass decline. The Huffman chunk's program argument gains the extra
+decoder, `JSON.parse(<td>.decode(<d>(<h>(<pool>(0)))))`, where `<h>` reverses the
+Huffman pass to the LZSS bytes and `<d>` reverses those to the JSON.
+
+The decision is per chunk and automatic. `emit_chunk` costs three schemes by
+their final base64 plus the exact bytes each adds to the chunk: the plain pooled
+string, LZSS (one decoder), and LZSS then Huffman (two decoders, fewer data
+bytes). It takes the smallest, so a chunk ships only the decoders its scheme
+uses, and one below the 1024-byte floor or that no scheme shrinks is
+byte-identical to the uncompressed form with no decoder. On the real 197 KB
+ruffle program LZSS alone drops the chunk from 296 KB to 129 KB (a 56% cut), and
+the Huffman pass takes it to about 120 KB (a 60% cut). A full DEFLATE-style entropy code over
+the match tokens with a larger window would approach gzip's ratio but needs a
+much larger decoder, so it is left as a later option.
 
 The runtime execution core ships mangled and minified. `vm/runtime.js` is the
 maintainable source, with comments and Prettier formatting (tabs, single quotes).
