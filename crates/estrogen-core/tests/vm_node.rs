@@ -907,9 +907,10 @@ fn unsupported_constructs_decline() {
         "for (;;) { try { x(); } finally { continue; } }",
         // a labeled jump that crosses a catch (not a finally) is not routed
         "outer: for (;;) { try { break outer; } catch (e) {} }",
-        // an escaping jump out of a for-of across a try would skip the iterator
-        // close, so it declines.
-        "for (const x of [1, 2]) { try { if (x === 1) break; } finally {} }",
+        // an unlabeled break/continue out of a for-of across a try now compiles
+        // (the trampoline closes or keeps the iterator); a labeled jump whose
+        // target is the for-of is not routed through it yet, so it declines.
+        "outer: for (const x of [1, 2]) { try { if (x === 1) break outer; } finally {} }",
         "try { throw { x: 1 }; } catch ({ x }) {}",
         // a closure in the update runs in the canonical scope, not the
         // per-iteration one, so the capturing update still declines
@@ -1295,6 +1296,70 @@ fn vm_return_across_finally_and_iterator_matches_native() {
         assert_eq!(
             vm_out, native_out,
             "return across finally and iterator changed: {source}"
+        );
+    }
+}
+
+/// A `break` or `continue` that leaves a `for-of` loop from inside a `try`
+/// routes through the finally trampoline and then handles the loop's iterator in
+/// handler-stack order: a break runs the crossed finallys then closes the
+/// iterator, a continue runs the finallys and leaves the iterator open so the
+/// next iteration advances it; a crossed catch (no finally) is popped and the
+/// iterator closed. Each source runs natively and as its VM chunk; the observed
+/// ordered log, value, and error are compared.
+#[test]
+fn vm_break_continue_out_of_for_of_matches_native() {
+    if !node_available("vm_break_continue_out_of_for_of_matches_native") {
+        return;
+    }
+    let prelude = "import 'data:text/javascript,';\n\
+        function mk(tag, boom, log) {\n\
+        \tlet i = 0;\n\
+        \treturn { [Symbol.iterator]() { return this; },\n\
+        \t\tnext() { return i < 3 ? { value: tag + (i++), done: false } : { value: undefined, done: true }; },\n\
+        \t\treturn() { log.push('c' + tag); if (boom) throw new Error('boom' + tag); return { done: true }; } };\n\
+        }\n";
+    let cases = [
+        // break from inside a try/finally: the finally runs, then the iterator
+        // closes, then the loop is left.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { if (a === 'A1') break; log.push('b' + a); } finally { log.push('f' + a); } } return 'done'; } globalThis.__r = [f(), log];",
+        // continue from inside a try/finally: the finally runs, the iterator stays
+        // open, the loop advances; a normal exhaustion does not call return().
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { if (a === 'A1') continue; log.push('b' + a); } finally { log.push('f' + a); } } return 'done'; } globalThis.__r = [f(), log];",
+        // break crossing a catch only (no finally): the catch is popped and the
+        // iterator closes.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { if (a === 'A1') break; log.push('b' + a); } catch (e) {} } return 'done'; } globalThis.__r = [f(), log];",
+        // break across two nested finallys out of the for-of: inner then outer
+        // run, then the iterator closes.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { try { if (a === 'A0') break; } finally { log.push('in' + a); } } finally { log.push('out' + a); } } return 'done'; } globalThis.__r = [f(), log];",
+        // continue across two nested finallys: both run each iteration, the
+        // iterator stays open.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { try { if (a === 'A1') continue; } finally { log.push('in' + a); } } finally { log.push('out' + a); } } return 'done'; } globalThis.__r = [f(), log];",
+        // the iterator's return() throws on the break close: the throw replaces
+        // the completion and leaves the function.
+        "const log = []; function f(){ for (const a of mk('A', true, log)) { try { if (a === 'A1') break; } finally { log.push('f' + a); } } return 'none'; } let r, e = null; try { r = f(); } catch (x) { e = x.message; } globalThis.__r = [log, r, e];",
+    ];
+    for (i, source) in cases.iter().enumerate() {
+        let full = format!("{prelude}{source}");
+        let output = try_compile_chunk(
+            &full,
+            &Options {
+                seed: Some(b"vm-break-forof".to_vec()),
+                ..Options::default()
+            },
+        )
+        .expect("VM compile")
+        .unwrap_or_else(|| panic!("VM declined a break/continue out of a for-of: {source}"));
+        assert!(output.contains("JSON.parse("), "not VM bytecode: {source}");
+        let native = format!("{full}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let vm = format!("{output}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let (ok_native, native_out, native_err) = run_node(&native, &format!("bcforof-native-{i}"));
+        assert!(ok_native, "native break-out-of-for-of failed: {native_err}");
+        let (ok_vm, vm_out, vm_err) = run_node(&vm, &format!("bcforof-vm-{i}"));
+        assert!(ok_vm, "VM break-out-of-for-of failed: {vm_err}");
+        assert_eq!(
+            vm_out, native_out,
+            "break/continue out of a for-of changed: {source}"
         );
     }
 }
