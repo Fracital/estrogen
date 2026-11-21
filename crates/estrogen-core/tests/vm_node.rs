@@ -1161,6 +1161,63 @@ fn vm_return_across_nested_iterators_matches_native() {
     }
 }
 
+/// A `return` that leaves a `try`/`finally` while a `for-of` iterator is open
+/// runs the finally and closes the iterator in handler-stack order: a finally
+/// inside the loop runs before the loop's iterator closes, a finally outside the
+/// loop runs after, and a close that throws replaces the return with that throw
+/// which still runs an outer finally. Each source runs natively and as its VM
+/// chunk; the observed ordered log, value, and error are compared.
+#[test]
+fn vm_return_across_finally_and_iterator_matches_native() {
+    if !node_available("vm_return_across_finally_and_iterator_matches_native") {
+        return;
+    }
+    let prelude = "import 'data:text/javascript,';\n\
+        function mk(tag, boom, log) {\n\
+        \tlet i = 0;\n\
+        \treturn { [Symbol.iterator]() { return this; },\n\
+        \t\tnext() { return i < 3 ? { value: tag + (i++), done: false } : { value: undefined, done: true }; },\n\
+        \t\treturn() { log.push('c' + tag); if (boom) throw new Error('boom' + tag); return { done: true }; } };\n\
+        }\n";
+    let cases = [
+        // finally inside the loop: it runs, then the loop's iterator closes.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { if (a === 'A1') return 'ret'; log.push('b' + a); } finally { log.push('f' + a); } } return 'none'; } globalThis.__r = [log, f()];",
+        // finally outside the loop: the iterator closes, then the finally runs.
+        "const log = []; function f(){ try { for (const a of mk('A', false, log)) { if (a === 'A1') return 'ret'; } } finally { log.push('out'); } return 'none'; } globalThis.__r = [log, f()];",
+        // nested: inner iterator closes, the finally between runs, outer closes.
+        "const log = []; function f(){ for (const a of mk('A', false, log)) { try { for (const b of mk('B', false, log)) { if (b === 'B0') return a + b; } } finally { log.push('f' + a); } } return 'none'; } globalThis.__r = [log, f()];",
+        // the close throws: the throw replaces the return and the outer finally
+        // still runs before it leaves the function.
+        "const log = []; function f(){ try { for (const a of mk('A', true, log)) { if (a === 'A1') return 'ret'; } } finally { log.push('out'); } return 'none'; } let r, e = null; try { r = f(); } catch (x) { e = x.message; } globalThis.__r = [log, r, e];",
+    ];
+    for (i, source) in cases.iter().enumerate() {
+        let full = format!("{prelude}{source}");
+        let output = try_compile_chunk(
+            &full,
+            &Options {
+                seed: Some(b"vm-return-finally-iter".to_vec()),
+                ..Options::default()
+            },
+        )
+        .expect("VM compile")
+        .unwrap_or_else(|| panic!("VM declined a return across a finally and iterator: {source}"));
+        assert!(output.contains("JSON.parse("), "not VM bytecode: {source}");
+        let native = format!("{full}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let vm = format!("{output}\nconsole.log(JSON.stringify(globalThis.__r));");
+        let (ok_native, native_out, native_err) = run_node(&native, &format!("retfin-native-{i}"));
+        assert!(
+            ok_native,
+            "native return-across-finally failed: {native_err}"
+        );
+        let (ok_vm, vm_out, vm_err) = run_node(&vm, &format!("retfin-vm-{i}"));
+        assert!(ok_vm, "VM return-across-finally failed: {vm_err}");
+        assert_eq!(
+            vm_out, native_out,
+            "return across finally and iterator changed: {source}"
+        );
+    }
+}
+
 /// A labeled `break`/`continue` that crosses one or more `finally` blocks (but
 /// no for-of iterator) runs each crossed finally before transferring, using the
 /// same trampoline the unlabeled jump uses. Each source runs natively and as its

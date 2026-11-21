@@ -44,6 +44,11 @@
 	// normal completion falls through, a throw rethrows, a return re-returns.
 	const HANDLER_CATCH = 0;
 	const HANDLER_FINALLY = 1;
+	// A for-of iterator handler. It carries the iterator record, and on any
+	// abrupt completion that unwinds past it (throw, return, or a break/continue
+	// trampoline) the iterator is closed in handler-stack order, so a finally
+	// that sits between the completion and the iterator runs first.
+	const HANDLER_ITERATOR = 2;
 	const DONE_NORMAL = 0;
 	const DONE_THROW = 1;
 	const DONE_RETURN = 2;
@@ -65,6 +70,12 @@
 				frame.completions.push({ kind: DONE_JUMP, t: target, s: stop });
 				frame.pc = h.pc;
 				return null;
+			}
+			if (h.type === HANDLER_ITERATOR) {
+				// Closing the iterator may throw; that replaces the jump with a
+				// throw that keeps unwinding the handlers still below here.
+				h.iterator.close();
+				continue;
 			}
 			// a catch handler crossed on the way out: discard it.
 		}
@@ -117,7 +128,7 @@
 		OP_DYNAMIC_IMPORT = _n++, OP_IMPORT_META = _n++, OP_AWAIT_TOP = _n++, OP_SET_COMPLETION = _n++,
 		OP_LOAD_ARGUMENTS = _n++, OP_YIELD = _n++, OP_YIELD_STAR = _n++,
 		OP_OBJ_DEFINE_GETTER_DYN = _n++, OP_OBJ_DEFINE_SETTER_DYN = _n++,
-		OP_BUILD_CLASS_DYN = _n++;
+		OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -637,6 +648,13 @@
 	};
 	HANDLERS[OP_POP_HANDLER] = (frame) => {
 		frame.handlers.pop();
+	};
+	// A for-of iterator handler over the loop body. It carries the iterator
+	// record popped from the stack; the unwind paths (doReturn, doJump, the
+	// throw unwind) close it in handler-stack order on an abrupt completion.
+	// Normal per-iteration completion drops it with POP_HANDLER.
+	HANDLERS[OP_PUSH_ITERATOR] = (frame) => {
+		frame.handlers.push({ type: HANDLER_ITERATOR, iterator: frame.stack.pop() });
 	};
 	// A finally handler. It stays on the stack while the try body and any catch
 	// run, so an abrupt completion (throw, return) that crosses it routes a
@@ -1251,7 +1269,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'0000000100000111111111111111111111111111000000000000000000000000000001010101111111111100010000001001110010000011001101010101011111110000000001';
+			'00000001000001111111111111111111111111110000000000000000000000000000010101011111111111000100000010011100100000110011010101010111111100000000010';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -1653,6 +1671,12 @@
 					frame.pc = handler.pc;
 					return null;
 				}
+				if (handler.type === HANDLER_ITERATOR) {
+					// IteratorClose on the way out of a return. A throw from the
+					// iterator's return() replaces the return with that throw,
+					// which then unwinds the handlers still below here.
+					handler.iterator.close();
+				}
 			}
 			return { type: SIG_RETURN, value };
 		}
@@ -1665,17 +1689,26 @@
 		// frame. Shared by the synchronous dispatch loop and the async driver's
 		// rejection path.
 		function unwindFrame(frame, error) {
-			const handler = frame.handlers.pop();
-			if (!handler) return false;
-			frame.scope = handler.scope;
-			frame.stack.length = handler.stackLength;
-			if (handler.type === HANDLER_FINALLY) {
-				frame.completions.push({ kind: DONE_THROW, value: error });
-			} else {
-				frame.stack.push(error);
+			while (frame.handlers.length) {
+				const handler = frame.handlers.pop();
+				if (handler.type === HANDLER_ITERATOR) {
+					// IteratorClose with the pending throw: a throw from the
+					// iterator's return() is swallowed, and the original error
+					// keeps unwinding the handlers below.
+					handler.iterator.close(error, true);
+					continue;
+				}
+				frame.scope = handler.scope;
+				frame.stack.length = handler.stackLength;
+				if (handler.type === HANDLER_FINALLY) {
+					frame.completions.push({ kind: DONE_THROW, value: error });
+				} else {
+					frame.stack.push(error);
+				}
+				frame.pc = handler.pc;
+				return true;
 			}
-			frame.pc = handler.pc;
-			return true;
+			return false;
 		}
 
 		// The one interpreter loop. Returns a frame signal { type, value }: a

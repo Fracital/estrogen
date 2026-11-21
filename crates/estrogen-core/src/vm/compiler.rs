@@ -1155,7 +1155,9 @@ impl Compiler {
                     Some(arg) => self.compile_expr(arg)?,
                     None => self.emit0("PUSH_UNDEF"),
                 }
-                self.close_iterators_for_return()?;
+                // The runtime's doReturn closes every open for-of iterator as it
+                // unwinds the handler stack, interleaved with any finally it
+                // crosses, so no iterator close is emitted inline here.
                 self.emit0("RETURN");
                 Ok(())
             }
@@ -1234,24 +1236,6 @@ impl Compiler {
         // compiles; one that can suspend inside declines.
         if self.fns.last().expect("frame").is_generator && try_statement_suspends(stmt) {
             return Err(Unsupported("try in a generator"));
-        }
-        // A return that leaves a try while a for-of iterator is still open needs
-        // multi-iterator unwinding that is not ported; decline for both the
-        // catch and finally forms.
-        if contains_return_stmt(&stmt.block.body)
-            && self
-                .fns
-                .last()
-                .expect("frame")
-                .loops
-                .iter()
-                .any(|loop_state| {
-                    loop_state
-                        .iterator
-                        .is_some_and(|iterator| iterator.handler_active)
-                })
-        {
-            return Err(Unsupported("return inside try in iterated loop"));
         }
         let catch = stmt.handler.as_ref();
         let finalizer = stmt.finalizer.as_ref();
@@ -1702,7 +1686,16 @@ impl Compiler {
             self.assign_leaf(target.expect("assignment target"))?;
         }
 
-        let caught = self.emit_jump("PUSH_HANDLER");
+        // Push an iterator handler over the body. On any abrupt completion that
+        // unwinds past it (a throw, a return, or a break/continue routed through
+        // the finally trampoline) the runtime closes the iterator, in handler-
+        // stack order so a finally between the completion and the iterator runs
+        // first. A throw closes it with the throw flag (a close error is
+        // swallowed) and keeps propagating; normal per-iteration completion drops
+        // it with POP_HANDLER below.
+        let it_depth = self.scopes.len() - 1 - head_scope_index;
+        self.emit1("LOAD_SLOT", pack_addr(it_depth, iterator));
+        self.emit0("PUSH_ITERATOR");
         self.push_handler(HandlerKind::Iterator);
         // The loop body runs above its own iterator handler, so a jump out of
         // the body does not count that handler among the ones it crosses.
@@ -1730,23 +1723,6 @@ impl Compiler {
             .handler_active = false;
         self.emit0("POP_HANDLER");
         self.pop_handler();
-        let after_catch = self.emit_jump("JMP");
-        self.patch_here(caught);
-        let error_slot = self.add_local("\0iteration-error");
-        self.emit1("DECLARE_SLOT", (error_slot as i64) << 2);
-        self.emit1("INIT_SLOT", pack_addr(0, error_slot));
-        let iter_depth = self.scopes.len() - depth;
-        self.emit1("LOAD_SLOT", pack_addr(iter_depth, iterator));
-        self.emit0("DUP");
-        let close = self.consts.add_str("close");
-        self.emit1("GET_PROP", close as i64);
-        self.emit1("LOAD_SLOT", pack_addr(0, error_slot));
-        self.emit0("PUSH_TRUE");
-        self.emit1("CALL_METHOD", 2);
-        self.emit0("POP");
-        self.emit1("LOAD_SLOT", pack_addr(0, error_slot));
-        self.emit0("THROW");
-        self.patch_here(after_catch);
         if lexical {
             self.close_scope();
         }
@@ -3469,30 +3445,6 @@ impl Compiler {
         self.emit0("POP");
     }
 
-    fn close_iterators_for_return(&mut self) -> R<()> {
-        let iterators: Vec<_> = self
-            .fns
-            .last()
-            .expect("frame")
-            .loops
-            .iter()
-            .filter_map(|loop_state| loop_state.iterator)
-            .filter(|iterator| iterator.handler_active)
-            .collect();
-        // Close each open for-of iterator innermost first. Popping a handler just
-        // before closing its iterator leaves every outer iterator handler live, so
-        // if an inner `return()` throws, the next outer handler catches it, closes
-        // its own iterator with the throw flag, and rethrows, which is what
-        // IteratorClose does for a nested abrupt return. No try/finally sits
-        // between the return and these iterators here: a return that crosses a
-        // finally while an iterator is open declines earlier in compile_try.
-        for iterator in iterators.into_iter().rev() {
-            self.emit0("POP_HANDLER");
-            self.emit_close_iterator(iterator);
-        }
-        Ok(())
-    }
-
     fn pop_loop(&mut self) -> LoopState {
         self.fns
             .last_mut()
@@ -3948,38 +3900,6 @@ fn collect_function_var_stmt(stmt: &Statement<'_>, names: &mut Vec<String>) -> R
         _ => {}
     }
     Ok(())
-}
-
-fn contains_return_stmt(stmts: &[Statement<'_>]) -> bool {
-    stmts.iter().any(|stmt| match stmt {
-        Statement::ReturnStatement(_) => true,
-        Statement::BlockStatement(block) => contains_return_stmt(&block.body),
-        Statement::IfStatement(s) => {
-            contains_return_stmt(std::slice::from_ref(&s.consequent))
-                || s.alternate
-                    .as_ref()
-                    .is_some_and(|alt| contains_return_stmt(std::slice::from_ref(alt)))
-        }
-        Statement::WhileStatement(s) => contains_return_stmt(std::slice::from_ref(&s.body)),
-        Statement::DoWhileStatement(s) => contains_return_stmt(std::slice::from_ref(&s.body)),
-        Statement::ForStatement(s) => contains_return_stmt(std::slice::from_ref(&s.body)),
-        Statement::ForOfStatement(s) => contains_return_stmt(std::slice::from_ref(&s.body)),
-        Statement::ForInStatement(s) => contains_return_stmt(std::slice::from_ref(&s.body)),
-        Statement::SwitchStatement(s) => s
-            .cases
-            .iter()
-            .any(|case| contains_return_stmt(&case.consequent)),
-        Statement::TryStatement(s) => {
-            contains_return_stmt(&s.block.body)
-                || s.handler
-                    .as_ref()
-                    .is_some_and(|h| contains_return_stmt(&h.body.body))
-                || s.finalizer
-                    .as_ref()
-                    .is_some_and(|b| contains_return_stmt(&b.body))
-        }
-        _ => false,
-    })
 }
 
 /// Whether a `yield`, `yield*`, or `await` appears anywhere inside a node. A
