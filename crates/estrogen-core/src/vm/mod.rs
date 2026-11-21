@@ -342,6 +342,13 @@ fn emit_chunk(
     let plain_arg = format!("{pool_name}(0)");
     let lzss_arg = format!("{td_name}.decode({d_name}({pool_name}(0)))");
     let huff_arg = format!("{td_name}.decode({d_name}({h_name}({pool_name}(0))))");
+    // A third scheme: a self-contained DEFLATE-class codec (LZ77 with a larger
+    // window and two Huffman trees over the token stream). One decoder, a bigger
+    // one, but a smaller payload than the LZSS plus order-0 Huffman pair.
+    let g_name = fresh(&format!("{vm_name}_z"), source, &pool_name);
+    let deflate = compress::deflate_compress(json_bytes);
+    let deflate_dec = compress::emit_deflate_decoder(&g_name);
+    let deflate_arg = format!("{td_name}.decode({g_name}({pool_name}(0)))");
     let big_enough = json_bytes.len() >= COMPRESS_MIN_JSON;
     let lzss_cost = (big_enough && lzss.len() < json_bytes.len()).then(|| {
         b64_len(NONCE_LEN + lzss.len()) + lzss_dec.len() + td_decl.len() + lzss_arg.len()
@@ -357,10 +364,15 @@ fn emit_chunk(
                 - plain_arg.len()
         })
     });
+    let deflate_cost = (big_enough && deflate.len() < json_bytes.len()).then(|| {
+        b64_len(NONCE_LEN + deflate.len()) + deflate_dec.len() + td_decl.len() + deflate_arg.len()
+            - plain_arg.len()
+    });
     enum Scheme {
         None,
         Lzss,
         Huffman,
+        Deflate,
     }
     let mut scheme = Scheme::None;
     let mut best = b64_len(NONCE_LEN + json_bytes.len());
@@ -372,7 +384,13 @@ fn emit_chunk(
     }
     if let Some(cost) = huff_cost {
         if cost < best {
+            best = cost;
             scheme = Scheme::Huffman;
+        }
+    }
+    if let Some(cost) = deflate_cost {
+        if cost < best {
+            scheme = Scheme::Deflate;
         }
     }
     // Push the chosen bytes and emit the matching decoder chain. A decompressor
@@ -393,6 +411,11 @@ fn emit_chunk(
             pool.push_bytes(huff.as_ref().expect("huffman bytes"))?;
             let decoder = pool.into_pool().emit_decoder_bytes(&pool_name);
             (decoder, format!("{huff_dec}{lzss_dec}{td_decl}"), huff_arg)
+        }
+        Scheme::Deflate => {
+            pool.push_bytes(&deflate)?;
+            let decoder = pool.into_pool().emit_decoder_bytes(&pool_name);
+            (decoder, format!("{deflate_dec}{td_decl}"), deflate_arg)
         }
     };
     let mut setup = String::new();

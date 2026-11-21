@@ -475,7 +475,6 @@ impl BitWriter {
 /// distance bucket symbol with its extra bits. See [`bucket`]. Matches reach 32
 /// KB back and run 3 to 258 bytes. There is no end symbol, the length header
 /// stops the decoder.
-#[allow(dead_code)] // integrated into chunk emission separately
 pub(crate) fn deflate_compress(input: &[u8]) -> Vec<u8> {
     let mut w = BitWriter {
         out: Vec::new(),
@@ -553,7 +552,6 @@ pub(crate) fn deflate_compress(input: &[u8]) -> Vec<u8> {
 /// The JS decoder for [`deflate_compress`], as an arrow-function expression over
 /// the `Uint8Array` of compressed bytes that returns the original bytes. The
 /// integrator binds it with [`emit_deflate_decoder`].
-#[allow(dead_code)] // integrated into chunk emission separately
 pub(crate) const DEFLATE_DECODER_JS: &str =
     "a=>{var s=0,h=0,n=0,b,p=0,k=0,t,l,D,L=new Uint8Array(302),\
 o,q,g,m,d,x,A,B;do{b=a[n++];s|=(b&127)<<h;h+=7}while(b&128);q=n*8;\
@@ -569,7 +567,6 @@ while(p<s)if((t=d(A))<256)o[p++]=t;else{l=x(t-256)+3;D=x(d(B))+1;for(;l--;p++)o[
 return o}";
 
 /// `const <name>=<decoder>;`, the form a chunk emits.
-#[allow(dead_code)] // integrated into chunk emission separately
 pub(crate) fn emit_deflate_decoder(name: &str) -> String {
     format!("const {name}={DEFLATE_DECODER_JS};")
 }

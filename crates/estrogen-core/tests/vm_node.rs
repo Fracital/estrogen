@@ -1599,8 +1599,8 @@ fn a_large_program_compresses_and_runs_identically() {
     .expect("VM compile failed")
     .expect("VM declined a large export module");
     assert!(
-        output.contains(DECOMPRESSOR_MARK),
-        "a large program should have compressed"
+        output.contains(DECOMPRESSOR_MARK) || output.contains(DEFLATE_MARK),
+        "a large program should have compressed via some scheme"
     );
 
     if !node_available("a_large_program_compresses_and_runs_identically") {
@@ -1617,17 +1617,19 @@ fn a_large_program_compresses_and_runs_identically() {
 
 /// The signature of the emitted Huffman decoder, unique to the Huffman-compressed
 /// path (the LZSS decoder it also ships uses a Uint8Array only).
-const HUFFMAN_MARK: &str = "new Uint16Array(25)";
+// A distinctive slice of the DEFLATE decoder (its 302-symbol code-length table).
+const DEFLATE_MARK: &str = "new Uint8Array(302)";
 
 #[test]
-fn a_huffman_compressed_program_runs_identically() {
+fn a_deflate_compressed_program_runs_identically() {
     // A program whose content is diverse, not repetitive: each function returns a
-    // distinct pseudo-random string LZSS cannot crush, so the LZSS output stays
-    // large with a skewed byte distribution the Huffman pass exploits. It beats
-    // plain LZSS by more than the extra decoder, so the chunk takes the Huffman
-    // path and must still run to the same value, proving it reverses Huffman then
-    // LZSS correctly. (Near-identical functions would compress to almost nothing
-    // and keep LZSS, which is the gate working, not a failure.)
+    // distinct pseudo-random string LZSS cannot crush. On a large diverse program
+    // the DEFLATE-class scheme (a larger window and two Huffman trees over the
+    // token stream) beats both plain LZSS and the LZSS-then-Huffman pair, with a
+    // smaller decoder than that pair, so the chunk takes the DEFLATE path and must
+    // still run to the same value, proving it reverses the codec correctly.
+    // (Near-identical functions would compress to almost nothing and keep LZSS,
+    // which is the gate working, not a failure.)
     const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut rand_string = |len: usize| {
@@ -1659,22 +1661,18 @@ fn a_huffman_compressed_program_runs_identically() {
     .expect("VM compile failed")
     .expect("VM declined a large export module");
     assert!(
-        output.contains(HUFFMAN_MARK),
-        "a large program should have taken the Huffman path"
-    );
-    assert!(
-        output.contains(DECOMPRESSOR_MARK),
-        "the Huffman path still ships the LZSS decoder it feeds"
+        output.contains(DEFLATE_MARK),
+        "a large diverse program should have taken the DEFLATE path"
     );
 
-    if !node_available("a_huffman_compressed_program_runs_identically") {
+    if !node_available("a_deflate_compressed_program_runs_identically") {
         return;
     }
-    let native = import_namespace(&source, "[m.total]", "huffman-native");
-    let vm = import_namespace(&output, "[m.total]", "huffman-vm");
+    let native = import_namespace(&source, "[m.total]", "deflate-native");
+    let vm = import_namespace(&output, "[m.total]", "deflate-vm");
     assert_eq!(
         native.0, vm.0,
-        "Huffman compressed program ran differently\n{}",
+        "DEFLATE compressed program ran differently\n{}",
         vm.1
     );
 }
