@@ -994,6 +994,31 @@ fn classic_script_top_level_declarations_decline_and_keep_globals() {
 }
 
 #[test]
+fn a_classic_script_implicit_global_write_reaches_the_page() {
+    // A bare assignment to an undeclared name is a sloppy-mode implicit global.
+    // The chunk has no top-level declaration, so it VM-compiles; STORE_GLOBAL
+    // must create the global (not throw) so a later script tag can read it, the
+    // pattern older game scripts use (`$ = Element; Game = {...}`).
+    let opts = Options {
+        seed: Some(b"vm-implicit-global".to_vec()),
+        ..Options::default()
+    };
+    let src = "estroImplicit = 41; estroObj = { v: 1 };";
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined an implicit-global chunk: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("a_classic_script_implicit_global_write_reaches_the_page") {
+        return;
+    }
+    let check = format!("{out}\nconsole.log(estroImplicit + estroObj.v);");
+    let (ok, stdout, stderr) = run_node_classic(&check, "implicit-global");
+    assert!(ok, "implicit-global chunk failed: {stderr}");
+    assert_eq!(stdout.trim(), "42", "implicit global not visible: {stdout}");
+}
+
+#[test]
 fn a_declaration_form_export_marks_the_chunk_a_module() {
     // A chunk whose only module syntax is a declaration-form export (`export
     // const`, this is the `ExportDeclaration` variant, not a specifier list) is

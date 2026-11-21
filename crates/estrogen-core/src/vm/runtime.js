@@ -332,12 +332,14 @@
 	) {
 		const name = consts[arg];
 		const v = frame.stack.pop();
-		if (name in globals) {
-			globals[name] = v;
-			frame.stack.push(v);
-			return;
-		}
-		throw new ReferenceError(name + ' is not defined');
+		// A write to a free name. In a classic script, assigning to an undeclared
+		// name creates (or updates) the global, the sloppy-mode semantics the
+		// literal fallback keeps. The globals Proxy routes a module binding to its
+		// slot and anything else to globalThis, so one script's implicit global is
+		// visible to the next script tag on the page. A read of a name that was
+		// never written still throws through LOAD_GLOBAL, as the language requires.
+		globals[name] = v;
+		frame.stack.push(v);
 	};
 	HANDLERS[OP_TYPEOF_GLOBAL] = function (
 		frame,
