@@ -10,8 +10,11 @@ use regex::Regex;
 fn options(seed: &[u8]) -> Options {
     Options {
         seed: Some(seed.to_vec()),
-        // Test the edit-and-splice shape, not the single-line minified reprint.
+        // Test the edit-and-splice shape, not the single-line minified reprint,
+        // and not the VM whole-file replacement: these cases exercise the
+        // top-level rename, the pool, and the watermark on the splice path.
         minify: false,
+        vm: false,
         ..Options::default()
     }
 }
