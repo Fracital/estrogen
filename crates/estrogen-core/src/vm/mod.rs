@@ -21,6 +21,7 @@
 //! chunk the VM cannot compile is still protected by the other passes.
 
 mod compiler;
+mod compress;
 mod layout;
 pub mod opcodes;
 mod program;
@@ -275,7 +276,6 @@ fn emit_chunk(
     // first, then the pool, and guard against the astronomically unlikely clash.
     let mut vm_name = keys.decoder_name();
     let mut pool = PoolBuilder::new(keys)?;
-    pool.push(program_json)?;
     let mut pool_name = pool.name().to_string();
     while source.contains(&vm_name) || vm_name == pool_name {
         vm_name.push('_');
@@ -283,12 +283,6 @@ fn emit_chunk(
     while source.contains(&pool_name) || vm_name == pool_name {
         pool_name.push('_');
     }
-    let decoder = pool.into_pool().emit_decoder(&pool_name);
-    let mut setup = String::new();
-    // The fields of the runtime options object the chunk passes after the
-    // program. Each is added only when the chunk uses that part of the module
-    // context, so a plain chunk keeps the bare `vm(program)()` call.
-    let mut opts: Vec<String> = Vec::new();
     let fresh = |base: &str, source: &str, pool_name: &str| {
         let mut name = base.to_string();
         while source.contains(&name) || name == pool_name {
@@ -296,6 +290,49 @@ fn emit_chunk(
         }
         name
     };
+    // The program is one encrypted pool entry. Encryption makes those bytes
+    // incompressible to a transport gzip, so compressing before the pool
+    // encrypts them reclaims the size the server cannot. It costs a decoder, so
+    // compress only when the saved base64 beats that decoder, and never on a
+    // program too small to save it back. The decision is per chunk: a chunk that
+    // does not compress emits exactly today's wrapper and no decompressor.
+    let json_bytes = program_json.as_bytes();
+    let compressed = compress::compress(json_bytes);
+    let d_name = fresh(&format!("{vm_name}_d"), source, &pool_name);
+    let td_name = fresh(&format!("{vm_name}_t"), source, &pool_name);
+    let decompressor = emit_decompressor(&d_name);
+    let td_decl = format!("const {td_name}=new TextDecoder();");
+    let plain_arg = format!("{pool_name}(0)");
+    let comp_arg = format!("{td_name}.decode({d_name}({pool_name}(0)))");
+    let overhead = decompressor.len() + td_decl.len() + comp_arg.len() - plain_arg.len();
+    let compress_program = json_bytes.len() >= COMPRESS_MIN_JSON
+        && compressed.len() < json_bytes.len()
+        && b64_len(NONCE_LEN + compressed.len()) + overhead < b64_len(NONCE_LEN + json_bytes.len());
+    let pool_obj = if compress_program {
+        pool.push_bytes(&compressed)?;
+        pool.into_pool()
+    } else {
+        pool.push(program_json)?;
+        pool.into_pool()
+    };
+    let decoder = if compress_program {
+        pool_obj.emit_decoder_bytes(&pool_name)
+    } else {
+        pool_obj.emit_decoder(&pool_name)
+    };
+    // When compressing, the program argument decompresses then decodes to text;
+    // the decompressor and its text decoder ship only in this chunk. Otherwise
+    // the argument is the pooled string as before, and neither is emitted.
+    let (decompress_prologue, program_arg) = if compress_program {
+        (format!("{decompressor}{td_decl}"), comp_arg)
+    } else {
+        (String::new(), plain_arg)
+    };
+    let mut setup = String::new();
+    // The fields of the runtime options object the chunk passes after the
+    // program. Each is added only when the chunk uses that part of the module
+    // context, so a plain chunk keeps the bare `vm(program)()` call.
+    let mut opts: Vec<String> = Vec::new();
     if !imports.bindings.is_empty() {
         let globals_name = fresh(&format!("{vm_name}_g"), source, &pool_name);
         let bindings_name = fresh(&format!("{globals_name}_i"), source, &pool_name);
@@ -376,10 +413,40 @@ fn emit_chunk(
     // module whenever this is reached, so a top-level await is valid.
     let await_kw = if module.main_is_async { "await " } else { "" };
     Ok(format!(
-        "/* {MARKER} */{imports}const {vm_name}={runtime};{decoder}{setup}{await_kw}{vm_name}(JSON.parse({pool_name}(0)){argument})();{export_tail}",
+        "/* {MARKER} */{imports}const {vm_name}={runtime};{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
         imports = imports.statements,
         runtime = runtime_iife_pruned(used_opcodes),
     ))
+}
+
+/// A program smaller than this many bytes never compresses: the decompressor
+/// would cost more than the few bytes it could save.
+const COMPRESS_MIN_JSON: usize = 1024;
+
+/// The ChaCha20 nonce that prefixes every pool entry before base64. A pool entry
+/// is `base64(nonce || ciphertext)`, so its size is the base64 of this plus the
+/// plaintext length.
+const NONCE_LEN: usize = 12;
+
+/// The length of the base64 of `n` bytes, with padding. The pool entry a chunk
+/// carries is this many characters, so the compression gate compares it for the
+/// compressed and uncompressed program.
+fn b64_len(n: usize) -> usize {
+    (n + 2) / 3 * 4
+}
+
+/// The LZSS decompressor, emitted into a chunk only when its program is
+/// compressed. It takes the decrypted `Uint8Array` and returns the program
+/// bytes, mirroring [`compress::compress`]: a leading unsigned LEB128 length,
+/// then token groups of a flag byte and up to eight literals or two-byte back
+/// references.
+fn emit_decompressor(name: &str) -> String {
+    format!(
+        "const {name}=a=>{{var s=0,h=0,n=0,b;do{{b=a[n++];s|=(b&127)<<h;h+=7}}while(b&128);\
+var o=new Uint8Array(s),p=0;while(p<s){{var f=a[n++],k=0;for(;k<8&&p<s;k++)if(f&1<<k)\
+o[p++]=a[n++];else{{var x=a[n++],y=a[n++],d=(x<<4|y>>4)+1,l=(y&15)+3,c=p-d;\
+while(l--)o[p++]=o[c++]}}}}return o}};"
+    )
 }
 
 /// The exported-name token in an `export { local as <token> }` specifier. A

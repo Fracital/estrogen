@@ -52,6 +52,12 @@ const DECODER_HEAD: &str = r#"=(function(){function U(s){var b=atob(s),a=new Uin
 /// closure and the IIFE close.
 const DECODER_TAIL: &str = r#",C=[],TD=new TextDecoder();return function(i){if(C[i]!==void 0)return C[i];var raw=U(P[i]),n=raw.subarray(0,12),c=raw.subarray(12);return C[i]=TD.decode(CC(K,n,c))}})();"#;
 
+/// The decoder tail for a pool whose entries are raw bytes, not text: the decode
+/// closure returns the decrypted `Uint8Array` without a `TextDecoder`. The VM
+/// uses this for a compressed program, which it decompresses before it decodes
+/// to text (see [`Pool::emit_decoder_bytes`]).
+const DECODER_TAIL_BYTES: &str = r#",C=[];return function(i){if(C[i]!==void 0)return C[i];var raw=U(P[i]),n=raw.subarray(0,12),c=raw.subarray(12);return C[i]=CC(K,n,c)}})();"#;
+
 /// An encrypted constant pool for one file.
 ///
 /// `key_b64` is the base64 of the 32-byte ChaCha20 key that ships with the file.
@@ -90,6 +96,16 @@ impl Pool {
         let key_json = json_string(&self.key_b64);
         let pool_json = json_string_array(&self.entries);
         format!("var {name}{DECODER_HEAD}{key_json}),P={pool_json}{DECODER_TAIL}")
+    }
+
+    /// Emit a decoder whose returned function gives an entry's raw decrypted
+    /// bytes as a `Uint8Array`, with no `TextDecoder`. The VM uses this when it
+    /// has pushed compressed bytes with [`PoolBuilder::push_bytes`]: it
+    /// decompresses the bytes, then decodes the result to text itself.
+    pub(crate) fn emit_decoder_bytes(&self, name: &str) -> String {
+        let key_json = json_string(&self.key_b64);
+        let pool_json = json_string_array(&self.entries);
+        format!("var {name}{DECODER_HEAD}{key_json}),P={pool_json}{DECODER_TAIL_BYTES}")
     }
 }
 
@@ -170,6 +186,17 @@ impl PoolBuilder {
         let i = self.entries.len();
         let entry = self.keys.seal_entry(&self.key, plaintext.as_bytes())?;
         self.index.insert(plaintext.to_string(), i);
+        self.entries.push(entry);
+        Ok(i)
+    }
+
+    /// Encrypt raw `plaintext` bytes into the pool and return the entry index.
+    /// Unlike [`push`](Self::push) the bytes need not be valid UTF-8 (a
+    /// compressed program is arbitrary bytes), so this does not deduplicate by
+    /// string; the VM pushes a single such entry per chunk.
+    pub(crate) fn push_bytes(&mut self, plaintext: &[u8]) -> Result<usize> {
+        let i = self.entries.len();
+        let entry = self.keys.seal_entry(&self.key, plaintext)?;
         self.entries.push(entry);
         Ok(i)
     }
