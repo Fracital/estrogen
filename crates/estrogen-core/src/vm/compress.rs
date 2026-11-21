@@ -119,6 +119,203 @@ pub(crate) fn compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Longest Huffman code [`huffman_pack`] represents. The length table stores one
+/// byte per symbol, and the decoder shifts a 32-bit accumulator, so 24 bits is a
+/// safe ceiling that covers every LZSS output up to roughly 120 KB (a program
+/// JSON of a few hundred KB). A rarer, larger skew that would need a longer code
+/// makes the pack decline, and the chunk then ships LZSS only.
+const HUFFMAN_MAX_BITS: usize = 24;
+
+/// Canonical Huffman code lengths for `freq`, or `None` when fewer than two
+/// symbols occur or an optimal code would exceed [`HUFFMAN_MAX_BITS`]. The
+/// lengths follow the usual Huffman construction: repeatedly merge the two
+/// least frequent nodes, then read each leaf's depth.
+fn huffman_lengths(freq: &[u64; 256]) -> Option<[u8; 256]> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    if freq.iter().filter(|&&f| f > 0).count() < 2 {
+        return None;
+    }
+    // Node freqs: leaves 0..256, internal nodes appended. `parent` grows with it.
+    let mut node_freq: Vec<u64> = freq.to_vec();
+    let mut parent: Vec<usize> = vec![usize::MAX; 256];
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    for (i, &f) in freq.iter().enumerate() {
+        if f > 0 {
+            heap.push(Reverse((f, i)));
+        }
+    }
+    while heap.len() > 1 {
+        let Reverse((fa, a)) = heap.pop().expect("two nodes");
+        let Reverse((fb, b)) = heap.pop().expect("two nodes");
+        let id = node_freq.len();
+        node_freq.push(fa + fb);
+        parent.push(usize::MAX);
+        parent[a] = id;
+        parent[b] = id;
+        heap.push(Reverse((fa + fb, id)));
+    }
+    let mut lengths = [0u8; 256];
+    for (sym, len) in lengths.iter_mut().enumerate() {
+        if freq[sym] == 0 {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut node = sym;
+        while parent[node] != usize::MAX {
+            node = parent[node];
+            depth += 1;
+        }
+        if depth > HUFFMAN_MAX_BITS {
+            return None;
+        }
+        *len = depth as u8;
+    }
+    Some(lengths)
+}
+
+/// Canonical codes for the given lengths: within each length, symbols take codes
+/// in increasing symbol order; a longer length starts where the previous one
+/// ends, shifted left. The JS decoder rebuilds the same assignment from the
+/// per-length counts, so the two stay one contract.
+fn canonical_codes(lengths: &[u8; 256]) -> [(u32, u8); 256] {
+    let mut count = [0u32; HUFFMAN_MAX_BITS + 1];
+    for &l in lengths.iter() {
+        if l > 0 {
+            count[l as usize] += 1;
+        }
+    }
+    let mut next = [0u32; HUFFMAN_MAX_BITS + 1];
+    let mut code = 0u32;
+    for bits in 1..=HUFFMAN_MAX_BITS {
+        code = (code + count[bits - 1]) << 1;
+        next[bits] = code;
+    }
+    let mut codes = [(0u32, 0u8); 256];
+    for (sym, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            codes[sym] = (next[l as usize], l);
+            next[l as usize] += 1;
+        }
+    }
+    codes
+}
+
+/// Entropy-code already-LZSS'd `data` with a canonical Huffman table. Returns
+/// `None` when it would not apply (fewer than two distinct bytes, or an optimal
+/// code longer than [`HUFFMAN_MAX_BITS`]); the caller then ships LZSS alone. The
+/// layout is: the byte count as unsigned LEB128, 256 bytes of code lengths (one
+/// per symbol, 0 for an absent symbol), then the codes packed most significant
+/// bit first.
+pub(crate) fn huffman_pack(data: &[u8]) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut freq = [0u64; 256];
+    for &b in data {
+        freq[b as usize] += 1;
+    }
+    let lengths = huffman_lengths(&freq)?;
+    let codes = canonical_codes(&lengths);
+
+    let mut out = Vec::with_capacity(data.len() / 2 + 160);
+    let mut len = data.len() as u64;
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&lengths);
+    let mut acc = 0u32;
+    let mut nbits = 0u32;
+    for &b in data {
+        let (code, l) = codes[b as usize];
+        for shift in (0..l).rev() {
+            acc = (acc << 1) | ((code >> shift) & 1);
+            nbits += 1;
+            if nbits == 8 {
+                out.push(acc as u8);
+                acc = 0;
+                nbits = 0;
+            }
+        }
+    }
+    if nbits > 0 {
+        out.push((acc << (8 - nbits)) as u8);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+/// The Rust mirror of the shipped JS Huffman decoder, used to prove a round trip
+/// without a JS engine.
+fn huffman_unpack(c: &[u8]) -> Vec<u8> {
+    let mut pos = 0usize;
+    let mut out_len = 0u64;
+    let mut shift = 0;
+    loop {
+        let b = c[pos];
+        pos += 1;
+        out_len |= ((b & 0x7f) as u64) << shift;
+        shift += 7;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    let out_len = out_len as usize;
+    let mut lengths = [0u8; 256];
+    lengths.copy_from_slice(&c[pos..pos + 256]);
+    pos += 256;
+    let mut count = [0u16; HUFFMAN_MAX_BITS + 1];
+    for &l in lengths.iter() {
+        if l > 0 {
+            count[l as usize] += 1;
+        }
+    }
+    let mut offset = [0u16; HUFFMAN_MAX_BITS + 1];
+    for bits in 2..=HUFFMAN_MAX_BITS {
+        offset[bits] = offset[bits - 1] + count[bits - 1];
+    }
+    let mut symbols = [0u16; 256];
+    for (sym, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            symbols[offset[l as usize] as usize] = sym as u16;
+            offset[l as usize] += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(out_len);
+    let mut bit = 0usize;
+    while out.len() < out_len {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        // `l` is the current code length, not just an index: the canonical decode
+        // walks lengths while `code`/`first`/`index` evolve per length.
+        #[allow(clippy::needless_range_loop)]
+        for l in 1..=HUFFMAN_MAX_BITS {
+            let b = (c[pos + (bit >> 3)] >> (7 - (bit & 7))) & 1;
+            bit += 1;
+            code |= b as i32;
+            let cnt = count[l] as i32;
+            if code - cnt < first {
+                out.push(symbols[(index + code - first) as usize] as u8);
+                break;
+            }
+            index += cnt;
+            first += cnt;
+            first <<= 1;
+            code <<= 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 /// The Rust mirror of the shipped JS decoder, used to prove a round trip without
 /// a JS engine. The emitted decoder follows the same steps.
@@ -175,6 +372,22 @@ mod tests {
             "round trip failed for {} bytes",
             input.len()
         );
+        // The entropy stage, when it applies, reverses exactly too: LZSS then
+        // Huffman on the way in, Huffman then LZSS on the way out.
+        if let Some(packed) = huffman_pack(&c) {
+            assert_eq!(
+                huffman_unpack(&packed),
+                c,
+                "huffman round trip failed for {} lzss bytes",
+                c.len()
+            );
+            assert_eq!(
+                decompress(&huffman_unpack(&packed)),
+                input,
+                "lzss+huffman round trip failed for {} bytes",
+                input.len()
+            );
+        }
     }
 
     #[test]
@@ -223,6 +436,47 @@ mod tests {
             v.push((state >> 33) as u8);
         }
         round_trip(&v);
+    }
+
+    #[test]
+    fn huffman_declines_or_round_trips_edge_alphabets() {
+        // Fewer than two distinct bytes: the pack declines.
+        assert!(huffman_pack(b"").is_none());
+        assert!(huffman_pack(&vec![42u8; 1000]).is_none());
+        // Exactly two symbols: a valid one-bit-each code.
+        let two: Vec<u8> = (0..1000)
+            .map(|i| if i % 3 == 0 { 0u8 } else { 255u8 })
+            .collect();
+        let packed = huffman_pack(&two).expect("two symbols pack");
+        assert_eq!(huffman_unpack(&packed), two);
+        // A skewed 256-symbol alphabet still round trips when it packs.
+        let mut skew = Vec::new();
+        for s in 0..256u16 {
+            skew.extend(std::iter::repeat_n(s as u8, (s as usize) + 1));
+        }
+        if let Some(p) = huffman_pack(&skew) {
+            assert_eq!(huffman_unpack(&p), skew);
+        }
+    }
+
+    #[test]
+    fn huffman_beats_plain_lzss_on_json() {
+        // The entropy stage must actually shrink repetitive json's LZSS output.
+        let mut s = String::new();
+        for i in 0..2000 {
+            s.push_str(&format!(
+                "{{\"c\":\"AQIDBAUGBwgJCgsM\",\"n\":\"fn{i}\",\"p\":3}},"
+            ));
+        }
+        let lzss = compress(s.as_bytes());
+        let packed = huffman_pack(&lzss).expect("json lzss packs");
+        assert_eq!(huffman_unpack(&packed), lzss);
+        assert!(
+            packed.len() < lzss.len(),
+            "huffman {} should beat lzss {}",
+            packed.len(),
+            lzss.len()
+        );
     }
 
     #[test]

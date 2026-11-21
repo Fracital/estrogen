@@ -1574,6 +1574,70 @@ fn a_large_program_compresses_and_runs_identically() {
     );
 }
 
+/// The signature of the emitted Huffman decoder, unique to the Huffman-compressed
+/// path (the LZSS decoder it also ships uses a Uint8Array only).
+const HUFFMAN_MARK: &str = "new Uint16Array(25)";
+
+#[test]
+fn a_huffman_compressed_program_runs_identically() {
+    // A program whose content is diverse, not repetitive: each function returns a
+    // distinct pseudo-random string LZSS cannot crush, so the LZSS output stays
+    // large with a skewed byte distribution the Huffman pass exploits. It beats
+    // plain LZSS by more than the extra decoder, so the chunk takes the Huffman
+    // path and must still run to the same value, proving it reverses Huffman then
+    // LZSS correctly. (Near-identical functions would compress to almost nothing
+    // and keep LZSS, which is the gate working, not a failure.)
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut rand_string = |len: usize| {
+        let mut s = String::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            s.push(CHARS[(state as usize) % CHARS.len()] as char);
+        }
+        s
+    };
+    let mut source = String::new();
+    for i in 0..400 {
+        source.push_str(&format!(
+            "function f{i}(){{return \"{}\".length + {i}}}\n",
+            rand_string(90)
+        ));
+    }
+    source.push_str("export const total = f0()+f200()+f399();\n");
+
+    let output = try_compile_chunk(
+        &source,
+        &Options {
+            seed: Some(b"vm-huffman".to_vec()),
+            ..Options::default()
+        },
+    )
+    .expect("VM compile failed")
+    .expect("VM declined a large export module");
+    assert!(
+        output.contains(HUFFMAN_MARK),
+        "a large program should have taken the Huffman path"
+    );
+    assert!(
+        output.contains(DECOMPRESSOR_MARK),
+        "the Huffman path still ships the LZSS decoder it feeds"
+    );
+
+    if !node_available("a_huffman_compressed_program_runs_identically") {
+        return;
+    }
+    let native = import_namespace(&source, "[m.total]", "huffman-native");
+    let vm = import_namespace(&output, "[m.total]", "huffman-vm");
+    assert_eq!(
+        native.0, vm.0,
+        "Huffman compressed program ran differently\n{}",
+        vm.1
+    );
+}
+
 #[test]
 fn a_small_program_is_not_compressed() {
     // A tiny program stays under the gate: it ships no decompressor, so a small

@@ -296,37 +296,76 @@ fn emit_chunk(
     // compress only when the saved base64 beats that decoder, and never on a
     // program too small to save it back. The decision is per chunk: a chunk that
     // does not compress emits exactly today's wrapper and no decompressor.
+    // Two schemes can shrink the program: LZSS alone (a small decoder), or LZSS
+    // then a canonical Huffman pass (a second decoder, but fewer bytes). Each
+    // costs the base64 of its pooled bytes plus the JS it adds to this chunk.
+    // Pick whichever final size is smallest, falling back to the plain pooled
+    // string. A program below the floor never compresses; the saved bytes could
+    // not beat even the smaller decoder.
     let json_bytes = program_json.as_bytes();
-    let compressed = compress::compress(json_bytes);
+    let lzss = compress::compress(json_bytes);
+    let huff = compress::huffman_pack(&lzss);
     let d_name = fresh(&format!("{vm_name}_d"), source, &pool_name);
+    let h_name = fresh(&format!("{vm_name}_h"), source, &pool_name);
     let td_name = fresh(&format!("{vm_name}_t"), source, &pool_name);
-    let decompressor = emit_decompressor(&d_name);
+    let lzss_dec = emit_decompressor(&d_name);
+    let huff_dec = emit_huffman_decoder(&h_name);
     let td_decl = format!("const {td_name}=new TextDecoder();");
     let plain_arg = format!("{pool_name}(0)");
-    let comp_arg = format!("{td_name}.decode({d_name}({pool_name}(0)))");
-    let overhead = decompressor.len() + td_decl.len() + comp_arg.len() - plain_arg.len();
-    let compress_program = json_bytes.len() >= COMPRESS_MIN_JSON
-        && compressed.len() < json_bytes.len()
-        && b64_len(NONCE_LEN + compressed.len()) + overhead < b64_len(NONCE_LEN + json_bytes.len());
-    let pool_obj = if compress_program {
-        pool.push_bytes(&compressed)?;
-        pool.into_pool()
-    } else {
-        pool.push(program_json)?;
-        pool.into_pool()
-    };
-    let decoder = if compress_program {
-        pool_obj.emit_decoder_bytes(&pool_name)
-    } else {
-        pool_obj.emit_decoder(&pool_name)
-    };
-    // When compressing, the program argument decompresses then decodes to text;
-    // the decompressor and its text decoder ship only in this chunk. Otherwise
-    // the argument is the pooled string as before, and neither is emitted.
-    let (decompress_prologue, program_arg) = if compress_program {
-        (format!("{decompressor}{td_decl}"), comp_arg)
-    } else {
-        (String::new(), plain_arg)
+    let lzss_arg = format!("{td_name}.decode({d_name}({pool_name}(0)))");
+    let huff_arg = format!("{td_name}.decode({d_name}({h_name}({pool_name}(0))))");
+    let big_enough = json_bytes.len() >= COMPRESS_MIN_JSON;
+    let lzss_cost = (big_enough && lzss.len() < json_bytes.len()).then(|| {
+        b64_len(NONCE_LEN + lzss.len()) + lzss_dec.len() + td_decl.len() + lzss_arg.len()
+            - plain_arg.len()
+    });
+    let huff_cost = huff.as_ref().and_then(|h| {
+        (big_enough && h.len() < json_bytes.len()).then(|| {
+            b64_len(NONCE_LEN + h.len())
+                + huff_dec.len()
+                + lzss_dec.len()
+                + td_decl.len()
+                + huff_arg.len()
+                - plain_arg.len()
+        })
+    });
+    enum Scheme {
+        None,
+        Lzss,
+        Huffman,
+    }
+    let mut scheme = Scheme::None;
+    let mut best = b64_len(NONCE_LEN + json_bytes.len());
+    if let Some(cost) = lzss_cost {
+        if cost < best {
+            best = cost;
+            scheme = Scheme::Lzss;
+        }
+    }
+    if let Some(cost) = huff_cost {
+        if cost < best {
+            scheme = Scheme::Huffman;
+        }
+    }
+    // Push the chosen bytes and emit the matching decoder chain. A decompressor
+    // ships only in the chunk that uses it, so a non-winning chunk is byte for
+    // byte what it was before this pass existed.
+    let (decoder, decompress_prologue, program_arg) = match scheme {
+        Scheme::None => {
+            pool.push(program_json)?;
+            let decoder = pool.into_pool().emit_decoder(&pool_name);
+            (decoder, String::new(), plain_arg)
+        }
+        Scheme::Lzss => {
+            pool.push_bytes(&lzss)?;
+            let decoder = pool.into_pool().emit_decoder_bytes(&pool_name);
+            (decoder, format!("{lzss_dec}{td_decl}"), lzss_arg)
+        }
+        Scheme::Huffman => {
+            pool.push_bytes(huff.as_ref().expect("huffman bytes"))?;
+            let decoder = pool.into_pool().emit_decoder_bytes(&pool_name);
+            (decoder, format!("{huff_dec}{lzss_dec}{td_decl}"), huff_arg)
+        }
     };
     let mut setup = String::new();
     // The fields of the runtime options object the chunk passes after the
@@ -446,6 +485,26 @@ fn emit_decompressor(name: &str) -> String {
 var o=new Uint8Array(s),p=0;while(p<s){{var f=a[n++],k=0;for(;k<8&&p<s;k++)if(f&1<<k)\
 o[p++]=a[n++];else{{var x=a[n++],y=a[n++],d=(x<<4|y>>4)+1,l=(y&15)+3,c=p-d;\
 while(l--)o[p++]=o[c++]}}}}return o}};"
+    )
+}
+
+/// The canonical Huffman decompressor, emitted before [`emit_decompressor`]'s
+/// output in a chunk whose program the Huffman pass shrank. It takes the
+/// decrypted `Uint8Array` and returns the LZSS bytes the other decoder reverses,
+/// mirroring [`compress::huffman_pack`]: an unsigned LEB128 byte count, 128 bytes
+/// of nibble-packed code lengths, then codes packed most significant bit first.
+/// It rebuilds the canonical codes from the per-length counts and decodes bit by
+/// bit.
+fn emit_huffman_decoder(name: &str) -> String {
+    format!(
+        "const {name}=a=>{{var s=0,h=0,n=0,b;do{{b=a[n++];s|=(b&127)<<h;h+=7}}while(b&128);\
+var L=new Uint8Array(256),i;for(i=0;i<256;i++)L[i]=a[n++];\
+var C=new Uint16Array(25),F=new Uint16Array(25),S=new Uint16Array(256);\
+for(i=0;i<256;i++)C[L[i]]++;C[0]=0;for(i=2;i<25;i++)F[i]=F[i-1]+C[i-1];\
+for(i=0;i<256;i++)if(L[i])S[F[L[i]]++]=i;\
+var o=new Uint8Array(s),p=0,q=0;while(p<s){{var e=0,g=0,j=0,l;for(l=1;l<25;l++){{\
+e|=a[n+(q>>3)]>>(7-(q&7))&1;q++;var m=C[l];if(e-m<g){{o[p++]=S[j+e-g];break}}\
+j+=m;g+=m;g<<=1;e<<=1}}}}return o}};"
     )
 }
 
