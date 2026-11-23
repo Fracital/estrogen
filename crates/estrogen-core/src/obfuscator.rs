@@ -30,9 +30,7 @@ use crate::pass::{FileContext, Pass};
 use crate::proxy::ProxyEngine;
 use crate::report::{FileReport, Report};
 use crate::vendor::{self, VendorFile};
-#[cfg(not(target_arch = "wasm32"))]
-use crate::walk::SkipReason;
-use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind};
+use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind, SkipReason};
 
 /// The obfuscator. Build it with [`Obfuscator::new`] from a set of options, then
 /// call [`Obfuscator::obfuscate_dir`] on each built directory.
@@ -551,7 +549,7 @@ impl Obfuscator {
         if edits.is_empty() {
             // No pass rewrote the file. If SVG optimization shrank it, the
             // optimized bytes are still a change to write; otherwise the file is
-            // left exactly as it was, and counts as unprotected in a check.
+            // left exactly as it was.
             if let Some(opt) = optimized {
                 // Fail closed: no canary may survive in the optimized asset. The
                 // non-empty-edits path below scans `rewritten`; this path has no
@@ -568,6 +566,22 @@ impl Obfuscator {
                     write_preserving_bom(path, &source, &opt)?;
                 }
                 return Ok(FileReport::obfuscated(path, kind));
+            }
+            // Fail closed here too: a file no pass touched still ships, so no
+            // canary may be in it.
+            for canary in &self.options.canaries {
+                if !canary.value.is_empty() && source.contains(&canary.value) {
+                    return Err(Error::Canary {
+                        path: path.to_path_buf(),
+                        literal: canary.value.clone(),
+                    });
+                }
+            }
+            // An HTML or SVG file with no script, text, proxy name or canary
+            // has nothing to hide, like a plain icon. A JS chunk no pass changed
+            // stays unchanged, which is what `--check` flags.
+            if matches!(kind, FileKind::Html | FileKind::Svg) {
+                return Ok(FileReport::skipped(path, kind, SkipReason::NothingToHide));
             }
             return Ok(FileReport::unchanged(path, kind));
         }
@@ -683,10 +697,10 @@ impl Obfuscator {
     fn minify_css_file(&self, path: &Path) -> Result<FileReport> {
         let kind = FileKind::classify(path);
         let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        // An empty stylesheet has nothing to minify. It is not an unsupported
-        // type, so report it as unchanged rather than "not a processed type".
+        // An empty stylesheet has nothing to minify and nothing to hide. It is
+        // not an unsupported type, and not a miss for `--check` either.
         if source.trim().is_empty() {
-            return Ok(FileReport::unchanged(path, kind));
+            return Ok(FileReport::skipped(path, kind, SkipReason::NothingToHide));
         }
         let Some(minified) = crate::pass::css::minify_css_asset(&source) else {
             // A parse error or an empty reprint: leave the stylesheet untouched,
@@ -988,6 +1002,58 @@ mod tests {
             !out.contains("sourceMappingURL"),
             "the map comment must be stripped: {out}"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_plain_icon_svg_has_nothing_to_hide_and_passes_a_check() {
+        // An icon with no script, text, proxy name or canary is left alone and
+        // is not a miss: `--check` on a fully processed dist must pass. With
+        // optimization on, the icon is already minimal, so nothing changes.
+        for optimize_svg in [false, true] {
+            let dir = tmp_dir();
+            let svg = dir.join("icon.svg");
+            let original = r#"<svg viewBox="0 0 1 1"><path d="M0 0h1"/></svg>"#;
+            fs::write(&svg, original).unwrap();
+            let obf = Obfuscator::new(Options {
+                check: true,
+                optimize_svg,
+                ..Options::default()
+            })
+            .unwrap();
+            let report = obf.obfuscate_dir(&dir).unwrap();
+            assert_eq!(
+                report.files[0].status,
+                crate::report::FileStatus::Skipped(SkipReason::NothingToHide),
+                "optimize_svg = {optimize_svg}"
+            );
+            assert!(!report.has_unprotected());
+            assert_eq!(fs::read_to_string(&svg).unwrap(), original);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn an_untouched_file_with_a_canary_fails_closed() {
+        // No pass changes this SVG, so the canary scan on the untouched path is
+        // what catches it.
+        let dir = tmp_dir();
+        fs::write(
+            dir.join("icon.svg"),
+            r#"<svg viewBox="0 0 1 1"><path id="Fracital" d="M0 0h1"/></svg>"#,
+        )
+        .unwrap();
+        let obf = Obfuscator::new(Options {
+            optimize_svg: false,
+            canaries: vec![crate::options::Canary {
+                value: "Fracital".to_string(),
+                reason: String::new(),
+            }],
+            ..Options::default()
+        })
+        .unwrap();
+        let err = obf.obfuscate_dir(&dir).unwrap_err();
+        assert!(matches!(err, Error::Canary { .. }), "{err}");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1358,13 +1424,15 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn an_empty_css_file_is_unchanged_not_a_policy_skip() {
+    fn an_empty_css_file_has_nothing_to_hide_not_a_policy_skip() {
+        // Not "not a processed type", and not a miss that fails `--check`.
         let dir = tmp_dir();
         let css = dir.join("glass - light.css");
         fs::write(&css, "").unwrap();
         let report = quiet().obfuscate_dir(&dir).unwrap();
         let fr = report.files.iter().find(|f| f.path == css).unwrap();
-        assert_eq!(fr.status, FileStatus::Unchanged);
+        assert_eq!(fr.status, FileStatus::Skipped(SkipReason::NothingToHide));
+        assert!(!report.has_unprotected());
         fs::remove_dir_all(&dir).ok();
     }
 

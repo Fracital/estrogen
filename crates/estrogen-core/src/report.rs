@@ -202,6 +202,7 @@ pub fn skip_reason_label(reason: SkipReason) -> &'static str {
         SkipReason::SourceMap => "source map",
         SkipReason::Policy => "not a processed type",
         SkipReason::AlreadyProcessed => "already obfuscated",
+        SkipReason::NothingToHide => "nothing to hide",
     }
 }
 

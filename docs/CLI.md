@@ -88,7 +88,10 @@ number of available CPUs.
 `--check`
 : Check only. Report what would change and run the canary check without writing
 any file. Exit nonzero if any file would fail. Use it in CI to confirm a
-directory is clean without mutating it.
+directory is clean without mutating it. A JS chunk that no pass would change is
+unprotected and fails the check. An HTML or SVG file with no script, cloaked
+text, proxy name or canary, and an empty stylesheet, are skipped as `nothing to
+hide` and pass, so a second `--check` over estrogen's own output passes.
 
 `--vendor-file <file>`
 : Add vendor inputs from a JSON file: an array of objects with the fields of a

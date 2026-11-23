@@ -88,6 +88,10 @@ pub enum SkipReason {
     Policy,
     /// Already carries the obfuscation marker.
     AlreadyProcessed,
+    /// An HTML or SVG file that no pass needed to change (no script, no cloaked
+    /// text, no proxy name, and no canary), or an empty stylesheet. Nothing in
+    /// it is hidden, so it is not a miss and `--check` does not flag it.
+    NothingToHide,
 }
 
 /// The decision for one path: process it as a kind, or skip it with a reason.
