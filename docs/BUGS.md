@@ -566,3 +566,22 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Fix: ships in 0.5.5. Under `--check` the line reads
   `N canary hits in M files:`. A run with a single hit still prints the one
   hit, as before, with no count line.
+
+### 43. A proxy-named inline script is renamed but not pooled
+
+- Found by: powerMouse, STomp demo re-gate on the 0.5.5 release candidate,
+  2026-11-23.
+- Symptom: with an empty canary list,
+  `<script>console.log("stomp", "secret-wisp", /wisp/i.test(self.name));</script>`
+  ships as ``console.log(`uqcnz`,`secret-wisp`,/wisp/i.test(self.name))``.
+  With `plain` in place of `stomp`, or with a canary in the body, the script
+  is pooled.
+- Cause: following the reference `obfuscateInlineScript`, a body with a proxy
+  name and no canary took the proxy transform alone, which pools only the
+  strings it renames.
+- Fix: ships in 0.5.5. Every inline script now takes the literal pool (or the
+  VM with `--inline-vm`). A body the reference renames, one with a proxy name
+  and no canary or any body in the build scope, is renamed first by the same
+  map, so the names it uses still match the renamed runtime. A test runs the
+  repro body in node and checks the renamed name, the pooled string and the
+  pooled regex.
