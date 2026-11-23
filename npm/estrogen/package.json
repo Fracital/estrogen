@@ -1,7 +1,7 @@
 {
 	"name": "@sysce/estrogen",
 	"version": "0.5.5",
-	"description": "Post-build web obfuscator. Rewrites a built dist in place; raises the cost of reading it, not secrecy, since a key ships in each file.",
+	"description": "Post-build web obfuscator in Rust. Rewrites a built directory in place: JavaScript into a per-build bytecode VM, strings into an encrypted pool, and HTML, SVG and wasm names to match.",
 	"license": "ISC",
 	"author": "David Reed",
 	"repository": {
@@ -205,6 +205,7 @@
 		"test:vendor": "npm run build && node --test test/vendor.test.mjs",
 		"test:astro": "npm run build && astro build --root ./test/fixtures/astro && node test/cloak-astro-ssr.mjs",
 		"test:browser": "node test/cloak-browser.mjs && node test/cloak-framework-browser.mjs && node test/cloak-astro-browser.mjs && node test/injector-browser.mjs && node test/vm-browser-compat.mjs",
+		"prepack": "node scripts/readme.mjs",
 		"prepublishOnly": "npm run build"
 	},
 	"optionalDependencies": {

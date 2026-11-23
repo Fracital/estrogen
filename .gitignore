@@ -10,6 +10,8 @@ node_modules/
 *.tgz
 /npm/*/estrogen
 /npm/*/estrogen.exe
+# Generated on prepack from the repository README (npm/estrogen/scripts/readme.mjs).
+/npm/estrogen/README.md
 
 # OS cruft
 .DS_Store
