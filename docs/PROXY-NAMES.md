@@ -90,8 +90,9 @@ other custom sections (its error text and debug names). The module's own import
 and export names are renamed only inside `__wbg_` names. Use it for a name an
 app also passes as an option key, such as `wisp` in `{ wisp: url }`, which
 cannot be one of `names`. It leaves the token in every other place, so a longer
-name such as `directWispURL` keeps it; `keep_keys` renames those. Fracital's script does this for `wisp`, which is
-`wasm_names = ["wisp"]`. The default is `[]`.
+name such as `directWispURL` keeps it; `keep_keys` renames those. Fracital's
+script does this for `wisp`, which is `wasm_names = ["wisp"]`. The default is
+`[]`.
 
 `store_names` and `store_tokens`
 : The IndexedDB and Cache Storage names that take a fixed substitute
@@ -117,6 +118,8 @@ server outside it checks:
   or keep them to keep the name they already have.
 - An option name a caller outside the build passes. The renamed module reads the
   renamed key. List the key in `keep_keys`.
+- A URL path a server routes. With `wisp` in `names`, the string `"/wisp/"` is
+  renamed and the request misses the relay's route. List `/wisp/` in `keep`.
 
 ## Example
 

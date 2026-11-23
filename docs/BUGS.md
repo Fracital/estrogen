@@ -11,24 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 34. A build-scope name breaks outside callers that pass it as a key
-
-- Found by: SystemYA, 2026-11-23, at 0b41a8b.
-- Symptom: with `wisp` in `[proxy] names`, the renamed epoxy glue reads the
-  renamed key, so an outside caller's `new Controller({ transport: { options:
-[{ wisp }] } })` never delivers the relay URL; the service worker answers 500
-  and the frame shows "Error". With `names = [stomp, epoxy, libcurl]` and
-  `wasm_names = ["wisp"]` instead, `offlineWithWisp`, `OFFLINE_WISP`,
-  `directWispURL` and the `>wisp` and ` wisp` word forms ship in `ui/ma.js`
-  (5 canaries, 9 hits). Neither config fits a site with outside callers.
-- Ask: `keep_keys = ["wisp"]`, which keeps an object key, member name or
-  string spelled exactly `wisp` and still renames the token inside longer
-  names. PROXY-NAMES.md's SystemYA example should say it breaks outside
-  callers of `{ wisp }`.
-- Repro: SystemYA scratchpad trees `scope-build` and `scope-b`, smoke
-  `scripts/stomp-smoke.mjs <dist>` from the SystemYA-estrogen worktree.
-- State: open, session `proxy-rename-vm`.
-
 ### 35. The default header is the same bytes on every protected site
 
 - Found by: SystemYA, 2026-11-23.
@@ -457,3 +439,30 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   header and skips them, so the marker ships.
 - Fix: 45bc697, ships in 0.5.5. The skipped file's legacy header comments are
   rewritten to the site's header, or dropped with `--marker ""`.
+
+### 34. A build-scope name breaks outside callers that pass it as a key
+
+- Found by: SystemYA, 2026-11-23, at 0b41a8b.
+- Symptom: with `wisp` in `[proxy] names`, the renamed epoxy glue reads the
+  renamed key, so an outside caller's `new Controller({ transport: { options:
+[{ wisp }] } })` never delivers the relay URL; the service worker answers 500
+  and the frame shows "Error". With `names = [stomp, epoxy, libcurl]` and
+  `wasm_names = ["wisp"]` instead, `offlineWithWisp`, `OFFLINE_WISP`,
+  `directWispURL` and the `>wisp` and ` wisp` word forms ship in `ui/ma.js`
+  (5 canaries, 9 hits). Neither config fits a site with outside callers.
+- Ask: `keep_keys = ["wisp"]`, which keeps an object key, member name or
+  string spelled exactly `wisp` and still renames the token inside longer
+  names. PROXY-NAMES.md's SystemYA example should say it breaks outside
+  callers of `{ wisp }`.
+- Repro: SystemYA scratchpad trees `scope-build` and `scope-b`, smoke
+  `scripts/stomp-smoke.mjs <dist>` from the SystemYA-estrogen worktree.
+- Fix: d9635f8 (2f34ba7 on main), ships in 0.5.5. `[proxy] keep_keys`
+  keeps a JS token spelled exactly as an entry, with case: an object key,
+  member, binding, reference, label, private name, or a whole string or
+  template quasi, and a wasm import or export name. The same letters inside a
+  longer token are still renamed. On SystemYA's native2 build with
+  `names = [stomp, epoxy, libcurl, wisp]` and `keep_keys = ["wisp"]`, 48 of 48
+  scripts are in the VM, the leak gate finds none of 572 canaries, and the
+  outside `{ wisp }` caller and all five browser routes pass. SystemYA's
+  `estrogen.toml` still carries the old workaround and needs the new config.
+  A path string such as `"/wisp/"` is still renamed; list it in `keep`.
