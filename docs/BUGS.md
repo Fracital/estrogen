@@ -187,3 +187,15 @@ expected a sequence`.
 ### 9. cargo-xwin leaves `.intentionally-empty-file.o` in the checkout
 
 - Fix: 1bcaf4c, gitignored.
+
+### 19. `npm pack` of the launcher ships without `dist/`
+
+- Found by: estrogen session packing 0.5.5, 2026-11-23.
+- Symptom: `dist/` was built only in `prepublishOnly`, which runs for
+  `npm publish` from the folder but not for `npm pack` or for publishing a
+  packed tarball. The 0.5.5 launcher packed with 4 files instead of 140, with no
+  Node API, plugins or cloak. 0.5.4 shipped whole only because `dist/` was
+  already built in that checkout.
+- Fix: `prepack` now runs `npm run build` before writing the README, and
+  `prepublishOnly` is gone. The 0.5.5 tarball was rebuilt and checked before
+  publishing.

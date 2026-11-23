@@ -205,8 +205,7 @@
 		"test:vendor": "npm run build && node --test test/vendor.test.mjs",
 		"test:astro": "npm run build && astro build --root ./test/fixtures/astro && node test/cloak-astro-ssr.mjs",
 		"test:browser": "node test/cloak-browser.mjs && node test/cloak-framework-browser.mjs && node test/cloak-astro-browser.mjs && node test/injector-browser.mjs && node test/vm-browser-compat.mjs",
-		"prepack": "node scripts/readme.mjs",
-		"prepublishOnly": "npm run build"
+		"prepack": "npm run build && node scripts/readme.mjs"
 	},
 	"optionalDependencies": {
 		"@sysce/estrogen-darwin-arm64": "0.5.5",
