@@ -17,9 +17,11 @@
 //! protected whether or not it holds a canary, with the literal pool
 //! ([`crate::pass::literals`]) by default, or the bytecode VM first when
 //! `inline_vm` is on. Otherwise a page's inline config (`window.__APP_KEY__ = "..."`)
-//! ships plain whenever no canary happens to name it. A body that carries only a
-//! proxy name and no canary takes the proxy transform
-//! ([`crate::pass::names`]), as in the reference. A `<script>` whose `type` is
+//! ships plain whenever no canary happens to name it. A body the reference
+//! renames (a proxy name and no canary, or any body in the build scope) is
+//! renamed first ([`crate::pass::names`]) and then protected the same way; the
+//! reference gave a proxy-only body the proxy transform alone, which left its
+//! other strings as written. A `<script>` whose `type` is
 //! not JavaScript (JSON, an import map, a template) is left alone; the canary
 //! scan still covers it.
 //!
@@ -35,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::format::MARKER;
 use crate::options::Options;
 use crate::pass::literals::LiteralsPass;
-use crate::pass::names::{collect_proxy_edits, rename_js};
+use crate::pass::names::rename_js;
 use crate::pass::{FileContext, Pass};
 use crate::proxy::ProxyEngine;
 use crate::walk::FileKind;
@@ -65,11 +67,10 @@ fn neutral_meta(key: &str) -> Option<&'static str> {
 /// Collect the HTML or SVG markup pass edits for one file.
 ///
 /// Neutralizes a canary `<title>` or description `<meta>`, and protects each
-/// inline JavaScript `<script>`. A body with no proxy name, or with a canary,
-/// takes the app transform (literal pool, or VM with `inline_vm`); a proxy-only
-/// body takes the proxy transform, matching the reference
-/// `obfuscateInlineScript`. The build-wide `engine` renames proxy names
-/// consistently with the JS files.
+/// inline JavaScript `<script>` with the app transform (literal pool, or VM
+/// with `inline_vm`). A body with a proxy name and no canary, or any body in
+/// the build scope, is first renamed by the build-wide `engine`, consistently
+/// with the JS files.
 ///
 /// It does not scan for canaries: the caller scans the finished file, after
 /// [`rename_markup`] when that follows, since a canary such as a proxy-named
@@ -139,9 +140,13 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
         if body.trim().is_empty() {
             continue;
         }
-        // A body that only carries a proxy name takes the proxy transform,
-        // matching the reference obfuscateInlineScript. Every other body,
-        // canary or not, takes the app transform an external chunk takes.
+        // Every body takes the app transform an external chunk takes, canary
+        // or not. A body is renamed first, by the same map as every other
+        // file, where the reference obfuscateInlineScript renames it: when it
+        // carries a proxy name and no canary, and always in the build scope.
+        // The reference sent that body through the proxy transform alone,
+        // which pools only what it renames, so its other strings and regex
+        // literals shipped as written (bug 43).
         let body_has_canary = has_canary(body, ctx.options);
         let body_has_proxy = engine.has_proxy_name(body);
         let is_module = script_type.is_some_and(|t| t.eq_ignore_ascii_case("module"));
@@ -151,28 +156,18 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
         } else {
             body.to_string()
         };
-        // In the build scope every body takes the app transform, as every
-        // external script goes through the VM: the proxy transform is only
-        // for the `vendor` globs, which an inline script never matches.
-        let obf = if body_has_canary || !body_has_proxy || engine.build_scope() {
-            // In the build scope the body is renamed first, by the same map as
-            // every other file, so the protected body agrees with the scripts
-            // it calls.
-            let renamed = if engine.build_scope() && body_has_proxy {
-                rename_inline_js(&js, is_module, engine, &ctx.path)?
-            } else {
-                None
-            };
-            protect_inline_app(
-                renamed.as_deref().unwrap_or(&js),
-                is_module,
-                is_svg,
-                ctx.options,
-                &ctx.path,
-            )?
+        let renamed = if body_has_proxy && (!body_has_canary || engine.build_scope()) {
+            rename_inline_js(&js, is_module, engine, &ctx.path)?
         } else {
-            obfuscate_inline_proxy(&js, is_module, ctx.options, engine, &ctx.path)?
+            None
         };
+        let obf = protect_inline_app(
+            renamed.as_deref().unwrap_or(&js),
+            is_module,
+            is_svg,
+            ctx.options,
+            &ctx.path,
+        )?;
         if obf != js {
             let replacement = if is_svg { wrap_cdata(&obf) } else { obf };
             edits.push(Edit::replace(
@@ -325,32 +320,8 @@ fn reprint(path: &Path, body: &str, edited: String, options: &Options) -> String
     }
 }
 
-/// Obfuscate an inline script body through the proxy transform, with the same
-/// module/script fallback as the app path.
-fn obfuscate_inline_proxy(
-    body: &str,
-    is_module: bool,
-    options: &Options,
-    engine: &ProxyEngine,
-    hint: &Path,
-) -> Result<String> {
-    let order = if is_module {
-        [true, false]
-    } else {
-        [false, true]
-    };
-    let mut last_err = None;
-    for &as_module in &order {
-        match run_proxy(body, as_module, options, engine, hint) {
-            Ok(code) => return Ok(code),
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.expect("at least one attempt ran"))
-}
-
-/// Rename an inline script body for the build scope ([`rename_js`]), with the
-/// same module/script fallback as the other inline transforms. `None` when
+/// Rename an inline script body ([`rename_js`]) before it is protected, with
+/// the same module/script fallback as the literal pool. `None` when
 /// nothing in it carries a proxy name.
 fn rename_inline_js(
     body: &str,
@@ -401,25 +372,6 @@ pub(crate) fn rename_markup(
     out.push_str(&format!("<!-- {MARKER} -->"));
     out.push_str(&mapped[at..]);
     Ok(Some(out))
-}
-
-/// Run the proxy transform over one JS string and return the rewritten source.
-fn run_proxy(
-    body: &str,
-    as_module: bool,
-    options: &Options,
-    engine: &ProxyEngine,
-    hint: &Path,
-) -> Result<String> {
-    let stem = hint
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("inline");
-    let name = format!("{stem}.{}", if as_module { "mjs" } else { "cjs" });
-    let path = Path::new(&name);
-    let ctx = FileContext::new(path, FileKind::Js, body, options);
-    let edits = collect_proxy_edits(&ctx, engine)?;
-    Ok(reprint(path, body, edits.apply(body)?, options))
 }
 
 /// The byte range of the first `<title>`'s inner text, and the range the closing
@@ -994,6 +946,48 @@ mod tests {
     fn xml_script_to_js_round_trips_cdata_and_entities() {
         let body = "a &amp; b<![CDATA[ c < d ]]>e &lt;";
         assert_eq!(xml_script_to_js(body), "a & b c < d e <");
+    }
+
+    #[test]
+    fn a_proxy_named_inline_script_is_renamed_and_still_pooled() {
+        // Bug 43: with no canary in the body, a script that names a proxy took
+        // the proxy transform alone, so `"secret-wisp"` and `/wisp/i` shipped
+        // as written beside the renamed `"stomp"`.
+        let src = r#"<!doctype html><script>globalThis.__OUT__ = ["stomp", "secret-wisp", /wisp/i.test("WISP"), /wisp/i.source.length];</script>"#;
+        let out = run(FileKind::Html, src);
+        let open = out.find("<script>").unwrap() + "<script>".len();
+        let close = out[open..].find("</script>").unwrap() + open;
+        let js = &out[open..close];
+        for plain in ["stomp", "secret-wisp", "/wisp/"] {
+            assert!(!js.contains(plain), "{plain} shipped as written: {js}");
+        }
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!(
+                "SKIP a_proxy_named_inline_script_is_renamed_and_still_pooled: node not found"
+            );
+            return;
+        }
+        let harness = format!("{js}\nconsole.log(JSON.stringify(globalThis.__OUT__));\n");
+        let dir = std::env::temp_dir().join(format!("estrogen-markup-43-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.js");
+        std::fs::write(&file, harness).unwrap();
+        let output = Command::new("node").arg(&file).output().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let values: Vec<serde_json::Value> = serde_json::from_str(stdout.trim()).unwrap();
+        // The proxy name takes its same-length substitute; the rest keeps its
+        // value. `wisp` is not in the default names, so the regex keeps it.
+        assert_eq!(values[0].as_str().unwrap().len(), 5);
+        assert_ne!(values[0], "stomp");
+        assert_eq!(values[1], "secret-wisp");
+        assert_eq!(values[2], true);
+        assert_eq!(values[3], 4);
     }
 
     #[test]
