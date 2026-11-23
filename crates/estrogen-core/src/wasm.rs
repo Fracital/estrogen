@@ -164,6 +164,17 @@ impl<'a> Cursor<'a> {
 /// entry. Returns the ranges in increasing, non-overlapping order (the walk is
 /// linear). Fails closed on a module it cannot walk.
 pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
+    Ok(wasm_tagged_ranges(buf)?
+        .into_iter()
+        .map(|(a, b, _)| (a, b))
+        .collect())
+}
+
+/// [`wasm_name_ranges`], each tagged with whether it is part of the module's
+/// interface: an import or export name, which the JS glue links against.
+/// Every other range (data, the `name` section, other custom sections) is
+/// internal to the module. The spec tags the same ranges `"interface"`.
+pub fn wasm_tagged_ranges(buf: &[u8]) -> Result<Vec<(usize, usize, bool)>> {
     if buf.len() < 8
         || u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0x6d73_6100
         || u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) != 1
@@ -173,6 +184,8 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
         });
     }
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    // The indices in `ranges` of the import and export names.
+    let mut interface: Vec<std::ops::Range<usize>> = Vec::new();
     let mut c = Cursor::new(buf);
     c.p = 8;
 
@@ -234,6 +247,7 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
             }
             2 => {
                 // Imports: module name, field name, then the kind-specific tail.
+                let first = ranges.len();
                 let mut k = c.uint()?;
                 while k > 0 {
                     c.string(&mut ranges)?;
@@ -258,9 +272,11 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
                     }
                     k -= 1;
                 }
+                interface.push(first..ranges.len());
             }
             7 => {
                 // Exports: name, kind byte, index.
+                let first = ranges.len();
                 let mut k = c.uint()?;
                 while k > 0 {
                     c.string(&mut ranges)?;
@@ -268,6 +284,7 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
                     c.skip_leb()?;
                     k -= 1;
                 }
+                interface.push(first..ranges.len());
             }
             11 => {
                 // Data segments: the content byte run is data.
@@ -297,7 +314,11 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
             return Err(wasm_err(&format!("section {id} length mismatch"), c.p));
         }
     }
-    Ok(ranges)
+    Ok(ranges
+        .into_iter()
+        .enumerate()
+        .map(|(i, (a, b))| (a, b, interface.iter().any(|r| r.contains(&i))))
+        .collect())
 }
 
 /// Map a wasm module's name and data bytes with `subst`, leaving every other
@@ -307,11 +328,18 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
 /// closed. Same length keeps section sizes and offsets valid, so the module
 /// stays structurally the input's.
 pub fn map_wasm_bytes(buf: &[u8], subst: &impl Fn(&str) -> String) -> Result<Vec<u8>> {
-    let ranges = wasm_name_ranges(buf)?;
+    map_wasm_bytes_tagged(buf, &|s: &str, _interface: bool| subst(s))
+}
+
+/// [`map_wasm_bytes`], with `subst` told whether each range is an import or
+/// export name (`true`) or internal to the module (`false`), as
+/// [`wasm_tagged_ranges`] tags it.
+pub fn map_wasm_bytes_tagged(buf: &[u8], subst: &impl Fn(&str, bool) -> String) -> Result<Vec<u8>> {
+    let ranges = wasm_tagged_ranges(buf)?;
     let mut out: Option<Vec<u8>> = None;
-    for (a, b) in ranges {
+    for (a, b, interface) in ranges {
         let s = latin1(&buf[a..b]);
-        let mapped = subst(&s);
+        let mapped = subst(&s, interface);
         if mapped == s {
             continue;
         }

@@ -65,6 +65,13 @@ pub struct ProxyEngine {
     keep: Vec<String>,
     script_re: Regex,
     comment_re: Regex,
+    /// The `wasm_names` alternation, or `None` when the list is empty.
+    wasm_re: Option<Regex>,
+    /// A wasm-bindgen glue name, `__wbg_` and its identifier tail.
+    bindgen_re: Regex,
+    /// False when `names` is empty: nothing is renamed and no file takes the
+    /// proxy path.
+    enabled: bool,
 }
 
 impl ProxyEngine {
@@ -72,9 +79,22 @@ impl ProxyEngine {
     /// seed. With a seed the per-build key is deterministic (for parity); without
     /// one it is 32 bytes of OS entropy.
     pub fn new(config: &ProxyConfig, canaries: &[Canary], seed: Option<&[u8]>) -> Result<Self> {
-        let pattern = config.names.join("|");
-        let proxy_re = Regex::new(&format!("(?i){pattern}"))
-            .map_err(|e| config_err(format!("proxy names regex: {e}")))?;
+        // An empty `names` list turns the rename off: `\b\B` never matches.
+        let pattern = if config.names.is_empty() {
+            r"\b\B".to_string()
+        } else {
+            format!("(?i){}", config.names.join("|"))
+        };
+        let proxy_re =
+            Regex::new(&pattern).map_err(|e| config_err(format!("proxy names regex: {e}")))?;
+        let wasm_re = if config.wasm_names.is_empty() {
+            None
+        } else {
+            Some(
+                Regex::new(&format!("(?i){}", config.wasm_names.join("|")))
+                    .map_err(|e| config_err(format!("proxy wasm_names regex: {e}")))?,
+            )
+        };
 
         for (name, pieces) in &config.shared_names {
             if pieces.concat() != *name {
@@ -141,18 +161,26 @@ impl ProxyEngine {
             script_re: Regex::new(r"(?is)<script\b[^>]*>.*?</script>")
                 .expect("static script regex"),
             comment_re: Regex::new(r"(?s)<!--.*?-->").expect("static comment regex"),
+            wasm_re,
+            bindgen_re: Regex::new(r"__wbg_[A-Za-z0-9_$]*").expect("static bindgen regex"),
+            enabled: !config.names.is_empty(),
         })
     }
 
     /// Whether the rename covers every file in the run (`scope = "build"`).
     pub fn build_scope(&self) -> bool {
-        self.scope == ProxyScope::Build
+        self.enabled && self.scope == ProxyScope::Build
     }
 
     /// Whether the file at `path`, relative to the dist root, is renamed: every
     /// file in the build scope, the `vendor` globs in the vendor scope.
     pub fn renames(&self, path: &Path) -> bool {
         self.build_scope() || self.is_vendor(path)
+    }
+
+    /// Whether the rename is on: `names` is not empty.
+    pub fn enabled(&self) -> bool {
+        self.enabled
     }
 
     /// The byte ranges of `s` that a `keep` entry covers, every occurrence.
@@ -181,33 +209,80 @@ impl ProxyEngine {
     /// Whether a JS file at `path`, relative to the dist root, takes the proxy
     /// path instead of full literal encryption.
     pub fn is_vendor(&self, path: &Path) -> bool {
+        if !self.enabled {
+            return false;
+        }
         // Match against the forward-slash form so the globs are portable.
         let s = path.to_string_lossy().replace('\\', "/");
         self.vendor.is_match(&s)
     }
 
+    /// Every byte range of `s` the rename changes, in order: each proxy name
+    /// outside a kept span, and each `wasm_names` token inside a wasm-bindgen
+    /// glue name (`__wbg_get_options_wisp_v2`), which only a wasm module's
+    /// exports and its JS glue share. The spec renames the relay name there.
+    fn renamed_spans(&self, s: &str) -> Vec<(usize, usize)> {
+        let kept = self.kept_spans(s);
+        let mut spans: Vec<(usize, usize)> = self
+            .proxy_re
+            .find_iter(s)
+            .map(|m| (m.start(), m.end()))
+            .filter(|&(a, b)| !Self::overlaps(&kept, a, b))
+            .collect();
+        if let Some(wasm_re) = &self.wasm_re {
+            let mut extra = Vec::new();
+            for glue in self.bindgen_re.find_iter(s) {
+                for m in wasm_re.find_iter(glue.as_str()) {
+                    let (a, b) = (glue.start() + m.start(), glue.start() + m.end());
+                    if !Self::overlaps(&kept, a, b) && !Self::overlaps(&spans, a, b) {
+                        extra.push((a, b));
+                    }
+                }
+            }
+            if !extra.is_empty() {
+                spans.extend(extra);
+                spans.sort_unstable();
+            }
+        }
+        spans
+    }
+
+    /// Replace each span of `s` by its [`Self::proxy_replacement`].
+    fn replace_spans(&self, s: &str, spans: &[(usize, usize)]) -> Result<String> {
+        let mut out = String::with_capacity(s.len());
+        let mut last = 0;
+        for &(a, b) in spans {
+            out.push_str(&s[last..a]);
+            out.push_str(&self.proxy_replacement(&s[a..b])?);
+            last = b;
+        }
+        out.push_str(&s[last..]);
+        Ok(out)
+    }
+
     /// The first proxy name in `s` that the rename would change (one outside
     /// every `keep` span), with a little context around it, for an error.
     pub fn first_renamed(&self, s: &str) -> Option<String> {
-        let kept = self.kept_spans(s);
-        let m = self
-            .proxy_re
-            .find_iter(s)
-            .find(|m| !Self::overlaps(&kept, m.start(), m.end()))?;
-        let mut a = m.start().saturating_sub(20);
+        let &(start, end) = self.renamed_spans(s).first()?;
+        let mut a = start.saturating_sub(20);
         while !s.is_char_boundary(a) {
             a -= 1;
         }
-        let mut b = (m.end() + 20).min(s.len());
+        let mut b = (end + 20).min(s.len());
         while !s.is_char_boundary(b) {
             b += 1;
         }
         Some(s[a..b].to_string())
     }
 
-    /// Whether a string carries any proxy name.
+    /// Whether a string carries any proxy name, or a `wasm_names` token in a
+    /// wasm-bindgen glue name.
     pub fn has_proxy_name(&self, s: &str) -> bool {
         self.proxy_re.is_match(s)
+            || self
+                .wasm_re
+                .as_ref()
+                .is_some_and(|w| self.bindgen_re.find_iter(s).any(|g| w.is_match(g.as_str())))
     }
 
     /// Whether a string is a legal or preserve notice (kept verbatim).
@@ -282,19 +357,7 @@ impl ProxyEngine {
     /// Rename every proxy token in a string by [`proxy_replacement`], except one
     /// inside a `keep` span. The result is the same length as the input.
     pub fn map_proxy_text(&self, s: &str) -> Result<String> {
-        let kept = self.kept_spans(s);
-        let mut out = String::with_capacity(s.len());
-        let mut last = 0;
-        for m in self.proxy_re.find_iter(s) {
-            if Self::overlaps(&kept, m.start(), m.end()) {
-                continue;
-            }
-            out.push_str(&s[last..m.start()]);
-            out.push_str(&self.proxy_replacement(m.as_str())?);
-            last = m.end();
-        }
-        out.push_str(&s[last..]);
-        Ok(out)
+        self.replace_spans(s, &self.renamed_spans(s))
     }
 
     /// The spec's `mapProxyMarkup` for an HTML or SVG document: outside the
@@ -330,10 +393,30 @@ impl ProxyEngine {
 
     /// The spec's `mapWasmBytes`: rename the proxy names in a wasm module's
     /// import and export names, its `name` section and its data, at the same
-    /// length, so every section size stays valid.
+    /// length, so every section size stays valid. Inside the module (its data,
+    /// its `name` section and other custom sections) the `wasm_names` tokens
+    /// are renamed too, since nothing outside the module reads them there.
     pub fn map_wasm(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let failure = std::cell::RefCell::new(None);
-        let out = crate::wasm::map_wasm_bytes(bytes, &|s: &str| match self.map_proxy_text(s) {
+        let map = |s: &str, interface: bool| -> Result<String> {
+            let mut spans = self.renamed_spans(s);
+            if let (false, Some(wasm_re)) = (interface, &self.wasm_re) {
+                let kept = self.kept_spans(s);
+                let extra: Vec<_> = wasm_re
+                    .find_iter(s)
+                    .map(|m| (m.start(), m.end()))
+                    .filter(|&(a, b)| !Self::overlaps(&kept, a, b) && !Self::overlaps(&spans, a, b))
+                    .collect();
+                if !extra.is_empty() {
+                    spans.extend(extra);
+                    spans.sort_unstable();
+                }
+            }
+            self.replace_spans(s, &spans)
+        };
+        let out = crate::wasm::map_wasm_bytes_tagged(bytes, &|s: &str, interface: bool| match map(
+            s, interface,
+        ) {
             Ok(m) => m,
             Err(e) => {
                 failure.borrow_mut().get_or_insert(e.to_string());
@@ -730,6 +813,86 @@ mod tests {
     }
 
     #[test]
+    fn a_wasm_name_is_renamed_only_inside_bindgen_names_and_wasm_internals() {
+        let config = ProxyConfig {
+            names: vec!["epoxy".to_string()],
+            wasm_names: vec!["wisp".to_string()],
+            keep: vec!["wisp-v2".to_string()],
+            ..ProxyConfig::default()
+        };
+        let e = ProxyEngine::new(&config, &[], Some(b"proxy-seed")).unwrap();
+        let wisp = e.proxy_replacement("wisp").unwrap();
+        let epoxy = e.proxy_replacement("epoxy").unwrap();
+        // JS: the option key stays, the glue name is renamed whole.
+        let js = "opts.wisp = url; wasm.__wbg_get_epoxyclientoptions_wisp_v2(p);";
+        assert_eq!(
+            e.map_proxy_text(js).unwrap(),
+            format!("opts.wisp = url; wasm.__wbg_get_{epoxy}clientoptions_{wisp}_v2(p);")
+        );
+        // A glue name with no proxy name still counts as one to rename.
+        assert!(e.has_proxy_name("__wbg_wisp_close"));
+        assert!(!e.has_proxy_name("{ wisp: url }"));
+
+        // Wasm: an export `__wbg_wisp_x` and a plain export `wisp_y` (the
+        // interface: only the glue name is renamed), and data text "wisp-v2
+        // wisp down" (internal: every token, but the kept span stays).
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.extend([1, 4, 1, 0x60, 0, 0]);
+        m.extend([3, 2, 1, 0]);
+        m.extend([5, 3, 1, 0, 1]);
+        let mut exports = vec![2u8];
+        for name in [&b"__wbg_wisp_x"[..], &b"wisp_y"[..]] {
+            exports.push(name.len() as u8);
+            exports.extend_from_slice(name);
+            exports.extend([0, 0]);
+        }
+        m.push(7);
+        m.push(exports.len() as u8);
+        m.extend(exports);
+        m.extend([10, 4, 1, 2, 0, 0x0b]);
+        let data = b"wisp-v2 wisp down";
+        m.extend([
+            11,
+            6 + data.len() as u8,
+            1,
+            0,
+            0x41,
+            0,
+            0x0b,
+            data.len() as u8,
+        ]);
+        m.extend(data);
+        let out = e.map_wasm(&m).unwrap();
+        assert_eq!(out.len(), m.len());
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains(&format!("__wbg_{wisp}_x")), "{text}");
+        assert!(
+            text.contains("wisp_y"),
+            "an interface name was renamed: {text}"
+        );
+        assert!(text.contains(&format!("wisp-v2 {wisp} down")), "{text}");
+    }
+
+    #[test]
+    fn an_empty_names_list_turns_the_rename_off() {
+        let config = ProxyConfig {
+            names: Vec::new(),
+            scope: ProxyScope::Build,
+            ..ProxyConfig::default()
+        };
+        let e = ProxyEngine::new(&config, &[], Some(b"proxy-seed")).unwrap();
+        assert!(!e.enabled());
+        assert!(!e.build_scope());
+        assert!(!e.renames(Path::new("vendor/a.js")));
+        assert!(!e.is_vendor(Path::new("vendor/a.js")));
+        assert!(!e.has_proxy_name("scramjet stomp"));
+        assert_eq!(
+            e.map_proxy_text("scramjet stomp").unwrap(),
+            "scramjet stomp"
+        );
+    }
+
+    #[test]
     fn renames_follows_the_scope() {
         let vendor = engine();
         assert!(!vendor.build_scope());
@@ -748,71 +911,41 @@ mod tests {
         );
     }
 
-    /// Whether `ours` and the reference's `theirs` are the same mapping of one
-    /// input under two keys: same length, and every byte equal except where
-    /// both hold a renamed letter of the same case. The reference draws a
-    /// fresh key each run, so the letters themselves cannot match.
-    fn same_mapping(ours: &[u8], theirs: &[u8]) -> bool {
-        ours.len() == theirs.len()
-            && ours.iter().zip(theirs).all(|(a, b)| {
-                a == b
-                    || (a.is_ascii_lowercase() && b.is_ascii_lowercase())
-                    || (a.is_ascii_uppercase() && b.is_ascii_uppercase())
-            })
-    }
-
-    #[test]
-    fn markup_and_wasm_mapping_match_the_reference_script() {
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
-        let script = home.join("src/Fracital/scripts/obfuscate-build.mjs");
-        if !script.exists() {
-            eprintln!("SKIP: reference {script:?} not present, cannot cross-check the mapping");
-            return;
-        }
+    /// Run the reference script in node with its per-build key pinned to
+    /// `key` (node's `randomBytes` returns it for every 32-byte draw), and
+    /// return its `mapProxyMarkup`, `mapWasmBytes` and `mapProxyText` of the
+    /// inputs. `None` when node is absent.
+    fn reference_mapping(
+        script: &std::path::Path,
+        key: &[u8; 32],
+        html: &str,
+        wasm: &[u8],
+        texts: &[&str],
+    ) -> Option<(String, Vec<u8>, Vec<String>)> {
         if std::process::Command::new("node")
             .arg("--version")
             .output()
             .is_err()
         {
             eprintln!("SKIP: node not found on PATH, cannot cross-check the mapping");
-            return;
+            return None;
         }
-        let html = "<html><head><title>Scramjet Stomp</title><!-- built by epoxy --><!-- @license libcurl MIT --><meta name=\"stomp-allowed-origins\" content=\"*\"></head><body><script>const Stomp = \"epoxy\";</script><p class=\"bare-mux\">Ultraviolet and __uv</p><SCRIPT type=module>x()</SCRIPT><i>stomp</i></body></html>";
-        // A module exporting `epoxyclient_new`, importing `env.__wbg_stomp_open`,
-        // with the data text `Stomp: epoxy link down`.
-        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
-        wasm.extend([1, 4, 1, 0x60, 0, 0]);
-        let mut import = vec![1, 3];
-        import.extend(b"env");
-        import.push(16);
-        import.extend(b"__wbg_stomp_open");
-        import.extend([0, 0]);
-        wasm.extend([2, import.len() as u8]);
-        wasm.extend(import);
-        wasm.extend([3, 2, 1, 0]);
-        wasm.extend([5, 3, 1, 0, 1]);
-        let mut export = vec![1, 15];
-        export.extend(b"epoxyclient_new");
-        export.extend([0, 1]);
-        wasm.extend([7, export.len() as u8]);
-        wasm.extend(export);
-        wasm.extend([10, 4, 1, 2, 0, 0x0b]);
-        let text = b"Stomp: epoxy link down";
-        let mut data = vec![1, 0, 0x41, 0, 0x0b, text.len() as u8];
-        data.extend(text);
-        wasm.extend([11, data.len() as u8]);
-        wasm.extend(data);
-
         let probe = format!(
-            "const m = await import({script:?});\n\
+            "import crypto from 'node:crypto';\n\
+             import {{ syncBuiltinESMExports }} from 'node:module';\n\
+             const key = Buffer.from({key:?}, 'base64');\n\
+             const real = crypto.randomBytes;\n\
+             crypto.randomBytes = (n, ...rest) => n === 32 ? Buffer.from(key) : real(n, ...rest);\n\
+             syncBuiltinESMExports();\n\
+             const m = await import({script:?});\n\
              const html = m.mapProxyMarkup({html:?});\n\
              const wasm = m.mapWasmBytes(Buffer.from({wasm:?}, 'base64'));\n\
-             process.stdout.write(JSON.stringify({{ html, wasm: Buffer.from(wasm).toString('base64') }}));",
+             const texts = {texts}.map(m.mapProxyText);\n\
+             process.stdout.write(JSON.stringify({{ html, wasm: Buffer.from(wasm).toString('base64'), texts }}));",
+            key = base64_std(key),
             script = script.to_string_lossy(),
-            html = html,
-            wasm = base64_std(&wasm),
+            wasm = base64_std(wasm),
+            texts = serde_json::to_string(texts).unwrap(),
         );
         let out = std::process::Command::new("node")
             .arg("--input-type=module")
@@ -826,22 +959,137 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let reference: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let theirs_html = reference["html"].as_str().unwrap();
-        let theirs_wasm = base64_decode(reference["wasm"].as_str().unwrap());
+        Some((
+            reference["html"].as_str().unwrap().to_string(),
+            base64_decode(reference["wasm"].as_str().unwrap()),
+            reference["texts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap().to_string())
+                .collect(),
+        ))
+    }
 
-        let e = engine();
-        let ours_html = e.map_markup(html).unwrap();
-        assert_ne!(ours_html, html);
-        assert!(
-            same_mapping(ours_html.as_bytes(), theirs_html.as_bytes()),
-            "markup mapping differs from the reference:\nours   {ours_html}\ntheirs {theirs_html}"
-        );
+    /// A module importing `env.__wbg_stomp_open` and
+    /// `env.__wbg_get_epoxyclientoptions_wisp_v2`, exporting `epoxyclient_new`
+    /// and `wisp_frame`, with the data text `Stomp: epoxy link down, wisp gone`.
+    fn reference_wasm() -> Vec<u8> {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend([1, 4, 1, 0x60, 0, 0]);
+        let mut import = vec![2];
+        for field in [
+            &b"__wbg_stomp_open"[..],
+            b"__wbg_get_epoxyclientoptions_wisp_v2",
+        ] {
+            import.push(3);
+            import.extend(b"env");
+            import.push(field.len() as u8);
+            import.extend(field);
+            import.extend([0, 0]);
+        }
+        wasm.extend([2, import.len() as u8]);
+        wasm.extend(import);
+        wasm.extend([3, 2, 1, 0]);
+        wasm.extend([5, 3, 1, 0, 1]);
+        let mut export = vec![2];
+        for name in [&b"epoxyclient_new"[..], b"wisp_frame"] {
+            export.push(name.len() as u8);
+            export.extend(name);
+            export.extend([0, 2]);
+        }
+        wasm.extend([7, export.len() as u8]);
+        wasm.extend(export);
+        wasm.extend([10, 4, 1, 2, 0, 0x0b]);
+        let text = b"Stomp: epoxy link down, wisp gone";
+        let mut data = vec![1, 0, 0x41, 0, 0x0b, text.len() as u8];
+        data.extend(text);
+        wasm.extend([11, data.len() as u8]);
+        wasm.extend(data);
+        wasm
+    }
+
+    const REFERENCE_HTML: &str = "<html><head><title>Scramjet Stomp</title><!-- built by epoxy --><!-- @license libcurl MIT --><meta name=\"stomp-allowed-origins\" content=\"*\"></head><body><script>const Stomp = \"epoxy\";</script><p class=\"bare-mux\">Ultraviolet and __uv</p><SCRIPT type=module>x()</SCRIPT><i>stomp</i></body></html>";
+
+    const REFERENCE_TEXTS: &[&str] = &[
+        "new EpoxyClient({ wisp: url })",
+        "wasm.__wbg_get_epoxyclientoptions_wisp_v2(ptr)",
+        "__wbg_wisp_close",
+        "scramjet.wisp",
+    ];
+
+    /// Ours against the reference with the same key: byte for byte.
+    fn assert_matches_reference(script: &std::path::Path, e: &ProxyEngine) {
+        let wasm = reference_wasm();
+        let Some((html, theirs_wasm, texts)) =
+            reference_mapping(script, &e.key, REFERENCE_HTML, &wasm, REFERENCE_TEXTS)
+        else {
+            return;
+        };
+        let ours_html = e.map_markup(REFERENCE_HTML).unwrap();
+        assert_ne!(ours_html, REFERENCE_HTML);
+        assert_eq!(ours_html, html, "markup mapping differs from {script:?}");
         let ours_wasm = e.map_wasm(&wasm).unwrap();
         assert_ne!(ours_wasm, wasm);
-        assert!(
-            same_mapping(&ours_wasm, &theirs_wasm),
-            "wasm mapping differs from the reference"
+        assert_eq!(
+            String::from_utf8_lossy(&ours_wasm),
+            String::from_utf8_lossy(&theirs_wasm),
+            "wasm mapping differs from {script:?}"
         );
+        for (text, theirs) in REFERENCE_TEXTS.iter().zip(&texts) {
+            assert_eq!(
+                &e.map_proxy_text(text).unwrap(),
+                theirs,
+                "{text} in {script:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn markup_wasm_and_text_mapping_match_the_reference_script() {
+        // Fracital's main script: the default config is its spec.
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let script = home.join("src/Fracital/scripts/obfuscate-build.mjs");
+        if !script.exists() {
+            eprintln!("SKIP: reference {script:?} not present, cannot cross-check the mapping");
+            return;
+        }
+        assert_matches_reference(&script, &engine());
+    }
+
+    #[test]
+    fn wasm_names_match_the_reference_relay_name_rule() {
+        // Fracital's newer script renames the relay name `wisp` only inside
+        // `__wbg_*` glue names and in a wasm module's data and custom sections.
+        // That is `wasm_names = ["wisp"]` here. It lives on a branch for now,
+        // so look for any checkout of the script that has the rule.
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let fracital = home.join("src/Fracital");
+        let mut candidates = vec![fracital.join("scripts/obfuscate-build.mjs")];
+        if let Ok(dirs) = std::fs::read_dir(fracital.join(".claude/worktrees")) {
+            for d in dirs.flatten() {
+                candidates.push(d.path().join("scripts/obfuscate-build.mjs"));
+            }
+        }
+        let Some(script) = candidates
+            .into_iter()
+            .find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("BINDGEN_NAME_RE_G")))
+        else {
+            eprintln!(
+                "SKIP: no reference script with the relay name rule, cannot cross-check wasm_names"
+            );
+            return;
+        };
+        let config = ProxyConfig {
+            wasm_names: vec!["wisp".to_string()],
+            ..ProxyConfig::default()
+        };
+        let e = ProxyEngine::new(&config, &[], Some(b"proxy-seed")).unwrap();
+        assert_matches_reference(&script, &e);
     }
 
     fn base64_std(bytes: &[u8]) -> String {

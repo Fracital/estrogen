@@ -147,7 +147,10 @@ pub struct ProxyConfig {
     /// Where the rename applies: `"vendor"` (the default) or `"build"`.
     pub scope: ProxyScope,
     /// Proxy token patterns, joined into one case-insensitive alternation. Each
-    /// entry is a regex fragment (for example `bare[-_]?mux`).
+    /// entry is a regex fragment (for example `bare[-_]?mux`). Left out, it is
+    /// Fracital's list. An empty list (`names = []`) turns the rename off: no
+    /// file is renamed and no file takes the proxy path, so every script goes
+    /// through the VM or the literal pool.
     pub names: Vec<String>,
     /// Globs that select the files which take the proxy path instead of full
     /// literal encryption. A JS file whose path relative to the dist root
@@ -175,6 +178,13 @@ pub struct ProxyConfig {
     /// the rest of the string around it still is. A JS string that holds one
     /// ships encrypted. Empty by default.
     pub keep: Vec<String>,
+    /// Tokens renamed only where nothing outside a wasm module reads them:
+    /// inside wasm-bindgen glue names (`__wbg_get_options_wisp_v2`) in the
+    /// module and its JS glue, and anywhere in the module's data, `name`
+    /// section and other custom sections. For a name an app also passes as an
+    /// option key, such as `wisp` in `{ wisp: url }`, which cannot be one of
+    /// `names`. Regex fragments, like `names`. Empty by default.
+    pub wasm_names: Vec<String>,
 }
 
 /// Where the `[proxy]` rename applies.
@@ -204,6 +214,7 @@ struct RawProxyConfig {
     store_tokens: BTreeMap<String, String>,
     store_names: Vec<String>,
     keep: Vec<String>,
+    wasm_names: Vec<String>,
 }
 
 impl Default for RawProxyConfig {
@@ -218,6 +229,7 @@ impl Default for RawProxyConfig {
             store_tokens: d.store_tokens,
             store_names: d.store_names,
             keep: d.keep,
+            wasm_names: d.wasm_names,
         }
     }
 }
@@ -237,6 +249,7 @@ impl From<RawProxyConfig> for ProxyConfig {
             store_tokens: raw.store_tokens,
             store_names: raw.store_names,
             keep: raw.keep,
+            wasm_names: raw.wasm_names,
         }
     }
 }
@@ -306,6 +319,7 @@ impl Default for ProxyConfig {
             .map(|v| s(v))
             .collect(),
             keep: Vec::new(),
+            wasm_names: Vec::new(),
         }
     }
 }
@@ -812,6 +826,28 @@ mod tests {
         );
         let o = Options::from_config(&path).unwrap();
         assert_eq!(o.proxy.vendor, ["sw.js"]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn an_empty_names_list_is_kept_and_wasm_names_load() {
+        let path = tmp_file(
+            "proxy-off.toml",
+            "[proxy]\nnames = []\nwasm_names = [\"wisp\"]\n",
+        );
+        let o = Options::from_config(&path).unwrap();
+        assert!(
+            o.proxy.names.is_empty(),
+            "names = [] must not fall back to the defaults"
+        );
+        assert_eq!(o.proxy.wasm_names, ["wisp"]);
+        fs::remove_file(path).ok();
+
+        // Left out, names is Fracital's list and wasm_names is empty.
+        let path = tmp_file("proxy-default.toml", "[proxy]\nscope = \"vendor\"\n");
+        let o = Options::from_config(&path).unwrap();
+        assert!(o.proxy.names.iter().any(|n| n == "scramjet"));
+        assert!(o.proxy.wasm_names.is_empty());
         fs::remove_file(path).ok();
     }
 

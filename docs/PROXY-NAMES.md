@@ -52,7 +52,9 @@ file. In the build scope these fail:
 `names`
 : Regular expression fragments for the proxy names, joined into one
 case-insensitive alternation. The default is Fracital's list, from `scramjet` to
-`__uv`.
+`__uv`. `names = []` turns the rename off: nothing is renamed, no file takes the
+proxy path, and every script goes through the VM or the literal pool, in either
+scope.
 
 `vendor`
 : Globs, relative to the dist root, for the JS files that take the proxy path.
@@ -65,6 +67,16 @@ span is not renamed; the rest of the string around it still is. A JS string
 that holds a kept span ships encrypted. Use it for text a server outside the
 build checks, and for storage keys a browser already holds. The default is `[]`,
 and with it every mapping is the reference script's.
+
+`wasm_names`
+: Tokens renamed only where nothing outside a wasm module reads them: inside
+wasm-bindgen glue names (`__wbg_get_epoxyclientoptions_wisp_v2`), in the module
+and in its JS glue alike, and anywhere in the module's data, `name` section and
+other custom sections (its error text and debug names). The module's own import
+and export names are renamed only inside `__wbg_` names. Use it for a name an
+app also passes as an option key, such as `wisp` in `{ wisp: url }`, which
+cannot be one of `names`. Fracital's script does this for `wisp`, which is
+`wasm_names = ["wisp"]`. The default is `[]`.
 
 `store_names` and `store_tokens`
 : The IndexedDB and Cache Storage names that take a fixed substitute

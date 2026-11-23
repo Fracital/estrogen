@@ -1594,6 +1594,36 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_proxy_names_list_sends_vendor_files_to_the_vm() {
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::write(
+            dir.join("vendor/rt.js"),
+            "globalThis.scramjetReady = () => 'scramjet up';",
+        )
+        .unwrap();
+        let mut options = Options {
+            seed: Some(b"seed".to_vec()),
+            ..Options::default()
+        };
+        options.proxy.names.clear();
+        let report = Obfuscator::new(options)
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+        let file = &report.files[0];
+        assert!(
+            matches!(file.protection, Some(crate::report::Protection::Vm(_))),
+            "{:?}",
+            file.protection
+        );
+        // Nothing renamed: the VM hides the name, and no substitute appears.
+        let text = fs::read_to_string(dir.join("vendor/rt.js")).unwrap();
+        assert!(!text.contains("scramjet"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn the_report_says_how_each_chunk_was_protected() {
         use crate::report::{Fallback, Protection};
         let dir = tmp_dir();
