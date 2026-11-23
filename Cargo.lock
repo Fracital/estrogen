@@ -707,7 +707,7 @@ checksum = "f0440157235aa4badd45ea073af8de2ba44ffead74bf8a7833b215533c36f08e"
 
 [[package]]
 name = "estrogen-cli"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "clap",
  "estrogen-core",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "estrogen-core"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
@@ -748,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "estrogen-wasm"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "estrogen-core",
  "getrandom 0.2.17",

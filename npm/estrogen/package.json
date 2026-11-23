@@ -1,6 +1,6 @@
 {
 	"name": "@sysce/estrogen",
-	"version": "0.5.4",
+	"version": "0.5.5",
 	"description": "Post-build web obfuscator. Rewrites a built dist in place; raises the cost of reading it, not secrecy, since a key ships in each file.",
 	"license": "ISC",
 	"author": "David Reed",
@@ -208,11 +208,11 @@
 		"prepublishOnly": "npm run build"
 	},
 	"optionalDependencies": {
-		"@sysce/estrogen-darwin-arm64": "0.5.4",
-		"@sysce/estrogen-darwin-x64": "0.5.4",
-		"@sysce/estrogen-linux-arm64": "0.5.4",
-		"@sysce/estrogen-linux-x64": "0.5.4",
-		"@sysce/estrogen-win32-x64": "0.5.4"
+		"@sysce/estrogen-darwin-arm64": "0.5.5",
+		"@sysce/estrogen-darwin-x64": "0.5.5",
+		"@sysce/estrogen-linux-arm64": "0.5.5",
+		"@sysce/estrogen-linux-x64": "0.5.5",
+		"@sysce/estrogen-win32-x64": "0.5.5"
 	},
 	"peerDependencies": {
 		"@rsbuild/core": "*",

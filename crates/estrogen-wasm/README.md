@@ -28,7 +28,7 @@ const { code, edits } = JSON.parse(
 	obfuscate("const x = 'hi';", /* optional seed */ undefined),
 );
 
-console.log(version()); // the engine version, e.g. "0.5.4"
+console.log(version()); // the engine version, e.g. "0.5.5"
 console.log(edits); // number of byte-range edits
 console.log(code); // the obfuscated source
 ```
