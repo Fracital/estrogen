@@ -25,6 +25,13 @@ npm), `released`.
   (`StompController`, `LibcurlClient`, `epoxyInfo`), import specifiers
   (`./wispServer.mjs`), and STomp's `cf.html` title and meta.
 - State: in progress, session `proxy-rename-vm`, for 0.5.6.
+- More from website2: an export name ships twice in a VM chunk, as the name and
+  as a property key (`export const epoxyInfo=$LU3V_e["epoxyInfo"]`), for
+  `BareClient`, `BareMuxConnection`, `BareWebSocket`, `BareResponse`,
+  `LibcurlClient` and `epoxyInfo`; website2 renames them before estrogen runs.
+  From Fracital: STomp's transport wasm spells `wisp` 20 times (error text,
+  enum names, name section, `__wbg_*_epoxyclientoptions_wisp_v2`), but `wisp`
+  cannot be a general proxy name because apps pass `{ wisp: url }`. See 25.
 
 ### 5. A canary failure leaves a half-written tree
 
@@ -62,6 +69,10 @@ npm), `released`.
   `adblock-snapshot.dat.gz` and test PEM certs leak the same way. Expected:
   every served file is scanned, `.gz` unpacked, and a hit fails closed.
 - State: open.
+- More from website2: `--check` skips a file marked `already obfuscated`
+  without scanning it, so the CI second guard INTEGRATION.md recommends checks
+  nothing on finished output. Repro: protect `m.js`, append `/*alphacanary*/`,
+  then `estrogen --check --canary c.json` reports 1 skipped, exit 0.
 
 ### 13. The canary scan matches only the literal as written
 
@@ -82,6 +93,8 @@ npm), `released`.
   (105 more in SystemYA). Expected: every hit (file and canary), the summary,
   then a nonzero exit.
 - State: open. Overlaps 5, which changes the same write path.
+- More from website2: two canaries in one stylesheet report only the first;
+  finding `scramitize` after fixing `scramjet` cost a second full build.
 
 ### 15. No machine-readable report
 
@@ -94,6 +107,11 @@ npm), `released`.
   class (VM, VM with classic shell, shared runtime, fallback and its reason,
   skipped and why, nothing to hide) and every canary hit.
 - State: open.
+- More from Fracital: `--check` over finished output lists every JS file as
+  `already obfuscated`, VM or fallback alike, and the repo's own audit scripts
+  guess (`includes('JSON.parse(')` overcounts vendor code). Asks: a
+  `--require-vm` flag, and a `--max-function-source N` that fails the run,
+  since `run-estrogen.mjs` parses the box-drawing warning to cap it at 5.
 
 ### 16. VM global tables and classic stubs keep names in plain text
 
@@ -103,6 +121,8 @@ npm), `released`.
   top-level `function secretName(){}` leaves a stub with the same name. Other
   scripts read those globals, so they cannot be renamed one file at a time.
 - State: in progress as part of 4.
+- More from Fracital: a classic `var scramjet=1` in a VM chunk ships as
+  `var scramjet;` with no warning unless `scramjet` is a listed canary.
 
 ### 17. The markup pass leaves titles, meta content and paths plain
 
@@ -122,6 +142,87 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   changes options must start from a fresh unprotected copy. The STomp demo keeps
   `<out>.native` for that. Not a bug in the marker, but the docs do not say it.
 - State: open (docs).
+
+### 22. Canary matching is case-sensitive and the docs do not say so
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: a list entry `scramjet` misses `Scramjet`, and `ALPHACANARY` passes
+  a check for `alphacanary`. Neither CLI.md nor the JSON format mentions case.
+- State: open.
+
+### 23. A canary list makes a run about 9 times slower
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: `obfuscate()` over website2's `dist/client` (28 vendored engine
+  files, about 10 MB of JS) took 1826 ms without canaries and 16263 to
+  17724 ms with a 255-entry list. Each canary is a separate substring scan of
+  each file; one multi-pattern pass (Aho-Corasick) would scan once.
+- Repro: website2 worktree `.claude/worktrees/estrogen-054-0e60b9`, commit
+  cec4785, `HU_PROXY_SEED=0123456789abcdef0123456789abcdef0123456789abcdef
+npm run build`.
+- State: open.
+
+### 24. A short canary can match VM output by chance
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: VM bytecode is base64-like text, so a 4 or 5 letter canary turns
+  up by chance. website2's `/scram/scramjet_bundled.mjs` VM chunk contains
+  `...Uwcc3lQK8VYbvp+rLmicxxYfEYKF0TSEcwispsZ/...`, which matches `wisp`; with
+  10 MB of VM output a 5 letter canary hits about once per build. CLI.md and
+  SHIELD-VM.md promise no canary plaintext in a VM chunk without this caveat.
+  SystemYA requires 8 characters, or 5 with a non-base64 character. Ask: a
+  minimum length, whole-word matching, or a warning.
+- State: open.
+
+### 25. No way to rename a token only inside wasm internals
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: `wisp` is in transport wasm error text, enum names, the name
+  section and `__wbg_*` bindgen names, but it is also the option key apps pass
+  (`{ wisp: url }`), so it cannot be a `[proxy]` name. Fracital's
+  `obfuscate-build.mjs` renames it only in wasm data and custom sections and
+  inside `__wbg_*` names, in the wasm and its JS glue. Ask: a wasm-internal
+  token list in `[proxy]`.
+- State: open, related to 4.
+
+### 26. Every protected file names estrogen and its domain
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: each output file starts with
+  `/* generated by https://estro.help */`, so every estrogen site, including a
+  decoy loader, carries the same fingerprint and a domain. The audit scripts key
+  on it. Ask: an option to drop or change the header, with another marker for
+  the audits (the JSON report from 15).
+- State: open.
+
+### 27. Inline `<script>` bodies in HTML are not compiled or encrypted
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: `dist/index.html`'s inline registry script ships as written,
+  global names included (`window.__FRX_EC_KEY__`, `window.__FRX_STRINGS__`).
+  CLI.md says estrogen rewrites inline scripts, and its HTML minify text
+  ("leaving <script> intact") reads as a minify-only statement.
+- State: open, needs a repro to tell a pass bug from a docs bug.
+
+### 28. A leading marker comment may survive HTML minify
+
+- Found by: Fracital integration, 2026-11-23. Not reproduced.
+- Symptom: in one build `<!--__FRX_OBF__-->` before `<!doctype html>` in
+  `dist/index.html`, and `/*__FRX_OBF__*/` in an inline script of
+  `vendor/rt/fr.<stamp>.html`, survived. A minimal
+  `<!--marker--><!doctype html>` strips correctly.
+- State: open, low confidence.
+
+### 29. No documented way to turn the `[proxy]` pass off
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: options.rs gives a config without `[proxy]` Fracital's default
+  names, and it is unclear whether `names = []` means none or the defaults. The
+  0.5.4 validation configs use a dummy token
+  (`__fracital_fixture_nonexistent_proxy_token__`) that itself contains a brand
+  canary. Ask: `[proxy] enabled = false`, or document that an empty list turns
+  it off.
+- State: open.
 
 ## Release and infrastructure
 
