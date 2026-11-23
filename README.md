@@ -13,11 +13,12 @@
 </div>
 
 A post-build web obfuscator. It takes a directory a bundler already produced and
-rewrites the JS, HTML and SVG in place. In app scripts it pools strings and
-template literals, disguises number and boolean literals as equivalent
-expressions, and shortens local names. In vendor scripts it replaces proxy and
-store names, plus the matching names in embedded wasm. It leaves no sensitive
-plaintext from the canary list, and it does not change what the code does.
+rewrites the JS, HTML and SVG in place. In app scripts it pools strings,
+template literals and regex patterns, disguises number and boolean literals as
+equivalent expressions, and shortens local names. In vendor scripts it replaces
+proxy and store names, plus the matching names in embedded wasm. It leaves no
+sensitive plaintext from the canary list, and it does not change what the code
+does.
 
 It also assembles the build it protects. `estrogen build` vendors packages and
 folders, from `node_modules` or a glob, into the served tree under per-build
@@ -156,7 +157,7 @@ paid token, so the benchmark above runs the local package.
 | --------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
 | Bytecode VM                 | Local, on by default, opcode bytes shuffled per build                                        | Pro only, compiled on obfuscator.io's servers                                                           |
 | String literals             | Every string in a ChaCha20 pool, keyed per file                                              | String array; base64 or RC4 is opt-in (RC4 in the high preset), 75% of strings by default               |
-| Template literals           | Static parts pooled                                                                          | Rewritten to `concat` calls; parts pooled at the string array threshold                                 |
+| Template literals           | Static parts pooled; regex patterns pooled too                                               | Rewritten to `concat` calls; parts pooled at the string array threshold                                 |
 | Property names              | Static member names and object keys pooled                                                   | Member names through the string array; object keys with `transformObjectKeys`                           |
 | Number and boolean literals | Rewritten as xor, sum and difference expressions, `!0`, `!![]`                               | `numbersToExpressions` (medium and high presets); `!![]`, `![]`                                         |
 | Local names                 | Shortened; module top-level bindings too                                                     | Hexadecimal or mangled; `renameGlobals` and `renameProperties` opt-in                                   |

@@ -159,10 +159,13 @@ fn run(cli: &Cli) -> Result<u8, Failed> {
             } else {
                 EXIT_FAILURE
             };
-            return Err(Failed {
-                code,
-                message: error.to_string(),
-            });
+            // A run that fails writes nothing, and the message says so; under
+            // --check nothing is ever written, so the clause would mislead.
+            let mut message = error.to_string();
+            if check {
+                message = message.replacen(", so no file was written:", ":", 1);
+            }
+            return Err(Failed { code, message });
         }
     };
 

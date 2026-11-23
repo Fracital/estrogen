@@ -22,7 +22,7 @@
 
 use oxc_ast::ast::{
     BooleanLiteral, ClassBody, ClassElement, Expression, NumericLiteral, PropertyKey, PropertyKind,
-    StaticMemberExpression, StringLiteral, TemplateLiteral,
+    RegExpLiteral, StaticMemberExpression, StringLiteral, TemplateLiteral,
 };
 use oxc_ast::AstKind;
 use oxc_ast_visit::Visit;
@@ -367,6 +367,37 @@ impl<'a> LiteralVisitor<'a> {
             .push(Edit::replace(span.start as usize, span.end as usize, text));
     }
 
+    /// Replace a regular expression literal with a constructor call whose
+    /// pattern comes from the pool, so a name in a pattern (`/wisp/i`) is
+    /// encrypted like a string. The reference leaves regex literals as
+    /// written, which ships the pattern plain (bug 41). The constructor is
+    /// read off an empty regex (`/(?:)/.constructor`), not the `RegExp`
+    /// global, which a local binding could shadow. A literal and the
+    /// constructor both make a new object on each evaluation with the same
+    /// `source` and `flags`; the flags stay plain.
+    fn handle_regex(&mut self, lit: &RegExpLiteral<'a>) {
+        let pattern = lit.regex.pattern.text.as_str();
+        let flags = lit.regex.flags.to_string();
+        let idx = match self.push(pattern) {
+            Some(i) => i,
+            None => return,
+        };
+        let start = lit.span.start as usize;
+        let args = if flags.is_empty() {
+            format!("{}({idx})", self.name)
+        } else {
+            format!("{}({idx}),\"{flags}\"", self.name)
+        };
+        let call = format!("new /(?:)/.constructor({args})");
+        let text = if start > 0 && byte_is_ident_part(self.source.as_bytes()[start - 1]) {
+            format!(" {call}")
+        } else {
+            call
+        };
+        self.edits
+            .push(Edit::replace(start, lit.span.end as usize, text));
+    }
+
     /// Handle one template literal: skip a tagged quasi, replace an
     /// expression-free template with a single decode call, and splice the
     /// quasi gaps of an interpolated template.
@@ -452,6 +483,7 @@ impl<'a> Visit<'a> for LiteralVisitor<'a> {
             match kind {
                 AstKind::StringLiteral(lit) => self.handle_string(lit),
                 AstKind::TemplateLiteral(tpl) => self.handle_template(tpl),
+                AstKind::RegExpLiteral(lit) => self.handle_regex(lit),
                 _ if self.restricted_depth != 0 => {}
                 AstKind::NumericLiteral(lit) => self.handle_number(lit),
                 AstKind::BooleanLiteral(lit) => self.handle_boolean(lit),

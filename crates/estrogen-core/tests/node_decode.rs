@@ -123,6 +123,41 @@ fn property_lookups_and_keys_keep_runtime_behavior() {
 }
 
 #[test]
+fn regex_literals_are_pooled_and_keep_their_behavior() {
+    // Bug 41: the literal pool left regex literals as written, so a name in a
+    // pattern (`/wisp/i`) shipped plain in an inline script or a chunk the VM
+    // declined.
+    if !node_available("regex_literals_are_pooled_and_keep_their_behavior") {
+        return;
+    }
+    let source = r#"
+        const RegExp = function () { throw new Error('shadowed'); };
+        function f(s) { return/wispcanary/i.test(s); }
+        const g = /a(b)c\/d/g;
+        const runs = [];
+        for (let i = 0; i < 2; i++) { const r = /x/g; runs.push(r.test('xx'), r.lastIndex); }
+        const u = /\u{1F600}/u;
+        const named = 'k=v'.replace(/(?<key>\w+)=(?<val>\w+)/, '$<val>=$<key>');
+        globalThis.__out = [
+            f('WISPCANARY'), f('nope'),
+            g.source, g.flags, 'xabc/d'.match(g),
+            runs,
+            u.test('\u{1F600}'), u.flags,
+            named,
+            /[/]/.source,
+            /(?:)/.source,
+            typeof /x/.exec,
+        ];
+    "#;
+    let out = compare_values_in_node(source, "regex-literals");
+    assert!(
+        !out.contains("wispcanary"),
+        "a pattern shipped plain: {out}"
+    );
+    assert!(!out.contains("a(b)c"), "a pattern shipped plain: {out}");
+}
+
+#[test]
 fn numeric_members_and_class_fields_preserve_syntax_and_values() {
     if !node_available("numeric_members_and_class_fields_preserve_syntax_and_values") {
         return;
