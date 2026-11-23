@@ -1,0 +1,25 @@
+--- a/scripts/smoke-cloak-browser.mjs
++++ b/scripts/smoke-cloak-browser.mjs
+@@ -12,6 +12,7 @@
+       args: ["--no-sandbox"],
+     });
+ const ownsBrowser = !process.env.WEBSITE2_CDP;
++let passed = false;
+ const context = await browser.newContext({
+   viewport: { width: 1280, height: 800 },
+ });
+@@ -161,7 +162,14 @@
+   assert.ok(faqVisible, "FAQ text should be rendered after navigation");
+   assert.deepEqual(errors, [], "no JavaScript exceptions");
+   console.log("browser smoke PASS");
++  passed = true;
++} catch (error) {
++  console.error(error);
++  throw error;
+ } finally {
+   await context.close();
+   if (ownsBrowser) await browser.close();
++  // The CDP connection stays open after context.close(). Only end the
++  // standalone smoke process, not the shared Chrome instance.
++  else process.exit(passed ? 0 : 1);
+ }

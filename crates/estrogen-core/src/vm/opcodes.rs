@@ -157,6 +157,23 @@ pub const OP_NAMES: &[&str] = &[
     "BUILD_CLASS_DYN",
     "PUSH_ITERATOR",
     "GET_ASYNC_ITERATOR",
+    "DEBUGGER",
+    // Estrogen extension: normalize a computed object key and give a newly
+    // created method/accessor/anonymous function its inferred JS name.
+    "SET_FUNCTION_NAME",
+    // Estrogen extension: convert the computed key on top of the stack to a
+    // property key at once, so its `toString` runs before the value evaluates.
+    "TO_PROPERTY_KEY",
+    // Estrogen extension: a strict-mode write to a free name in a classic
+    // script. It throws for an unresolvable name instead of creating a global.
+    "STORE_GLOBAL_STRICT",
+    // Estrogen extension: check the `this` binding and push the method's home
+    // object, whose prototype is the base of a `super.x = v` write.
+    "SUPER_BASE",
+    // Estrogen extension: build an object literal whose keys are all static
+    // from the values on the stack, in one step. The operand is the constant
+    // index of its key list.
+    "OBJ_LITERAL",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -210,6 +227,8 @@ pub fn arity(name: &str) -> usize {
         | "NEW"
         | "MAKE_FUNC"
         | "OBJ_SET"
+        // Constant index of the literal's key list.
+        | "OBJ_LITERAL"
         | "OBJ_DEFINE_GETTER"
         | "OBJ_DEFINE_SETTER"
         | "OBJ_REST"
@@ -229,7 +248,9 @@ pub fn arity(name: &str) -> usize {
         | "INIT_PRIVATE"
         | "MODULE_INIT"
         | "IMPORT_BINDING"
-        | "EXPORT_BINDING" => 1,
+        | "EXPORT_BINDING"
+        | "SET_FUNCTION_NAME"
+        | "STORE_GLOBAL_STRICT" => 1,
         // nullary.
         "HALT"
         | "NOP"
@@ -312,7 +333,12 @@ pub fn arity(name: &str) -> usize {
         // Pops the iterator wrapper into a new iterator handler; no operand.
         | "PUSH_ITERATOR"
         // Replaces the top object with its async iterator; no operand.
-        | "GET_ASYNC_ITERATOR" => 0,
+        | "GET_ASYNC_ITERATOR"
+        | "DEBUGGER"
+        // Replaces the top value with its property key; no operand.
+        | "TO_PROPERTY_KEY"
+        // Pushes the home object prototype for a super write; no operand.
+        | "SUPER_BASE" => 0,
         other => panic!("estrogen vm: unknown opcode {other}"),
     }
 }

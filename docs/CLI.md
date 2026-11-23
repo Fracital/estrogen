@@ -19,7 +19,11 @@ obfuscating them or copying them verbatim, then obfuscates the rest. A plain
 `estrogen build` also writes a vendor manifest, `estrogen-vendor-manifest.json`
 under each directory, mapping each vendored file's public path to its stamped
 served path and carrying the build stamp, so the app can find what was renamed.
-Set `[options] manifest` in the config to move or disable it. See
+Set `[options] manifest` in the config, or pass `--manifest FILE` or
+`--no-manifest`, to move or disable it. A relative `FILE` lands under each
+directory. Disable it when the directory is served as is, since the manifest
+lists every vendored file. `--vendor-file FILE` adds vendor inputs from a JSON
+array with the fields of a `[[vendor]]` table, after the config's. See
 [Vendoring](VENDORING.md) for the config surface, the manifest shape, the
 rewrite assertions (`required` and `count`), and how a vendored `.wasm` is
 rewritten safely.
@@ -34,6 +38,11 @@ a directory is the intended use; do not call `estrogen` once per file from a she
 
 ## Options
 
+The optional full-page frontend injector uses `--cloak-target`, repeated
+`--cloaks` inputs, `--cloak-shortcut`, and `--cloak-mount`. These settings do
+not run unless enabled. See [Text cloak and live injector](CLOAK.md) for
+commands, configuration, runtime behavior and folder input rules.
+
 `-c`, `--config <file>`
 : Path to a TOML config file. The config sets the names to rename, the canary
 list, and the obfuscation options. A flag given on the command line overrides
@@ -45,7 +54,14 @@ page for the file shape.
 : Path to the canary list (a JSON file of literals that must not survive in the
 output verbatim). After the rewrite, estrogen checks every processed file against
 this list and fails if any listed literal is still present. Overrides the
-canary path from `--config`.
+canary path from `--config`. The file holds a `canaries` array of `value` and
+`reason` pairs; other top-level keys are ignored:
+
+```json
+{
+	"canaries": [{ "value": "proxyRouteCookie", "reason": "proxy route name" }]
+}
+```
 
 `--names <file>`
 : Path to the name map (the proxy and store names to rename, and the allow-list
@@ -74,6 +90,30 @@ number of available CPUs.
 any file. Exit nonzero if any file would fail. Use it in CI to confirm a
 directory is clean without mutating it.
 
+`--vendor-file <file>`
+: Add vendor inputs from a JSON file: an array of objects with the fields of a
+`[[vendor]]` table. Repeatable; each file's inputs come after the config's.
+Only `estrogen build` vendors them. See [Vendoring](VENDORING.md).
+
+`--manifest <file>`
+: Where `estrogen build` writes the vendor manifest. A relative path lands under
+each directory, an absolute one is used as is. Overrides the config's
+`manifest`. The default is `estrogen-vendor-manifest.json` under each directory.
+
+`--no-manifest`
+: Write no vendor manifest. Use it when the directory is served as is and the
+app already knows where its vendored files are.
+
+`--no-vm`
+: Do not compile app chunks to the bytecode VM. Every app chunk takes the
+literal-pool and name passes instead. The VM is on by default.
+
+`--top-level`
+: Rename top-level names in a classic script too, the way an ES module's
+already are. Off by default, since a classic script's top-level `function` or
+`var` can be a global that another file reads by name. Set it when the chunk is
+self-contained and its top-level names are private.
+
 `--shared-runtime`
 : Emit the bytecode VM runtime once as a shared module and have each ES-module VM
 chunk import it, instead of inlining a copy in every chunk. Off by default. A VM
@@ -82,6 +122,78 @@ times; sharing it writes one file at the dist root that each module chunk
 imports. A classic-script chunk cannot import, so it keeps the inline copy. It
 helps a build with several VM chunks and does nothing for one. On website2's
 client bundle (45 VM chunks) it cut the total JavaScript by 452 KB, 28.8%.
+
+`--module-glob <pattern>`
+: Repeatable glob relative to the output directory, for JavaScript assets
+known to execute as ES modules, even if bundling removed all `import` and
+`export` statements. Off by default. Example:
+
+```sh
+estrogen --module-glob '_astro/*.js' dist
+```
+
+Only match files actually loaded via `type="module"` or module imports.
+A classic script exposes top-level `var` and `function` bindings globally;
+treating it as a module would break scripts that read those bindings.
+The config equivalent is `[options] module_globs = ['_astro/*.js']`.
+
+`--no-vm-glob <pattern>`
+: Repeatable glob relative to the output directory for JavaScript files that
+stay out of the bytecode VM. Matching files take the literal-pool and name
+passes, and `verify-proxy-assets.mjs` counts them as protected fallback, so a
+`--require-full-vm` gate still reports them. Off by default. Use it for code
+that rebuilds a function from its source text where `function_source` cannot
+see it, such as a function passed in and stringified through a parameter:
+
+```sh
+estrogen --no-vm-glob 'vendor/legacy-loader.js' dist
+```
+
+The config equivalent is `[options] no_vm_globs = ['vendor/legacy-loader.js']`.
+
+`--no-function-source`
+: Do not keep the source text of VM functions the code turns into strings. By
+default, when a VM chunk stringifies one of its own functions, that function
+keeps its original source as its `toString()` text, so code that evaluates the
+text in another frame or worker still runs. Fracital's Scramjet controller does
+this with `getInjectScripts.toString()` and its codec's `encode.toString()`.
+The kept text ships inside the encrypted program, but `toString()` returns it
+readable. With this flag every VM function reads as
+`function name() { [native code] }`, and such code breaks. The config
+equivalent is `[options] function_source = false`.
+
+The scan is static. It finds `f.toString()`, `String(f)`, `f + x` and `x + f`,
+`s += f`, a template `${f}`, `x.concat(f)`, `Function.prototype.toString.call(f)`
+and `.apply(f)`, `Reflect.apply(Function.prototype.toString, f, [])`, and
+`encodeURIComponent(f)`, `encodeURI(f)`, `escape(f)` and `btoa(f)`. `f` resolves
+through scope analysis to a function declaration, a named function expression's
+own name, `const f = () => {}`, or `f = function () {}`. A member resolves by
+owner and key: `a.k` names property `k` of the binding `a`, and `x.p.k` names
+property `k` of an object stored under key `p`. A key alone never matches, and
+class members are not covered. A function stringified only through a parameter
+(`const show = (g) => g.toString()`) is out of reach and reads as
+`[native code]`.
+
+`--no-function-source-warning`
+: Do not print the function source warning. When any VM chunk turns a function
+into a string, estrogen lists each one on stderr, under `--quiet` too:
+
+```text
+⚠ estrogen: 3 functions keep their source text, because the code turns them into strings
+│ That text is not obfuscated: f.toString() returns it as written.
+├─ dist/vendor/ctl.5bad39d2.js
+│  ├─ 1:35  encode            via config.codec.encode.toString()
+│  ├─ 1:79  decode            via String(config.codec.decode)
+│  └─ 2:33  getInjectScripts  via e.toString()
+└─ To read them as [native code] instead: function_source = false or --no-function-source
+   Hide this warning: function_source_warning = false or --no-function-source-warning
+```
+
+With `--no-function-source`, the same list says the functions read as
+`[native code]` and that code rebuilding them will break. The warning is yellow
+on a terminal or with `FORCE_COLOR`, and plain with `NO_COLOR`. The two flags
+are independent. The config equivalent is
+`[options] function_source_warning = false`.
 
 `--no-minify`
 : Do not collapse the JavaScript output to a single line. Minification is on by
@@ -127,7 +239,7 @@ re-wrapped. A failed pass is reported and the watch keeps running.
 : Print per-file detail: which files were processed, which were skipped, and
 why.
 
-`--version`
+`-V`, `--version`
 : Print the version and exit.
 
 `-h`, `--help`

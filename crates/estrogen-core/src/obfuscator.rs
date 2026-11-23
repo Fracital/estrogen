@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 
@@ -31,13 +32,15 @@ use crate::report::{FileReport, Report};
 use crate::vendor::{self, VendorFile};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::walk::SkipReason;
-use crate::walk::{eligibility, walk_files, Eligibility, FileKind};
+use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind};
 
 /// The obfuscator. Build it with [`Obfuscator::new`] from a set of options, then
 /// call [`Obfuscator::obfuscate_dir`] on each built directory.
 pub struct Obfuscator {
     options: Options,
     proxy: ProxyEngine,
+    module_matcher: GlobSet,
+    no_vm_matcher: GlobSet,
 }
 
 impl Obfuscator {
@@ -49,7 +52,36 @@ impl Obfuscator {
     /// the proxy config does not compile (a bad names regex or vendor glob).
     pub fn new(options: Options) -> Result<Self> {
         let proxy = ProxyEngine::new(&options.proxy, &options.canaries, options.seed.as_deref())?;
-        Ok(Obfuscator { options, proxy })
+        let mut modules = GlobSetBuilder::new();
+        for pattern in &options.module_globs {
+            let glob = Glob::new(pattern).map_err(|error| Error::Config {
+                path: PathBuf::from("--module-glob"),
+                message: format!("invalid ES-module glob {pattern:?}: {error}"),
+            })?;
+            modules.add(glob);
+        }
+        let module_matcher = modules.build().map_err(|error| Error::Config {
+            path: PathBuf::from("--module-glob"),
+            message: error.to_string(),
+        })?;
+        let mut no_vm = GlobSetBuilder::new();
+        for pattern in &options.no_vm_globs {
+            let glob = Glob::new(pattern).map_err(|error| Error::Config {
+                path: PathBuf::from("--no-vm-glob"),
+                message: format!("invalid no-VM glob {pattern:?}: {error}"),
+            })?;
+            no_vm.add(glob);
+        }
+        let no_vm_matcher = no_vm.build().map_err(|error| Error::Config {
+            path: PathBuf::from("--no-vm-glob"),
+            message: error.to_string(),
+        })?;
+        Ok(Obfuscator {
+            options,
+            proxy,
+            module_matcher,
+            no_vm_matcher,
+        })
     }
 
     /// The options this obfuscator runs with.
@@ -62,13 +94,16 @@ impl Obfuscator {
     /// Returns a [`Report`] of every file seen. In `--check` mode no file is
     /// written. The run aborts on the first file that cannot be handled.
     pub fn obfuscate_dir(&self, dir: &Path) -> Result<Report> {
-        let files = walk_files(dir);
+        self.validate_private_map_dir(dir)?;
+        let files = self.files_without_injector_output(dir);
         let shared = self.shared_runtime_target();
         let mut report = Report::new(vec![dir.to_path_buf()]);
         for fr in self.process_files(&files, &HashSet::new(), dir, shared.as_deref())? {
             report.push(fr);
         }
         self.write_shared_runtime(dir, shared.as_deref())?;
+        self.prune_served_maps(dir)?;
+        crate::injector::inject_into_dist(dir, &self.options.injector, self.options.check)?;
         Ok(report)
     }
 
@@ -77,6 +112,81 @@ impl Obfuscator {
     /// writes it after the walk.
     fn shared_runtime_target(&self) -> Option<String> {
         (self.options.vm && self.options.shared_runtime).then(crate::vm::shared_runtime_filename)
+    }
+
+    /// Generated overlay assets are copied after the obfuscation pass. Do not
+    /// reprocess an earlier run's copies when a build is invoked twice.
+    fn files_without_injector_output(&self, dir: &Path) -> Vec<PathBuf> {
+        let generated = dir.join("_estrogen");
+        walk_files(dir)
+            .into_iter()
+            .filter(|file| !self.options.injector.enabled || !file.starts_with(&generated))
+            .collect()
+    }
+
+    /// Check the map output path before any file is changed. The private map
+    /// directory need not exist yet, so canonicalize its closest existing
+    /// parent and append the remaining path inside the served root check.
+    fn validate_private_map_dir(&self, dir: &Path) -> Result<()> {
+        let root = fs::canonicalize(dir).map_err(|e| Error::io(dir, e))?;
+        let Some(private) = &self.options.sourcemap_dir else {
+            return Ok(());
+        };
+        let absolute = if private.is_absolute() {
+            private.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| Error::io(private, e))?
+                .join(private)
+        };
+        let ancestor = absolute
+            .ancestors()
+            .find(|path| path.exists())
+            .ok_or_else(|| Error::Config {
+                path: private.clone(),
+                message: "private map path has no existing ancestor".into(),
+            })?;
+        let resolved = fs::canonicalize(ancestor)
+            .map_err(|e| Error::io(ancestor, e))?
+            .join(
+                absolute
+                    .strip_prefix(ancestor)
+                    .map_err(|_| Error::Engine("map prefix"))?,
+            );
+        if resolved.starts_with(&root) {
+            return Err(Error::Config {
+                path: private.clone(),
+                message: "private source maps must be outside the served build".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Source maps disclose the input source even when the script's
+    /// `sourceMappingURL` was removed. A build can contain maps with no link,
+    /// so delete every served `.map`, not only the ones named in comments.
+    /// The private debugging map directory must stay outside the served tree.
+    fn prune_served_maps(&self, dir: &Path) -> Result<()> {
+        self.validate_private_map_dir(dir)?;
+        for map in walk_files(dir)
+            .into_iter()
+            .filter(|path| is_source_map(path))
+        {
+            if self.options.check {
+                return Err(Error::Config {
+                    path: map,
+                    message: "source map remains in served output; run estrogen without --check to remove it".into(),
+                });
+            }
+            // A linked map may already have been deleted while its script was
+            // rewritten. Do not swallow unrelated filesystem errors.
+            match fs::remove_file(&map) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error::io(map, err)),
+            }
+        }
+        Ok(())
     }
 
     /// Write the shared runtime module at `root`, after the walk so it is never
@@ -115,7 +225,7 @@ impl Obfuscator {
             files
                 .par_iter()
                 .filter(|p| !exclude.contains(*p))
-                .map(|p| self.obfuscate_file_in(p, root, shared))
+                .map(|p| self.obfuscate_file_in(p, root, shared, None))
                 .collect()
         });
         results.into_iter().collect()
@@ -131,6 +241,7 @@ impl Obfuscator {
     /// The per-build stamp is minted once and reused across every input, so a
     /// reference rewritten to a stamped name matches the file that lands there.
     pub fn build(&self, dist: &Path) -> Result<Report> {
+        self.validate_private_map_dir(dist)?;
         let mut report = Report::new(vec![dist.to_path_buf()]);
         let stamp = vendor::mint_stamp(self.options.seed.as_deref(), &self.canary_values())?;
         let mut manifest = vendor::VendorManifest::new(&stamp);
@@ -143,7 +254,7 @@ impl Obfuscator {
             // none.
             let mut totals = vec![0usize; input.rewrite.len()];
             for vf in vendor::resolve(input, dist, &stamp)? {
-                let (fr, counts) = self.vendor_one(&vf, input, &stamp)?;
+                let (fr, counts) = self.vendor_one(&vf, input, &stamp, dist)?;
                 for (total, c) in totals.iter_mut().zip(counts) {
                     *total += c;
                 }
@@ -157,10 +268,16 @@ impl Obfuscator {
         // Obfuscate everything else under dist (the app chunks and shells),
         // leaving the vendored files exactly as they were brought in.
         let shared = self.shared_runtime_target();
-        for fr in self.process_files(&walk_files(dist), &vendored, dist, shared.as_deref())? {
+        for fr in self.process_files(
+            &self.files_without_injector_output(dist),
+            &vendored,
+            dist,
+            shared.as_deref(),
+        )? {
             report.push(fr);
         }
         self.write_shared_runtime(dist, shared.as_deref())?;
+        self.prune_served_maps(dist)?;
 
         // Write the manifest last, after the walk, so it is never itself walked
         // or obfuscated. In check mode nothing is written.
@@ -169,6 +286,7 @@ impl Obfuscator {
                 manifest.write(dist, path)?;
             }
         }
+        crate::injector::inject_into_dist(dist, &self.options.injector, self.options.check)?;
         Ok(report)
     }
 
@@ -182,6 +300,7 @@ impl Obfuscator {
         vf: &VendorFile,
         input: &VendorInput,
         stamp: &str,
+        dist: &Path,
     ) -> Result<(FileReport, Vec<usize>)> {
         if let Some(parent) = vf.dest.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
@@ -208,7 +327,13 @@ impl Obfuscator {
                 }
                 let fr = match input.mode {
                     crate::options::VendorMode::Obfuscate if !self.options.check => {
-                        let inner = self.obfuscate_file(&vf.dest)?;
+                        // Rooted at the dist, so `no_vm_globs` and the proxy
+                        // globs read the same dist-relative path the walk does.
+                        // The script kind is the file's own: a package script
+                        // copied into `_astro/` is not a module because
+                        // `module_globs` says `_astro/*.js`.
+                        let inner =
+                            self.obfuscate_file_in(&vf.dest, dist, None, Some(input.module))?;
                         FileReport::vendored(&vf.dest, kind, inner.is_protected())
                     }
                     crate::options::VendorMode::Obfuscate => {
@@ -299,17 +424,23 @@ impl Obfuscator {
     pub fn obfuscate_file(&self, path: &Path) -> Result<FileReport> {
         let root = path.parent().unwrap_or_else(|| Path::new("."));
         // A single file is one chunk, so there is nothing to share a runtime with.
-        self.obfuscate_file_in(path, root, None)
+        self.obfuscate_file_in(path, root, None, None)
     }
 
     /// Obfuscate one file, rooting the emitted source map's relative path at
     /// `root`. The public [`obfuscate_file`](Self::obfuscate_file) roots it at the
     /// file's own directory; the directory walk roots it at the walked dir.
+    ///
+    /// `module` overrides `module_globs` for the chunk's script kind: `Some(true)`
+    /// compiles it as an ES module, `Some(false)` decides from its own syntax,
+    /// and `None` asks `module_globs`. A vendored file passes its input's
+    /// `module` setting, and so never matches the `[proxy]` vendor globs.
     fn obfuscate_file_in(
         &self,
         path: &Path,
         root: &Path,
         shared: Option<&str>,
+        module: Option<bool>,
     ) -> Result<FileReport> {
         // CSS is not an obfuscation target, so it never reaches the eligibility
         // gate; it is minified here as a size-only asset step when enabled. The
@@ -351,17 +482,37 @@ impl Obfuscator {
         // the sourceMappingURL strip and the private source map do not apply to
         // it (the replacement carries neither). Track that here.
         let mut vm_replaced = false;
+        // The functions a VM chunk turns into strings, for the CLI warning.
+        let mut stringified = Vec::new();
         let mut edits = match kind {
             FileKind::Js => {
-                if self.proxy.is_vendor(path) {
-                    collect_proxy_edits(&ctx, &self.proxy)?
-                } else if let Some(replacement) = self.try_vm(
+                let relative = path.strip_prefix(root).unwrap_or(path);
+                // The proxy globs match the dist-relative path, so a checkout
+                // under a `vendor` folder does not send every file down the
+                // proxy path. A vendored file (`module` is Some) never takes it:
+                // its `[[vendor]]` table already says how it is handled. A file
+                // the globs select that carries no proxy name has nothing for
+                // the proxy pass to rename, so it takes the app path instead of
+                // shipping unchanged (a site's own `sw.js` under the default
+                // `**/sw.js`).
+                let proxy_edits = if module.is_none() && self.proxy.is_vendor(relative) {
+                    Some(collect_proxy_edits(&ctx, &self.proxy)?)
+                } else {
+                    None
+                };
+                if let Some(edits) = proxy_edits.filter(|edits| !edits.is_empty()) {
+                    edits
+                } else if self.no_vm_matcher.is_match(relative) {
+                    LiteralsPass.collect_edits(&ctx)?
+                } else if let Some((replacement, found)) = self.try_vm(
                     &source,
                     shared
                         .and_then(|f| shared_runtime_specifier(path, root, f))
                         .as_deref(),
+                    module.unwrap_or_else(|| self.module_matcher.is_match(relative)),
                 )? {
                     vm_replaced = true;
+                    stringified = found;
                     let mut set = EditSet::new();
                     set.push(Edit::replace(0, source.len(), replacement));
                     set
@@ -466,7 +617,9 @@ impl Obfuscator {
                 self.write_sourcemap(path, root, &source, &edits)?;
             }
         }
-        Ok(FileReport::obfuscated(path, kind))
+        let mut report = FileReport::obfuscated(path, kind);
+        report.stringified = stringified;
+        Ok(report)
     }
 
     /// Minify an SVG or HTML asset before the cloak pass, or `None` to keep the
@@ -565,12 +718,18 @@ impl Obfuscator {
     /// a non-vendor JS chunk. Returns the whole-chunk replacement on success, or
     /// `None` when the VM is off or the chunk uses a construct outside the VM's
     /// subset, in which case the caller falls back to the literal-pool and name
-    /// passes. See [`crate::vm`].
-    fn try_vm(&self, source: &str, shared: Option<&str>) -> Result<Option<String>> {
+    /// passes. With the replacement come the functions the chunk turns into
+    /// strings. See [`crate::vm`].
+    fn try_vm(
+        &self,
+        source: &str,
+        shared: Option<&str>,
+        known_module: bool,
+    ) -> Result<Option<(String, Vec<crate::vm::StringifiedFunction>)>> {
         if !self.options.vm {
             return Ok(None);
         }
-        crate::vm::try_compile_chunk_shared(source, &self.options, shared)
+        crate::vm::try_compile_chunk_reporting(source, &self.options, shared, known_module)
     }
 
     /// Reprint an edited JS chunk as a single line, or `None` to keep the
@@ -945,6 +1104,109 @@ mod tests {
     }
 
     #[test]
+    fn no_vm_glob_keeps_a_chunk_on_the_literal_pool_path() {
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("controller")).unwrap();
+        let source = "function inject(a) { return [a + '/inject.js']; }\nglobalThis.text = inject.toString();\n";
+        fs::write(dir.join("controller/ctl.js"), source).unwrap();
+        fs::write(dir.join("app.js"), source).unwrap();
+        let obf = Obfuscator::new(Options {
+            no_vm_globs: vec!["controller/ctl*.js".to_string()],
+            seed: Some(b"no vm seed".to_vec()),
+            ..Options::default()
+        })
+        .unwrap();
+        obf.obfuscate_dir(&dir).unwrap();
+        let kept = fs::read_to_string(dir.join("controller/ctl.js")).unwrap();
+        let app = fs::read_to_string(dir.join("app.js")).unwrap();
+        assert!(
+            app.contains("JSON.parse("),
+            "unmatched chunk did not VM compile"
+        );
+        assert!(
+            !kept.contains("JSON.parse("),
+            "a no-VM glob match was VM compiled: {kept}"
+        );
+        assert!(
+            !kept.contains("/inject.js"),
+            "the literal-pool path left a string in plaintext: {kept}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_no_vm_glob_is_a_config_error() {
+        let result = Obfuscator::new(Options {
+            no_vm_globs: vec!["[".to_string()],
+            ..Options::default()
+        });
+        assert!(result.is_err(), "an invalid no-VM glob was accepted");
+    }
+
+    #[test]
+    fn opt_in_module_glob_vm_compiles_var_only_chunk_without_classic_global_changes() {
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("_astro")).unwrap();
+        let source = "var hidden = 1; globalThis.moduleResult = hidden + 2;";
+        fs::write(dir.join("_astro/module.js"), source).unwrap();
+        fs::write(dir.join("classic.js"), source).unwrap();
+        let obf = Obfuscator::new(Options {
+            module_globs: vec!["_astro/*.js".to_string()],
+            seed: Some(b"module seed".to_vec()),
+            ..Options::default()
+        })
+        .unwrap();
+        obf.obfuscate_dir(&dir).unwrap();
+        let module = fs::read_to_string(dir.join("_astro/module.js")).unwrap();
+        let classic = fs::read_to_string(dir.join("classic.js")).unwrap();
+        assert!(
+            module.contains("JSON.parse("),
+            "known ESM did not VM compile"
+        );
+        // The classic copy VM-compiles too, but keeps `hidden` a page global:
+        // the wrapper declares it natively, so run as a classic script it is
+        // the same non-configurable global property the source creates.
+        assert!(
+            classic.contains("JSON.parse("),
+            "classic did not VM compile"
+        );
+        assert!(
+            classic.contains("var hidden;"),
+            "classic script lost its global declaration"
+        );
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let observe = "require('vm').runInThisContext(process.argv[1]);console.log(JSON.stringify(\
+                [hidden,moduleResult,Object.getOwnPropertyDescriptor(globalThis,'hidden').configurable]))";
+            for code in [source, classic.as_str()] {
+                let out = std::process::Command::new("node")
+                    .args(["-e", observe, code])
+                    .output()
+                    .expect("run node");
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[1,3,false]");
+            }
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_module_glob_fails_before_writing_output() {
+        let err = Obfuscator::new(Options {
+            module_globs: vec!["[".to_string()],
+            ..Options::default()
+        });
+        assert!(matches!(err, Err(Error::Config { .. })));
+    }
+
+    #[test]
     fn a_stripped_local_map_is_deleted_with_the_comment() {
         let dir = tmp_dir();
         fs::create_dir_all(dir.join("sub")).unwrap();
@@ -973,7 +1235,10 @@ mod tests {
             !dir.join("b.js.map").exists(),
             "../ map inside dist survived"
         );
-        assert!(dir.join("unlinked.js.map").exists(), "unlinked map deleted");
+        assert!(
+            !dir.join("unlinked.js.map").exists(),
+            "unlinked map survived"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1006,13 +1271,16 @@ mod tests {
             outer.join("out.js.map").exists(),
             "map outside dist deleted"
         );
-        assert!(dir.join("remote.js.map").exists(), "absolute URL followed");
-        assert!(dir.join("data.js.map").exists());
+        assert!(
+            !dir.join("remote.js.map").exists(),
+            "orphan map remained served"
+        );
+        assert!(!dir.join("data.js.map").exists());
         fs::remove_dir_all(&outer).ok();
     }
 
     #[test]
-    fn a_map_is_kept_in_check_mode() {
+    fn a_map_is_not_modified_but_fails_check_mode() {
         let dir = tmp_dir();
         fs::write(
             dir.join("app.js"),
@@ -1026,8 +1294,47 @@ mod tests {
             ..Options::default()
         })
         .unwrap();
-        obf.obfuscate_dir(&dir).unwrap();
+        let err = obf.obfuscate_dir(&dir).unwrap_err();
+        assert!(matches!(err, Error::Config { .. }));
         assert!(dir.join("app.js.map").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn orphan_maps_in_nested_dirs_are_removed_even_without_comments() {
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("assets/maps")).unwrap();
+        fs::write(dir.join("app with spaces.js"), "console.log('ready');").unwrap();
+        fs::write(
+            dir.join("assets/maps/entry.js.map"),
+            r#"{"sourcesContent":["plain source"]}"#,
+        )
+        .unwrap();
+        quiet().obfuscate_dir(&dir).unwrap();
+        assert!(!dir.join("assets/maps/entry.js.map").exists());
+        assert!(fs::read_to_string(dir.join("app with spaces.js"))
+            .unwrap()
+            .contains(crate::format::MARKER));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_to_write_private_source_maps_under_served_dist() {
+        let dir = tmp_dir();
+        let maps = dir.join("private-maps");
+        fs::write(dir.join("app.js"), "console.log('hello');").unwrap();
+        let obf = Obfuscator::new(Options {
+            sourcemap_dir: Some(maps),
+            ..Options::default()
+        })
+        .unwrap();
+        let err = obf.obfuscate_dir(&dir).unwrap_err();
+        assert!(matches!(err, Error::Config { .. }));
+        assert_eq!(
+            fs::read_to_string(dir.join("app.js")).unwrap(),
+            "console.log('hello');",
+            "a rejected private map path must not change the app"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1123,9 +1430,15 @@ mod tests {
     fn a_chunk_outside_the_subset_falls_back_to_literals() {
         let dir = tmp_dir();
         let js = dir.join("app.js");
-        // A `debugger` statement is outside the VM subset, so the whole chunk
-        // falls back to the literal-pool path, which still encrypts the string.
-        fs::write(&js, "export const greeting = 'hello world'; debugger;\n").unwrap();
+        // Direct eval still requires a native lexical environment and remains
+        // deliberately outside the VM subset. A `debugger` statement now has
+        // a real VM instruction, so it must no longer be used as a fallback
+        // fixture. The literal-pool fallback must still encrypt the string.
+        fs::write(
+            &js,
+            "export const greeting = 'hello world'; eval('greeting');\n",
+        )
+        .unwrap();
 
         let obf = Obfuscator::new(Options {
             seed: Some(b"fb-seed".to_vec()),
@@ -1653,6 +1966,7 @@ mod tests {
             mode,
             stamp,
             rewrite: Vec::new(),
+            module: false,
         }
     }
 
@@ -1810,6 +2124,7 @@ mod tests {
             mode: VendorMode::Verbatim,
             stamp: false,
             rewrite: Vec::new(),
+            module: false,
         }]))
         .unwrap();
         obf.build(&dist).unwrap();
@@ -1841,6 +2156,130 @@ mod tests {
             serde_json::Value::String(format!("assets/sw.{stamp}.js"))
         );
         fs::remove_dir_all(&pkg).ok();
+        fs::remove_dir_all(&dist).ok();
+    }
+
+    /// A classic package script vendored into a directory `module_globs`
+    /// covers keeps its classic globals: its kind comes from its own syntax.
+    #[test]
+    fn a_vendored_classic_script_ignores_module_globs() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP: Node unavailable");
+            return;
+        }
+        let pkg = tmp_dir();
+        write(
+            &pkg.join("uv.bundle.js"),
+            "var shared = 41;\nfunction bump() { return shared + 1; }\n",
+        );
+        let dist = tmp_dir();
+        let opts = Options {
+            module_globs: vec!["_astro/*.js".into(), "**/*.js".into()],
+            ..vendor_opts(vec![input(&pkg, "_astro", VendorMode::Obfuscate, false)])
+        };
+        let report = Obfuscator::new(opts).unwrap().build(&dist).unwrap();
+        let out = dist.join("_astro").join("uv.bundle.js");
+        assert!(report
+            .files
+            .iter()
+            .any(|f| f.path == out && f.is_protected()));
+        let code = fs::read_to_string(&out).unwrap();
+        assert!(
+            code.contains("JSON.parse("),
+            "the vendored script runs in the VM"
+        );
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(format!(
+                "require('vm').runInThisContext(require('fs').readFileSync({:?},'utf8'));\
+                 console.log(bump(), typeof shared)",
+                out.display().to_string()
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42 number");
+        fs::remove_dir_all(&pkg).ok();
+        fs::remove_dir_all(&dist).ok();
+    }
+
+    #[test]
+    fn a_vendored_sw_js_takes_the_vm_not_the_proxy_path() {
+        // The default `[proxy]` globs name `**/sw.js` and `**/vendor/**`. A
+        // vendored file is not matched against them, and a walked file is
+        // matched on its dist-relative path, so a dist inside a `vendor`
+        // folder still takes the VM.
+        let pkg = tmp_dir();
+        write(
+            &pkg.join("sw.js"),
+            "var scramjet = 'scramjet';\nself.go = function () { return scramjet; };\n",
+        );
+        let outer = tmp_dir();
+        let dist = outer.join("vendor").join("dist");
+        write(
+            &dist.join("app.js"),
+            "var epoxy = 'epoxy'; self.e = epoxy;\n",
+        );
+        let opts = vendor_opts(vec![input(&pkg, "private", VendorMode::Obfuscate, false)]);
+        let report = Obfuscator::new(opts).unwrap().build(&dist).unwrap();
+        for out in [dist.join("private").join("sw.js"), dist.join("app.js")] {
+            assert!(report
+                .files
+                .iter()
+                .any(|f| f.path == out && f.is_protected()));
+            let code = fs::read_to_string(&out).unwrap();
+            assert!(
+                code.contains("JSON.parse("),
+                "{} runs in the VM",
+                out.display()
+            );
+        }
+        fs::remove_dir_all(&pkg).ok();
+        fs::remove_dir_all(&outer).ok();
+    }
+
+    #[test]
+    fn a_proxy_glob_file_without_proxy_names_takes_the_vm() {
+        // Under the default `[proxy]` globs a site's own `sw.js` is selected,
+        // but with no proxy name there is nothing to rename: it must not ship
+        // unchanged. One that names a proxy keeps the proxy path.
+        let dist = tmp_dir();
+        write(
+            &dist.join("sw.js"),
+            "self.addEventListener('fetch', function (e) { e.respondWith(fetch(e.request)); });\n",
+        );
+        write(
+            &dist.join("vendor").join("sw.js"),
+            "self.scramjet = { prefix: '/scramjet/' };\n",
+        );
+        let opts = Options {
+            seed: Some(b"proxy-fallthrough".to_vec()),
+            ..Options::default()
+        };
+        let report = Obfuscator::new(opts).unwrap().obfuscate_dir(&dist).unwrap();
+        let own = fs::read_to_string(dist.join("sw.js")).unwrap();
+        assert!(
+            own.contains("JSON.parse("),
+            "a name-free sw.js runs in the VM"
+        );
+        assert!(report
+            .files
+            .iter()
+            .any(|f| f.path == dist.join("sw.js") && f.is_protected()));
+        let proxy = fs::read_to_string(dist.join("vendor").join("sw.js")).unwrap();
+        assert!(
+            !proxy.contains("JSON.parse("),
+            "a proxy file keeps the proxy path"
+        );
+        assert!(!proxy.contains("scramjet"), "its proxy names are renamed");
         fs::remove_dir_all(&dist).ok();
     }
 

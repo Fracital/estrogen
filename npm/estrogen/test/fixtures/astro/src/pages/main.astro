@@ -1,0 +1,15 @@
+---
+import { HolyText, HolyLink } from '@sysce/estrogen/cloak/astro';
+import EncryptionKey from '../components/EncryptionKey.astro';
+---
+<!doctype html>
+<html lang="en">
+	<head><meta charset="utf-8" /><title>Cloak plain-domain smoke</title></head>
+	<body>
+		<EncryptionKey />
+		<HolyText id="plain-auto-title" text="Main site visible title" />
+		<HolyLink id="plain-auto-link" href="/main/link" text="Main site visible link" />
+		<HolyLink spanHost id="plain-with-span-host" href="/main/native" text="Main native link" />
+		<HolyText plain={false} id="forced-cloak-text" text="Forced encrypted title" />
+	</body>
+</html>

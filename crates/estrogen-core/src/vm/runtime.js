@@ -28,6 +28,487 @@
 // in the output next to the decoder, so anyone can run it back.
 
 (function () {
+	// An injected page can replace Reflect.apply after the VM starts. Its
+	// wrapper may call back into the same VM, so use the original intrinsic.
+	const nativeReflectApply = Reflect.apply;
+	const nativeReflectOwnKeys = Reflect.ownKeys;
+	// ToPropertyKey must happen once, before SetFunctionName and object
+	// insertion. The computed literal syntax invokes the engine's native
+	// ToPropertyKey, including @@toPrimitive returning a Symbol rather than a
+	// string. A direct String(key) would lose that distinction.
+	function computedPropertyKey(key) {
+		return nativeReflectOwnKeys({ [key]: 0 })[0];
+	}
+	// A computed method or named-evaluation position gives the new function
+	// its property key as an own, non-writable, non-enumerable `name`. Symbol
+	// keys use the bracketed description form required by SetFunctionName, and
+	// a Symbol with no description (`Symbol()`) names the function ''.
+	// Function source text. A VM closure is a native function whose own text is
+	// the interpreter call wrapper, so the runtime answers
+	// Function.prototype.toString for its closures with the text a built-in
+	// gives: `function name() { [native code] }`, from the closure's name when
+	// it is made (an engine also prints the initial name, not a later one).
+	// Each runtime copy on a page wraps the toString it finds, so several VM
+	// chunks chain, and a function none of them made falls through to the
+	// engine. The hook is a method, so it has no `prototype`, and it reports
+	// itself as native too.
+	//
+	// Every same-origin realm the page can reach gets the hook before page code
+	// can read it: frames at insertion (every DOM insertion and markup sink
+	// sweeps the frame tree, a MutationObserver catches parser-inserted frames,
+	// a capture `load` listener catches navigations), popups when `open`
+	// returns, and any window a getter hands out. One table serves every realm:
+	// a runtime copy that finds a realm already hooked joins that hook's table
+	// through a probe argument, so a page with many VM chunks and frames keeps
+	// one hook per realm, and a function from another table is answered by its
+	// own realm's toString. Each replaced native reads as built-in: its name,
+	// length, prototype, realm and source text match, and an error it throws
+	// carries no frame of the hook.
+	const getPrototypeOf = Object.getPrototypeOf;
+	const OBJECT_PROTO = Object.prototype;
+	const setPrototypeOf = Object.setPrototypeOf;
+	const getOwnDescriptor = Object.getOwnPropertyDescriptor;
+	const defineProperty = Object.defineProperty;
+	const weakMapGet = WeakMap.prototype.get;
+	const weakMapSet = WeakMap.prototype.set;
+	const weakSetHas = WeakSet.prototype.has;
+	const weakSetAdd = WeakSet.prototype.add;
+	const weakMapHas = WeakMap.prototype.has;
+	const promiseThen = Promise.prototype.then;
+	const captureStackTrace = Error.captureStackTrace;
+	const OwnTypeError = TypeError;
+	const REALM_PROBE = 'q7Xv0k2Lm9';
+	const nativeSources = new WeakMap();
+	// The table's entry point, handed to a later copy that probes: text
+	// registers a function, a window alone asks this copy to hook it.
+	// Bound once, so a later change to WeakMap.prototype.set cannot reach it
+	// and a registration allocates no argument array.
+	const setNativeText = nativeReflectApply(
+		Function.prototype.bind,
+		weakMapSet,
+		[nativeSources],
+	);
+	let register = (target, text) => {
+		if (text === undefined) sweepFrom(target);
+		else setNativeText(target, text);
+	};
+	function setNativeSource(fn) {
+		const name = fn.name;
+		register(
+			fn,
+			`function ${typeof name === 'string' ? name : ''}() { [native code] }`,
+		);
+		return fn;
+	}
+	// A built-in's frame has no source location, so a TypeError the hooks raise
+	// for a bad receiver drops the hook's own location from its stack.
+	function hideHookFrame(error) {
+		if (typeof error.stack === 'string')
+			error.stack = error.stack.replace(
+				/^( {4}at [^\n]*?) \([^\n]*\)$/m,
+				'$1 (<anonymous>)',
+			);
+		return error;
+	}
+	// A DOM native leaves no frame in a stack. When the call a wrapper makes
+	// throws, cut the wrapper's two frames (it and callNative), which sit right
+	// above the wrapper's caller: on top when a DOM native threw, below the
+	// thrower's own frames when the wrapped function is a page's or a proxy's
+	// script. The frames below the cut are the caller's, matched against a
+	// stack captured here, so the cut never lands on page frames, and the stack
+	// keeps as many frames as the engine's limit gives the native.
+	function dropFrames(error, wrapper) {
+		try {
+			const here = {};
+			captureStackTrace(here, wrapper);
+			// Regular expressions, not strings, hold the newlines: the shipped
+			// runtime is one line, and a string with a newline would print as a
+			// template literal that spans two.
+			const below = here.stack.replace(/^[^\n]+/, '');
+			const stack = error.stack;
+			const at = stack.search(/\n {4}at /);
+			if (at < 0) return error;
+			let above = '';
+			let rest = stack.slice(at);
+			for (;;) {
+				const ours = rest.match(/^\n[^\n]+\n[^\n]+/);
+				if (!ours) break;
+				const tail = rest.slice(ours[0].length);
+				// Only the wrapper's frames on top: the native threw, and its stack
+				// is the caller's, which V8 may not have reached under the limit.
+				if (tail === '' && above === '') {
+					error.stack = stack.slice(0, at) + below;
+					break;
+				}
+				// The reference stack is captured under this realm's limit and the
+				// error under its own, so either may be the longer.
+				if (tail !== '' && (below.startsWith(tail) || tail.startsWith(below))) {
+					const more = below.slice(tail.length).match(/^(?:\n[^\n]+){0,2}/);
+					error.stack = stack.slice(0, at) + above + tail + more[0];
+					break;
+				}
+				const first = rest.match(/^\n[^\n]+/)[0];
+				above += first;
+				rest = rest.slice(first.length);
+			}
+		} catch (e) {}
+		return error;
+	}
+	function callNative(original, self, args, wrapper) {
+		try {
+			return nativeReflectApply(original, self, args);
+		} catch (e) {
+			throw dropFrames(e, wrapper);
+		}
+	}
+	// A realm's Function.prototype, read from what its page cannot replace: the
+	// unforgeable `top` getter of a window, or this runtime's own functions for
+	// its own global. A page can replace `window.Function`; UV does in each
+	// proxied frame.
+	function functionProtoOf(win) {
+		if (win === globalThis) return getPrototypeOf(functionProtoOf);
+		const top = getOwnDescriptor(win, 'top');
+		if (top && typeof top.get === 'function') return getPrototypeOf(top.get);
+	}
+	// The table of the copy that hooked a realm, if one did.
+	function probe(win) {
+		try {
+			const toString = functionProtoOf(win).toString;
+			const owner = nativeReflectApply(toString, toString, [REALM_PROBE]);
+			if (typeof owner === 'function') return owner;
+		} catch (e) {}
+	}
+	// A function from another realm: that realm's own toString, if it is not
+	// this one, read as data so no page getter runs.
+	function foreignToString(fn, functionProto) {
+		let last;
+		for (let proto = getPrototypeOf(fn); typeof proto === 'function';)
+			proto = getPrototypeOf((last = proto));
+		if (last === undefined || last === functionProto) return;
+		const descriptor = getOwnDescriptor(last, 'toString');
+		if (descriptor && typeof descriptor.value === 'function')
+			return descriptor.value;
+	}
+	let delegating = false;
+	// Each hooked realm's natives for watching its document, or 0 when
+	// another copy hooked it.
+	const realms = new WeakMap();
+	// A realm keeps its global when an initial about:blank is replaced by a
+	// same-origin page, but gets a new document, so each document is watched
+	// on its own: a MutationObserver for frames the parser inserts, and a
+	// capture `load` listener for frames that navigate. A load event stops at
+	// the document, so the listener is on the document, and `document.open`
+	// drops it, so a write or open adds it again.
+	const watched = new WeakSet();
+	function listen(doc, realm) {
+		nativeReflectApply(realm.add, doc, ['load', realm.onChange, true]);
+	}
+	function watch(win, realm) {
+		const doc = win.document;
+		if (!doc || nativeReflectApply(weakSetHas, watched, [doc])) return;
+		nativeReflectApply(weakSetAdd, watched, [doc]);
+		try {
+			new realm.Observer(realm.onChange).observe(doc, {
+				childList: true,
+				subtree: true,
+			});
+		} catch (e) {}
+		listen(doc, realm);
+	}
+	const roots = [];
+	// Hook a window and every frame below it, same-origin or not, since a
+	// cross-origin frame can hold a same-origin one.
+	function sweepFrom(win) {
+		if (!win) return;
+		try {
+			hookRealm(win);
+		} catch (e) {}
+		let count = 0;
+		try {
+			count = win.length;
+		} catch (e) {}
+		for (let i = 0; i < count; i++) {
+			let child;
+			try {
+				child = win[i];
+			} catch (e) {}
+			if (child && child !== win) sweepFrom(child);
+		}
+	}
+	function sweep(win) {
+		try {
+			sweepFrom(win.top);
+		} catch (e) {}
+		for (let i = 0; i < roots.length; i++)
+			try {
+				if (!roots[i].closed) sweepFrom(roots[i]);
+			} catch (e) {}
+	}
+	const SWEEP = 0;
+	const WINDOW = 1;
+	const DOCUMENT = 2;
+	const PROMISE = 3;
+	// Members that can connect a frame, and members that hand out a window or
+	// a frame's document. `null` is the window itself.
+	const MEMBERS = [
+		['Node', SWEEP, ['appendChild', 'insertBefore', 'replaceChild']],
+		[
+			'Element',
+			SWEEP,
+			[
+				'append',
+				'prepend',
+				'before',
+				'after',
+				'replaceWith',
+				'replaceChildren',
+				'insertAdjacentElement',
+				'insertAdjacentHTML',
+				'innerHTML',
+				'outerHTML',
+				'setHTMLUnsafe',
+				'setHTML',
+			],
+		],
+		['CharacterData', SWEEP, ['before', 'after', 'replaceWith']],
+		['DocumentType', SWEEP, ['before', 'after', 'replaceWith']],
+		['DocumentFragment', SWEEP, ['append', 'prepend', 'replaceChildren']],
+		['ShadowRoot', SWEEP, ['innerHTML', 'setHTMLUnsafe', 'setHTML']],
+		[
+			'Document',
+			SWEEP,
+			[
+				'append',
+				'prepend',
+				'replaceChildren',
+				'write',
+				'writeln',
+				'open',
+				'execCommand',
+				'body',
+			],
+		],
+		['Range', SWEEP, ['insertNode', 'surroundContents']],
+		['HTMLIFrameElement', WINDOW, ['contentWindow']],
+		['HTMLIFrameElement', DOCUMENT, ['contentDocument', 'getSVGDocument']],
+		['HTMLFrameElement', WINDOW, ['contentWindow']],
+		['HTMLFrameElement', DOCUMENT, ['contentDocument']],
+		['HTMLObjectElement', WINDOW, ['contentWindow']],
+		['HTMLObjectElement', DOCUMENT, ['contentDocument', 'getSVGDocument']],
+		['HTMLEmbedElement', DOCUMENT, ['getSVGDocument']],
+		['Document', WINDOW, ['defaultView']],
+		['MessageEvent', WINDOW, ['source']],
+		['UIEvent', WINDOW, ['view']],
+		['DocumentPictureInPicture', WINDOW, ['window']],
+		['DocumentPictureInPicture', PROMISE, ['requestWindow']],
+		[null, WINDOW, ['parent', 'opener', 'open']],
+	];
+	// Replace one member with a wrapper that looks like the native: a method
+	// keeps its key as name, its length, and has no prototype; an accessor is
+	// `get key` or `set key`. The wrapper belongs to the member's realm.
+	function wrapMember(functionProto, owner, key, kind, after) {
+		const descriptor = getOwnDescriptor(owner, key);
+		if (!descriptor) return;
+		const slot =
+			typeof descriptor.value === 'function' ? 'value' : kind ? 'get' : 'set';
+		const original = descriptor[slot];
+		if (typeof original !== 'function') return;
+		let wrapper;
+		if (slot === 'get')
+			wrapper = getOwnDescriptor(
+				{
+					get [key]() {
+						return after(callNative(original, this, [], wrapper));
+					},
+				},
+				key,
+			).get;
+		else if (slot === 'set')
+			wrapper = getOwnDescriptor(
+				{
+					set [key](value) {
+						callNative(original, this, [value], wrapper);
+						after();
+					},
+				},
+				key,
+			).set;
+		else
+			wrapper = {
+				[key](...args) {
+					return after(callNative(original, this, args, wrapper));
+				},
+			}[key];
+		// The wrapper takes the original's length, name and text, so a member a
+		// page script replaced before this realm was hooked still reads as that
+		// script's function.
+		if (wrapper.length !== original.length)
+			defineProperty(wrapper, 'length', { value: original.length });
+		if (wrapper.name !== original.name)
+			defineProperty(wrapper, 'name', { value: original.name });
+		setPrototypeOf(wrapper, functionProto);
+		let text;
+		try {
+			text = nativeReflectApply(functionProto.toString, original, []);
+		} catch (e) {}
+		if (typeof text === 'string') register(wrapper, text);
+		else setNativeSource(wrapper);
+		descriptor[slot] = wrapper;
+		try {
+			defineProperty(owner, key, descriptor);
+		} catch (e) {}
+	}
+	// Hook one realm. A realm is keyed by its Function.prototype, since a
+	// navigated frame keeps its WindowProxy but can get a new realm. A
+	// cross-origin window has a null prototype here and is left alone.
+	function hookRealm(win) {
+		if (win === null || typeof win !== 'object' || getPrototypeOf(win) === null)
+			return;
+		const functionProto = functionProtoOf(win);
+		if (typeof functionProto !== 'function') return;
+		if (nativeReflectApply(weakMapHas, realms, [functionProto])) {
+			const realm = nativeReflectApply(weakMapGet, realms, [functionProto]);
+			if (realm) watch(win, realm);
+			return;
+		}
+		nativeReflectApply(weakMapSet, realms, [functionProto, 0]);
+		// Read now: a realm is hooked as its frame connects, before its page
+		// runs, and its own TypeError keeps `e instanceof TypeError` there.
+		const RealmTypeError = win === globalThis ? OwnTypeError : win.TypeError;
+		const previousToString = functionProto.toString;
+		// Another copy hooked this realm first; its table answers here.
+		if (probe(win)) return;
+		const toString = {
+			toString() {
+				if (arguments.length && arguments[0] === REALM_PROBE) return register;
+				if (typeof this !== 'function')
+					throw hideHookFrame(
+						new RealmTypeError(
+							"Function.prototype.toString requires that 'this' be a Function",
+						),
+					);
+				// A function from another realm reads as that realm reads it: a
+				// proxy there may answer for its own wrappers (UV renames them),
+				// and the chain there ends in this table's hook for that realm.
+				const foreign = delegating
+					? undefined
+					: foreignToString(this, functionProto);
+				if (foreign !== undefined) {
+					delegating = true;
+					try {
+						return nativeReflectApply(foreign, this, []);
+					} catch (e) {
+					} finally {
+						delegating = false;
+					}
+				}
+				const fake = nativeReflectApply(weakMapGet, nativeSources, [this]);
+				if (fake !== undefined) return fake;
+				return nativeReflectApply(previousToString, this, []);
+			},
+		}.toString;
+		setPrototypeOf(toString, functionProto);
+		setNativeSource(toString);
+		try {
+			functionProto.toString = toString;
+		} catch (e) {}
+		const document = win.document;
+		if (!document) return;
+		const realm = {
+			add: win.EventTarget.prototype.addEventListener,
+			Observer: win.MutationObserver,
+			onChange: () => sweep(win),
+		};
+		const defaultView = getOwnDescriptor(
+			win.Document.prototype,
+			'defaultView',
+		).get;
+		const afters = [
+			(result) => {
+				try {
+					listen(win.document, realm);
+				} catch (e) {}
+				sweep(win);
+				return result;
+			},
+			(value) => {
+				sweepFrom(value);
+				return value;
+			},
+			(doc) => {
+				if (doc) sweepFrom(nativeReflectApply(defaultView, doc, []));
+				return doc;
+			},
+			(promise) => {
+				nativeReflectApply(promiseThen, promise, [sweepFrom, () => {}]);
+				return promise;
+			},
+		];
+		for (let i = 0; i < MEMBERS.length; i++) {
+			const name = MEMBERS[i][0];
+			const kind = MEMBERS[i][1];
+			const keys = MEMBERS[i][2];
+			const owner = name ? win[name] && win[name].prototype : win;
+			if (owner)
+				for (let k = 0; k < keys.length; k++) {
+					const key = keys[k];
+					wrapMember(
+						functionProto,
+						owner,
+						key,
+						kind,
+						name === null && key === 'open'
+							? (popup) => {
+									if (popup) roots[roots.length] = popup;
+									return afters[WINDOW](popup);
+								}
+							: afters[kind],
+					);
+				}
+		}
+		nativeReflectApply(weakMapSet, realms, [functionProto, realm]);
+		watch(win, realm);
+	}
+	// Join the table of a copy that hooked this realm or a frame above it, and
+	// have that copy hook this realm; otherwise own the table and hook every
+	// realm in the tab.
+	let owner = probe(globalThis);
+	for (let up = globalThis; !owner;) {
+		let next;
+		try {
+			next = up.parent;
+		} catch (e) {}
+		if (!next || next === up) break;
+		owner = probe((up = next));
+	}
+	if (owner) {
+		register = owner;
+		try {
+			owner(globalThis);
+		} catch (e) {}
+	} else {
+		try {
+			hookRealm(globalThis);
+			const opener = globalThis.opener;
+			if (opener) roots[0] = opener.top;
+		} catch (e) {}
+		try {
+			sweep(globalThis);
+		} catch (e) {}
+	}
+	function setComputedFunctionName(fn, key, kind) {
+		let keyName = key;
+		if (typeof key === 'symbol') {
+			const description = key.description;
+			keyName = description === undefined ? '' : `[${description}]`;
+		}
+		const prefix = kind === 1 ? 'get ' : kind === 2 ? 'set ' : '';
+		Object.defineProperty(fn, 'name', {
+			value: prefix + keyName,
+			configurable: true,
+		});
+		setNativeSource(fn);
+	}
 	// A frame signal is { type, value }. The type is numeric so no readable
 	// opcode-like word ships: a return leaves the frame with the returned value,
 	// a halt returns the main completion value, and an await suspends the frame
@@ -128,7 +609,10 @@
 		OP_DYNAMIC_IMPORT = _n++, OP_IMPORT_META = _n++, OP_AWAIT_TOP = _n++, OP_SET_COMPLETION = _n++,
 		OP_LOAD_ARGUMENTS = _n++, OP_YIELD = _n++, OP_YIELD_STAR = _n++,
 		OP_OBJ_DEFINE_GETTER_DYN = _n++, OP_OBJ_DEFINE_SETTER_DYN = _n++,
-		OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++, OP_GET_ASYNC_ITERATOR = _n++;
+			OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++, OP_GET_ASYNC_ITERATOR = _n++,
+				OP_DEBUGGER = _n++, OP_SET_FUNCTION_NAME = _n++,
+				OP_TO_PROPERTY_KEY = _n++, OP_STORE_GLOBAL_STRICT = _n++,
+				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -142,14 +626,23 @@
 			}
 			if (entry.$ === 're') return new NativeRegExp(entry.s, entry.f);
 			if (entry.$ === 'bi') return BigInt(entry.v);
+			// An OBJ_LITERAL key list, with the template its first run builds.
+			if (entry.$ === 'keys') return { keys: entry.k, template: null };
+			if (entry.$ === 'utf16') {
+				let text = '';
+				for (const unit of entry.u) text += String.fromCharCode(unit);
+				return text;
+			}
 			if (entry.$ === 'tpl') {
 				// One frozen strings object per tagged-template site, built once
 				// at load so every evaluation passes the same object. A null
 				// cooked value is an invalid escape and reads as undefined.
 				const strings = entry.c.map(function (v) {
-					return v === null ? undefined : v;
+					return v === null ? undefined : decodeConst(v);
 				});
-				strings.raw = Object.freeze(entry.r.slice());
+				Object.defineProperty(strings, 'raw', {
+					value: Object.freeze(entry.r.slice()),
+				});
 				return Object.freeze(strings);
 			}
 		}
@@ -197,6 +690,9 @@
 		return { type: SIG_HALT, value: frame.completion };
 	};
 	HANDLERS[OP_NOP] = function () {};
+	HANDLERS[OP_DEBUGGER] = function () {
+		debugger;
+	};
 	HANDLERS[OP_POP] = (frame) => {
 		frame.stack.pop();
 	};
@@ -311,10 +807,32 @@
 		frame.scope = frame.scope.parent;
 	};
 
-	HANDLERS[OP_LOAD_GLOBAL] = (frame, arg, consts, functions, globals) => {
+	// A classic script passes `env`: for each free name it uses, native
+	// accessors written in the script's own top-level code, as [read, sloppy
+	// write, typeof, strict write]. They resolve the name through the real
+	// global environment, so a global `let`, `const` or `class` from any script
+	// is found before a global object property, a binding still in its TDZ
+	// throws, and a `const` rejects a write, all natively. A module has no
+	// `env` and resolves through `globals`.
+	HANDLERS[OP_LOAD_GLOBAL] = (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
+	) => {
 		const name = consts[arg];
 		if (name === '\0t') {
 			frame.stack.push((value) => `${value}`);
+			return;
+		}
+		if (moduleCtx.env) {
+			frame.stack.push(moduleCtx.env[name][0]());
 			return;
 		}
 		if (name in globals) {
@@ -329,9 +847,19 @@
 		consts,
 		functions,
 		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
 	) {
 		const name = consts[arg];
 		const v = frame.stack.pop();
+		if (moduleCtx.env) {
+			moduleCtx.env[name][1](v);
+			frame.stack.push(v);
+			return;
+		}
 		// A write to a free name. In a classic script, assigning to an undeclared
 		// name creates (or updates) the global, the sloppy-mode semantics the
 		// literal fallback keeps. The globals Proxy routes a module binding to its
@@ -347,9 +875,37 @@
 		consts,
 		functions,
 		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
 	) {
 		const name = consts[arg];
+		if (moduleCtx.env) {
+			frame.stack.push(moduleCtx.env[name][2]());
+			return;
+		}
 		frame.stack.push(name in globals ? typeof globals[name] : 'undefined');
+	};
+	// A write to a free name from strict code in a classic script. The strict
+	// accessor throws a ReferenceError for a name no environment binds, where
+	// the sloppy one would create a global property.
+	HANDLERS[OP_STORE_GLOBAL_STRICT] = function (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
+	) {
+		const v = frame.stack.pop();
+		moduleCtx.env[consts[arg]][3](v);
+		frame.stack.push(v);
 	};
 
 	HANDLERS[OP_ADD] = (frame) => {
@@ -914,6 +1470,31 @@
 	// `super.prop`: read a property off the prototype of the method's home
 	// object, with `this` as the receiver so an inherited getter sees the
 	// instance.
+	// `super.prop = v`: the `this` binding must exist before the right side
+	// evaluates, so SUPER_BASE checks it and pushes the home object. V8 reads
+	// the home object's prototype only when the write happens, after the right
+	// side, so SUPER_SET does too. It writes with `this` as the receiver, so an
+	// inherited setter sees the instance. Its operand packs the key's const
+	// index with a low strict bit: a failed write throws in strict code and is
+	// silent in sloppy code.
+	HANDLERS[OP_SUPER_BASE] = (frame) => {
+		if (frame.thisVal === THIS_TDZ)
+			throw new ReferenceError(
+				"Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+			);
+		frame.stack.push(frame.home);
+	};
+	HANDLERS[OP_SUPER_SET] = (frame, arg, consts) => {
+		const s = frame.stack;
+		const value = s.pop();
+		const base = Object.getPrototypeOf(s.pop());
+		const key = consts[arg >>> 1];
+		if (!Reflect.set(base, key, value, frame.thisVal) && arg & 1)
+			throw new TypeError(
+				`Cannot assign to read only property '${String(key)}' of object`,
+			);
+		s.push(value);
+	};
 	HANDLERS[OP_SUPER_GET] = (frame, arg, consts) => {
 		const proto = Object.getPrototypeOf(frame.home);
 		frame.stack.push(Reflect.get(proto, consts[arg], frame.thisVal));
@@ -1003,6 +1584,29 @@
 	HANDLERS[OP_OBJ_EMPTY] = (frame) => {
 		frame.stack.push({});
 	};
+	HANDLERS[OP_SET_FUNCTION_NAME] = (frame, kind) => {
+		// The compiler emits this only for a newly created computed object
+		// method/accessor or anonymous function/arrow literal. [obj,key,fn]
+		// remains on the stack, with the key converted to a native PropertyKey
+		// exactly once before OBJ_SET_DYN/OBJ_DEFINE_*_DYN consumes it.
+		const stack = frame.stack;
+		const functionValue = stack[stack.length - 1];
+		const keyIndex = stack.length - 2;
+		const propertyKey = computedPropertyKey(stack[keyIndex]);
+		stack[keyIndex] = propertyKey;
+		setComputedFunctionName(functionValue, propertyKey, kind);
+	};
+	HANDLERS[OP_TO_PROPERTY_KEY] = (frame) => {
+		// ComputedPropertyName runs ToPropertyKey as soon as the key expression
+		// evaluates, before the property value or the next class element key.
+		const stack = frame.stack;
+		stack[stack.length - 1] = computedPropertyKey(stack[stack.length - 1]);
+	};
+	// An object literal's own property. The literal is unreachable until it
+	// completes, so while its prototype is still Object.prototype and no object
+	// on that chain has the key, plain assignment creates the same writable,
+	// enumerable, configurable data property defineProperty would, and runs no
+	// setter. Any other case defines it.
 	HANDLERS[OP_OBJ_SET] = (frame, arg, consts) => {
 		const s = frame.stack;
 		const v = s.pop();
@@ -1012,6 +1616,8 @@
 			if (v === null || typeof v === 'object' || typeof v === 'function') {
 				Object.setPrototypeOf(obj, v);
 			}
+		} else if (getPrototypeOf(obj) === OBJECT_PROTO && !(key in obj)) {
+			obj[key] = v;
 		} else {
 			Object.defineProperty(obj, key, {
 				value: v,
@@ -1021,17 +1627,54 @@
 			});
 		}
 	};
+	// An object literal whose keys are all static and none is `__proto__`,
+	// with its values on the stack in source order. Its first run builds a
+	// template object with the keys in first-seen order, each defined the way
+	// OBJ_SET defines it. Each run copies the template with a spread, which
+	// defines own data properties and runs no setter, then writes the values
+	// in order over those own properties, so a repeated key keeps its last
+	// value at its first position, as in the literal. The values are all
+	// evaluated before the object exists; nothing can observe the difference,
+	// since no expression can reach the object until the literal completes.
+	HANDLERS[OP_OBJ_LITERAL] = (frame, arg, consts) => {
+		const s = frame.stack;
+		const entry = consts[arg];
+		const keys = entry.keys;
+		let template = entry.template;
+		if (template === null) {
+			template = {};
+			for (let i = 0; i < keys.length; i++) {
+				const key = keys[i];
+				if (!(key in template)) template[key] = undefined;
+				else if (getOwnDescriptor(template, key) === undefined)
+					Object.defineProperty(template, key, {
+						value: undefined,
+						writable: true,
+						enumerable: true,
+						configurable: true,
+					});
+			}
+			entry.template = template;
+		}
+		const obj = { ...template };
+		const base = s.length - keys.length;
+		for (let i = 0; i < keys.length; i++) obj[keys[i]] = s[base + i];
+		s.length = base;
+		s.push(obj);
+	};
 	HANDLERS[OP_OBJ_SET_DYN] = (frame) => {
 		const s = frame.stack;
 		const v = s.pop();
 		const key = s.pop();
 		const obj = s[s.length - 1];
-		Object.defineProperty(obj, key, {
-			value: v,
-			writable: true,
-			enumerable: true,
-			configurable: true,
-		});
+		if (getPrototypeOf(obj) === OBJECT_PROTO && !(key in obj)) obj[key] = v;
+		else
+			Object.defineProperty(obj, key, {
+				value: v,
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
 	};
 	// Define an accessor. A get then a set on the same configurable key merge
 	// into one get/set accessor, so `{ get x() {}, set x(v) {} }` composes.
@@ -1099,12 +1742,20 @@
 	};
 	// Iterator records cache the next method once, as GetIterator does. Their
 	// close method implements IteratorClose for exceptional loop completion.
-	HANDLERS[OP_GET_ITERATOR] = (frame) => {
+	HANDLERS[OP_GET_ITERATOR] = (frame, arg, consts) => {
 		const value = frame.stack.pop();
+		const hintIndex = frame.iteratorErrorNames?.[frame.pc - 1];
+		const sourceName = hintIndex === undefined ? null : consts[hintIndex];
+		if (value == null && sourceName !== null)
+			throw new TypeError(sourceName + ' is not iterable');
 		const iteratorMethod = value[Symbol.iterator];
 		if (typeof iteratorMethod !== 'function')
-			throw new TypeError('Value is not iterable');
-		const iterator = Reflect.apply(iteratorMethod, value, []);
+			throw new TypeError(
+				sourceName === null
+					? 'Value is not iterable'
+					: sourceName + ' is not iterable',
+			);
+		const iterator = nativeReflectApply(iteratorMethod, value, []);
 		if (
 			iterator == null ||
 			(typeof iterator !== 'object' && typeof iterator !== 'function')
@@ -1113,7 +1764,7 @@
 		const next = iterator.next;
 		frame.stack.push({
 			nextStep() {
-				const item = Reflect.apply(next, iterator, []);
+				const item = nativeReflectApply(next, iterator, []);
 				if (
 					item == null ||
 					(typeof item !== 'object' && typeof item !== 'function')
@@ -1125,7 +1776,7 @@
 				try {
 					const method = iterator.return;
 					if (method == null) return;
-					const result = Reflect.apply(method, iterator, []);
+					const result = nativeReflectApply(method, iterator, []);
 					if (
 						result == null ||
 						(typeof result !== 'object' && typeof result !== 'function')
@@ -1141,22 +1792,38 @@
 	// async-from-sync so `await it.next()`/`it.return()` give {value, done} with
 	// the value awaited. for-await-of calls .next()/.return() on the pushed object
 	// directly and awaits each result.
-	HANDLERS[OP_GET_ASYNC_ITERATOR] = (frame) => {
+	HANDLERS[OP_GET_ASYNC_ITERATOR] = (frame, arg, consts) => {
 		const obj = frame.stack.pop();
-		const asyncMethod = obj == null ? undefined : obj[Symbol.asyncIterator];
+		if (obj == null)
+			throw new TypeError(
+				'Cannot read properties of ' +
+					String(obj) +
+					" (reading 'Symbol(Symbol.asyncIterator)')",
+			);
+		const hintIndex = frame.iteratorErrorNames?.[frame.pc - 1];
+		const sourceName = hintIndex === undefined ? null : consts[hintIndex];
+		const asyncMethod = obj[Symbol.asyncIterator];
 		if (asyncMethod != null) {
 			if (typeof asyncMethod !== 'function')
-				throw new TypeError('Value is not async iterable');
-			const it = Reflect.apply(asyncMethod, obj, []);
+				throw new TypeError(
+					sourceName === null
+						? 'Value is not async iterable'
+						: sourceName + ' is not async iterable',
+				);
+			const it = nativeReflectApply(asyncMethod, obj, []);
 			if (it == null || (typeof it !== 'object' && typeof it !== 'function'))
 				throw new TypeError('Iterator method must return an object');
 			frame.stack.push(it);
 			return;
 		}
-		const syncMethod = obj == null ? undefined : obj[Symbol.iterator];
+		const syncMethod = obj[Symbol.iterator];
 		if (typeof syncMethod !== 'function')
-			throw new TypeError('Value is not async iterable');
-		const sync = Reflect.apply(syncMethod, obj, []);
+			throw new TypeError(
+				sourceName === null
+					? 'Value is not async iterable'
+					: sourceName + ' is not async iterable',
+			);
+		const sync = nativeReflectApply(syncMethod, obj, []);
 		if (
 			sync == null ||
 			(typeof sync !== 'object' && typeof sync !== 'function')
@@ -1170,12 +1837,12 @@
 		};
 		frame.stack.push({
 			next() {
-				return wrap(Reflect.apply(sync.next, sync, []));
+				return wrap(nativeReflectApply(sync.next, sync, []));
 			},
 			return(value) {
 				const method = sync.return;
 				if (method == null) return Promise.resolve({ value, done: true });
-				return wrap(Reflect.apply(method, sync, []));
+				return wrap(nativeReflectApply(method, sync, []));
 			},
 		});
 	};
@@ -1247,8 +1914,25 @@
 	// { version, layout, consts, functions, mainIndex }, where layout is
 	// { version, tableSize, ops }, ops maps a per-build opcode byte to
 	// [stableIndex, arity].
+	// JSON.parse gives the program objects Object.prototype, so a page that
+	// defines Object.prototype.a would make every function def read as async.
+	// Drop the prototype of each parsed object once, so an absent flag reads
+	// undefined whatever the page added.
+	function detachPrototypes(value) {
+		if (value === null || typeof value !== 'object') return;
+		if (Array.isArray(value)) {
+			for (let i = 0; i < value.length; i++) detachPrototypes(value[i]);
+			return;
+		}
+		Object.setPrototypeOf(value, null);
+		for (const key in value) detachPrototypes(value[key]);
+	}
+
 	function createRuntime(program, options) {
-		const opts = options || {};
+		// Copy the options to a prototype-free object for the same reason; a
+		// spread reads own properties only.
+		const opts = { __proto__: null, ...options };
+		detachPrototypes(program);
 		const globals = opts.globals || globalThis;
 		// The native module wrapper supplies these: `meta` is import.meta,
 		// `exports` is the object local exports are written to, and `loadImport`
@@ -1257,6 +1941,7 @@
 			meta: opts.meta,
 			exports: opts.exports,
 			loadImport: opts.import,
+			env: opts.env,
 		};
 		const stepCap =
 			typeof opts.budget === 'number' &&
@@ -1274,6 +1959,7 @@
 			const bin = atob(d.c);
 			const code = [];
 			let i = 0;
+			let small = true;
 			while (i < bin.length) {
 				let val = 0;
 				let mul = 1;
@@ -1283,9 +1969,12 @@
 					val += (byte & 0x7f) * mul;
 					mul *= 128;
 				} while (byte & 0x80);
+				if (val > 0x7fffffff) small = false;
 				code.push(val);
 			}
-			d.c = code;
+			// An Int32Array reads faster than a number array in the dispatch
+			// loop. An operand past 2^31 keeps the array, which holds it exactly.
+			d.c = small ? Int32Array.from(code) : code;
 		}
 		// The layout is a single number, the hashed seed. Rebuild the per-build
 		// byte assignment from it with the same mulberry32 and Fisher-Yates the
@@ -1318,17 +2007,135 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100';
+			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
 			if (handler) handlers[byte] = handler;
 			arityByByte[byte] = ARITY.charCodeAt(idx) - 48;
 		}
+		// The opcodes runFrame executes inline, by stable index, in the order of
+		// its switch cases. Inlining the few that make up most of the executed
+		// instructions keeps them off the handler table's indirect call. A byte
+		// whose handler this chunk pruned stays a trap: it gets no inline case.
+		const INLINE = [
+			OP_LOAD_SLOT,
+			OP_STORE_SLOT,
+			OP_INIT_SLOT,
+			OP_DECLARE_SLOT,
+			OP_BIND_PARAM,
+			OP_PUSH_CONST,
+			OP_PUSH_UNDEF,
+			OP_PUSH_NULL,
+			OP_PUSH_TRUE,
+			OP_PUSH_FALSE,
+			OP_PUSH_THIS,
+			OP_POP,
+			OP_DUP,
+			OP_GET_PROP,
+			OP_GET_PROP_DYN,
+			OP_SET_PROP,
+			OP_SET_PROP_DYN,
+			OP_ADD,
+			OP_SUB,
+			OP_MUL,
+			OP_DIV,
+			OP_MOD,
+			OP_LT,
+			OP_GT,
+			OP_SEQ,
+			OP_SNEQ,
+			OP_BAND,
+			OP_BOR,
+			OP_BXOR,
+			OP_SHL,
+			OP_SHR,
+			OP_USHR,
+			OP_NOT,
+			OP_JMP,
+			OP_JMP_IF_FALSE,
+			OP_JMP_IF_TRUE,
+			OP_ENTER_SCOPE,
+			OP_EXIT_SCOPE,
+		];
+		// One lookup per instruction: the inline case number shifted left two,
+		// over the operand count (0 or 1) in the low bits.
+		// Superinstructions, made here at load and never shipped. Where one of
+		// these pairs runs in sequence, the first instruction's opcode word is
+		// rewritten to an internal opcode past the byte table that runs both
+		// and skips the second. The second keeps its own words, so a jump to
+		// it still runs it alone: jump targets, handler offsets and the
+		// iterator error table stay valid. The cases follow the INLINE ones,
+		// in this order, and must stay copies of the handlers they fuse.
+		const FUSED = [
+			[OP_LOAD_SLOT, OP_LOAD_SLOT],
+			[OP_LOAD_SLOT, OP_PUSH_CONST],
+			[OP_LOAD_SLOT, OP_GET_PROP],
+			[OP_STORE_SLOT, OP_POP],
+			[OP_DUP, OP_GET_PROP],
+			[OP_PUSH_CONST, OP_ADD],
+			[OP_LT, OP_JMP_IF_FALSE],
+			[OP_SEQ, OP_JMP_IF_FALSE],
+			[OP_GT, OP_JMP_IF_FALSE],
+			[OP_SNEQ, OP_JMP_IF_FALSE],
+		];
+		// A PUSH_CONST whose constant is not a regular expression needs no
+		// fresh copy, so it gets its own internal opcode after the pairs.
+		const PLAIN_CONST = tableSize + FUSED.length;
+		const infoByByte = new Uint16Array(PLAIN_CONST + 1);
+		for (let b = 0; b < tableSize; b++) infoByByte[b] = arityByByte[b];
+		for (let i = 0; i < INLINE.length; i++)
+			if (HANDLERS[INLINE[i]]) infoByByte[slots[INLINE[i]]] |= (i + 1) << 2;
+		const fuseByPair = new Map();
+		for (let i = 0; i < FUSED.length; i++) {
+			const first = FUSED[i][0];
+			const second = FUSED[i][1];
+			if (!HANDLERS[first] || !HANDLERS[second]) continue;
+			fuseByPair.set(slots[first] * tableSize + slots[second], tableSize + i);
+			infoByByte[tableSize + i] =
+				((INLINE.length + 1 + i) << 2) | arityByByte[slots[first]];
+		}
+		infoByByte[PLAIN_CONST] = ((INLINE.length + FUSED.length + 1) << 2) | 1;
+		const pushConst = slots[OP_PUSH_CONST];
+		const plainConst = (code, at) =>
+			code[at] !== pushConst || !(consts[code[at + 1]] instanceof NativeRegExp);
+		// Each opcode word then becomes `byte << 8 | info`, so the dispatch
+		// loop reads the operand count and the inline case from the word it
+		// already loaded instead of a second table. Operand words are left
+		// as they are.
+		for (const d of functions) {
+			const code = d.c;
+			for (let p = 0; p < code.length;) {
+				let op = code[p];
+				const q = p + 1 + (infoByByte[op] & 3);
+				const fused =
+					q < code.length
+						? fuseByPair.get(op * tableSize + code[q])
+						: undefined;
+				if (fused !== undefined && plainConst(code, p) && plainConst(code, q))
+					op = fused;
+				else if (op === pushConst && plainConst(code, p)) op = PLAIN_CONST;
+				code[p] = (op << 8) | infoByByte[op];
+				p = q;
+			}
+		}
 
-		function makeFrame(def, closureScope, thisVal, args, extra) {
+		// The class fields are positional, not an options object, so a call
+		// allocates the frame and nothing else.
+		function makeFrame(
+			def,
+			closureScope,
+			thisVal,
+			args,
+			home,
+			newTarget,
+			privs,
+			superClass,
+			initFields,
+		) {
 			return {
 				code: def.c,
+				iteratorErrorNames: def.e,
 				pc: 0,
 				stack: [],
 				handlers: [],
@@ -1340,16 +2147,16 @@
 				// Class support: `home` is the object a method's super looks up
 				// through, `newTarget` is the active new.target, and `superClass`
 				// is the parent a derived constructor's super() constructs.
-				home: extra ? extra.home : undefined,
-				newTarget: extra ? extra.newTarget : undefined,
-				superClass: extra ? extra.superClass : undefined,
+				home,
+				newTarget,
+				superClass,
 				// A derived constructor's instance fields initialize right after
 				// super() binds `this`; SUPER_CALL runs this with the receiver.
-				initFields: extra ? extra.initFields : undefined,
+				initFields,
 				// The class private environment (`#name` -> { map }), carried
 				// lexically so `this.#x` resolves inside methods and their nested
 				// closures.
-				privs: extra ? extra.privs : undefined,
+				privs,
 			};
 		}
 
@@ -1358,6 +2165,57 @@
 		// function takes its this from the call site; an arrow takes it from ctx.
 		// Calling the closure makes a fresh frame whose base scope's parent is the
 		// captured scope, so slot addresses resolve across the closure boundary.
+		// The intrinsic prototypes of async, generator and async generator
+		// functions, read from native literals once at startup. A VM closure of
+		// one of those kinds inherits from the matching one, so `.constructor`
+		// is AsyncFunction (bare-mux builds its loader that way), `instanceof`
+		// holds, and Object.prototype.toString reports the native tag.
+		const ASYNC_FUNCTION_PROTO = Object.getPrototypeOf(async function () {});
+		const GENERATOR_FUNCTION_PROTO = Object.getPrototypeOf(function* () {});
+		const ASYNC_GENERATOR_FUNCTION_PROTO = Object.getPrototypeOf(
+			async function* () {},
+		);
+		// %GeneratorPrototype% and %AsyncGeneratorPrototype%: a generator
+		// function's own `prototype` inherits from one, and so does each
+		// generator object it returns.
+		const GENERATOR_PROTO = GENERATOR_FUNCTION_PROTO.prototype;
+		const ASYNC_GENERATOR_PROTO = ASYNC_GENERATOR_FUNCTION_PROTO.prototype;
+		// The [[Prototype]] of a generator object: the function's `prototype`
+		// when it is an object, else the intrinsic, as OrdinaryCreateFromConstructor
+		// reads it at call time.
+		function generatorObjectProto(fn, intrinsic) {
+			const p = fn.prototype;
+			return p !== null && (typeof p === 'object' || typeof p === 'function')
+				? p
+				: intrinsic;
+		}
+		// Only a plain sync function or class is a constructor with its own
+		// `prototype`. A method, accessor or async function is neither; a
+		// generator is not a constructor but has a `prototype` its generator
+		// objects inherit from.
+		function setFunctionKind(fn, def) {
+			// A function the chunk turns into a string keeps its own source as
+			// its text (`t`), so code that rebuilds it elsewhere still runs.
+			if (typeof def.t === 'string') register(fn, def.t);
+			else setNativeSource(fn);
+			if (def.a || def.g)
+				Object.setPrototypeOf(
+					fn,
+					def.g
+						? def.a
+							? ASYNC_GENERATOR_FUNCTION_PROTO
+							: GENERATOR_FUNCTION_PROTO
+						: ASYNC_FUNCTION_PROTO,
+				);
+			if (def.g)
+				Object.defineProperty(fn, 'prototype', {
+					value: Object.create(def.a ? ASYNC_GENERATOR_PROTO : GENERATOR_PROTO),
+					writable: true,
+					enumerable: false,
+					configurable: false,
+				});
+			return fn;
+		}
 		function createClosure(def, ctx) {
 			'use strict';
 			const drive = def.g
@@ -1368,44 +2226,72 @@
 					? runAsync
 					: runSync;
 			// A plain function takes its new.target and home from the call site;
-			// an arrow inherits both from the defining context.
+			// an arrow inherits both from the defining context. A method,
+			// accessor, async function or generator is not a constructor, so its
+			// wrapper is a concise method: no `prototype`, and `new` throws.
 			const fn = def.r
 				? (...callArgs) =>
 						drive(
-							makeFrame(def, ctx.scope, ctx.arrowThis, callArgs, {
-								newTarget: ctx.newTarget,
-								home: ctx.home,
-								privs: ctx.privs,
-							}),
-						)
-				: function (...callArgs) {
-						return drive(
 							makeFrame(
 								def,
 								ctx.scope,
-								def.s && this == null ? globals : this,
+								ctx.arrowThis,
 								callArgs,
-								{
-									newTarget: new.target,
-									home: ctx.home,
-									privs: ctx.privs,
-								},
+								ctx.home,
+								ctx.newTarget,
+								ctx.privs,
 							),
-						);
-					};
-			try {
-				Object.defineProperty(fn, 'length', {
-					value: def.p || 0,
-					configurable: true,
-				});
-			} catch (e) {}
-			try {
-				Object.defineProperty(fn, 'name', {
-					value: def.n || '',
-					configurable: true,
-				});
-			} catch (e) {}
-			return fn;
+							fn,
+						)
+				: def.m || def.a || def.g
+					? {
+							''(...callArgs) {
+								return drive(
+									makeFrame(
+										def,
+										ctx.scope,
+										def.s && this == null ? globals : this,
+										callArgs,
+										ctx.home,
+										undefined,
+										ctx.privs,
+									),
+									fn,
+								);
+							},
+						}['']
+					: function (...callArgs) {
+							return drive(
+								makeFrame(
+									def,
+									ctx.scope,
+									def.s && this == null ? globals : this,
+									callArgs,
+									ctx.home,
+									new.target,
+									ctx.privs,
+								),
+							);
+						};
+			// Each wrapper is anonymous with length 0, so most closures need
+			// neither define. The check reads the wrapper, not this source, so
+			// it holds however the runtime is minified.
+			if (def.p)
+				try {
+					Object.defineProperty(fn, 'length', {
+						value: def.p,
+						configurable: true,
+					});
+				} catch (e) {}
+			const name = def.n || '';
+			if (fn.name !== name)
+				try {
+					Object.defineProperty(fn, 'name', {
+						value: name,
+						configurable: true,
+					});
+				} catch (e) {}
+			return setFunctionKind(fn, def);
 		}
 
 		function buildClass(desc, classScope, superClass, computedKeys) {
@@ -1445,26 +2331,30 @@
 					: def.a
 						? runAsync
 						: runSync;
-				return {
+				const fn = {
 					[name](...args) {
 						return drive(
-							makeFrame(def, classScope, this, args, {
-								home,
-								privs: privEnv,
-							}),
+							makeFrame(def, classScope, this, args, home, undefined, privEnv),
+							fn,
 						);
 					},
 				}[name];
+				return setFunctionKind(fn, def);
 			};
 			const defineField = (receiver, field) => {
 				const value =
 					field.fn === null
 						? undefined
 						: runSync(
-								makeFrame(functions[field.fn], classScope, receiver, [], {
-									home: proto,
-									privs: privEnv,
-								}),
+								makeFrame(
+									functions[field.fn],
+									classScope,
+									receiver,
+									[],
+									proto,
+									undefined,
+									privEnv,
+								),
 							);
 				if (field.priv) {
 					// A private field lives in the per-class WeakMap, not as a string
@@ -1510,13 +2400,11 @@
 						classScope,
 						THIS_TDZ,
 						args,
-						{
-							home: proto,
-							newTarget: nt,
-							superClass,
-							initFields: initInstanceFields,
-							privs: privEnv,
-						},
+						proto,
+						nt,
+						privEnv,
+						superClass,
+						initInstanceFields,
 					);
 					const value = runSync(f);
 					if (
@@ -1534,11 +2422,15 @@
 				initInstanceFields(this);
 				if (desc.ctor !== null) {
 					const value = runSync(
-						makeFrame(functions[desc.ctor], classScope, this, args, {
-							home: proto,
-							newTarget: nt,
-							privs: privEnv,
-						}),
+						makeFrame(
+							functions[desc.ctor],
+							classScope,
+							this,
+							args,
+							proto,
+							nt,
+							privEnv,
+						),
 					);
 					if (
 						value !== null &&
@@ -1563,6 +2455,7 @@
 				value: desc.name,
 				configurable: true,
 			});
+			setNativeSource(Class);
 			Object.defineProperty(Class, 'length', {
 				value: desc.ctor === null ? 0 : functions[desc.ctor].p || 0,
 				configurable: true,
@@ -1575,7 +2468,10 @@
 			// A method drives through the same async and generator machinery a
 			// standalone function does, so an async method returns a promise, a
 			// generator method returns an iterator, and a plain method runs sync.
-			const conciseFn = (name, def) => {
+			// `home` is the object the method is installed on: the prototype, or
+			// the class for a static method, so `super` in a static method looks
+			// up the parent class.
+			const conciseFn = (name, def, home) => {
 				const drive = def.g
 					? def.a
 						? makeAsyncGenerator
@@ -1583,16 +2479,15 @@
 					: def.a
 						? runAsync
 						: runSync;
-				return {
+				const fn = {
 					[name](...args) {
 						return drive(
-							makeFrame(def, classScope, this, args, {
-								home: proto,
-								privs: privEnv,
-							}),
+							makeFrame(def, classScope, this, args, home, undefined, privEnv),
+							fn,
 						);
 					},
 				}[name];
+				return setFunctionKind(fn, def);
 			};
 			for (const method of desc.methods) {
 				const key = memberKey(method);
@@ -1625,7 +2520,7 @@
 				}
 				if (kind === 'method') {
 					// Concise methods have no own prototype and are not constructable.
-					const fn = conciseFn(key, def);
+					const fn = conciseFn(key, def, target);
 					Object.defineProperty(fn, 'length', {
 						value: def.p || 0,
 						configurable: true,
@@ -1646,7 +2541,7 @@
 								? ''
 								: '[' + key.description + ']'
 							: key;
-					const fn = conciseFn(kind + ' ' + keyName, def);
+					const fn = conciseFn(kind + ' ' + keyName, def, target);
 					Object.defineProperty(fn, 'length', {
 						value: def.p || 0,
 						configurable: true,
@@ -1691,10 +2586,15 @@
 					// A static block runs with the class as this and its own home,
 					// so super resolves on the superclass; the result is discarded.
 					runSync(
-						makeFrame(functions[field.fn], classScope, Class, [], {
-							home: Class,
-							privs: privEnv,
-						}),
+						makeFrame(
+							functions[field.fn],
+							classScope,
+							Class,
+							[],
+							Class,
+							undefined,
+							privEnv,
+						),
 					);
 				} else {
 					defineField(Class, field);
@@ -1706,7 +2606,7 @@
 		function callValue(fn, thisArg, args) {
 			if (typeof fn !== 'function')
 				throw new TypeError(String(fn) + ' is not a function');
-			return Reflect.apply(fn, thisArg, args);
+			return nativeReflectApply(fn, thisArg, args);
 		}
 
 		// Perform a return, routing through any active finally handlers. Pops
@@ -1768,17 +2668,306 @@
 		// return or halt ends the frame, an await suspends it. A thrown error is
 		// routed into the frame's handler stack; with no handler it propagates
 		// out as a real throw.
+		//
+		// The cases below are the INLINE opcodes, each a copy of its HANDLERS
+		// entry: keep the two in step. Every other opcode goes through the table.
+		//
+		// The loop keeps the program counter in a local. frame.pc is written
+		// before each table handler, which may read or jump it, and read back
+		// after it and after an unwind. An inline case that throws leaves
+		// frame.pc behind, which is fine: unwindFrame sets it to the handler's
+		// target, and with no handler the frame never runs again.
 		function runFrame(frame) {
 			const code = frame.code;
+			const stack = frame.stack;
+			let pc = frame.pc;
+			// frame.scope stays authoritative; this is its copy, written with it
+			// by the inline scope cases and read back after a table handler or
+			// an unwind, either of which may move it.
+			let scope = frame.scope;
 			while (true) {
-				burstStep();
-				const op = code[frame.pc];
-				const arity = arityByByte[op];
-				const arg = arity ? code[frame.pc + 1] : 0;
-				frame.pc += 1 + arity;
+				if (stepCap !== 0 && ++steps > stepCap) {
+					frame.pc = pc;
+					throw fatal('step budget exceeded');
+				}
+				const word = code[pc];
+				const arity = word & 3;
+				const arg = arity ? code[pc + 1] : 0;
+				pc += 1 + arity;
 				let sig;
 				try {
-					sig = handlers[op](
+					let a, b, v, sc, d;
+					switch ((word >> 2) & 63) {
+						case 1:
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							stack.push(b.v);
+							continue;
+						case 2:
+							v = stack.pop();
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (b.kind === 2 && b.init)
+								throw new TypeError('Assignment to constant variable.');
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							b.v = v;
+							stack.push(v);
+							continue;
+						case 3:
+							v = stack.pop();
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							b.v = v;
+							b.init = true;
+							continue;
+						case 4:
+							scope.slots[arg >>> 2] = {
+								v: undefined,
+								kind: arg & 3,
+								init: (arg & 3) === 0,
+							};
+							continue;
+						case 5:
+							scope.slots[arg >>> 8] = {
+								v: frame.args[arg & 0xff],
+								kind: 0,
+								init: true,
+							};
+							continue;
+						case 6:
+							v = consts[arg];
+							stack.push(
+								v instanceof NativeRegExp
+									? new NativeRegExp(v.source, v.flags)
+									: v,
+							);
+							continue;
+						case 7:
+							stack.push(undefined);
+							continue;
+						case 8:
+							stack.push(null);
+							continue;
+						case 9:
+							stack.push(true);
+							continue;
+						case 10:
+							stack.push(false);
+							continue;
+						case 11:
+							if (frame.thisVal === THIS_TDZ)
+								throw new ReferenceError(
+									"Must call super constructor before accessing 'this'",
+								);
+							stack.push(frame.thisVal);
+							continue;
+						case 12:
+							stack.pop();
+							continue;
+						case 13:
+							stack.push(stack[stack.length - 1]);
+							continue;
+						case 14:
+							a = stack.pop();
+							stack.push(a[consts[arg]]);
+							continue;
+						case 15:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a[b]);
+							continue;
+						case 16:
+							v = stack.pop();
+							a = stack.pop();
+							a[consts[arg]] = v;
+							stack.push(v);
+							continue;
+						case 17:
+							v = stack.pop();
+							b = stack.pop();
+							a = stack.pop();
+							a[b] = v;
+							stack.push(v);
+							continue;
+						case 18:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a + b);
+							continue;
+						case 19:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a - b);
+							continue;
+						case 20:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a * b);
+							continue;
+						case 21:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a / b);
+							continue;
+						case 22:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a % b);
+							continue;
+						case 23:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a < b);
+							continue;
+						case 24:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a > b);
+							continue;
+						case 25:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a === b);
+							continue;
+						case 26:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a !== b);
+							continue;
+						case 27:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a & b);
+							continue;
+						case 28:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a | b);
+							continue;
+						case 29:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a ^ b);
+							continue;
+						case 30:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a << b);
+							continue;
+						case 31:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a >> b);
+							continue;
+						case 32:
+							b = stack.pop();
+							a = stack.pop();
+							stack.push(a >>> b);
+							continue;
+						case 33:
+							stack.push(!stack.pop());
+							continue;
+						case 34:
+							pc = arg;
+							continue;
+						case 35:
+							if (!stack.pop()) pc = arg;
+							continue;
+						case 36:
+							if (stack.pop()) pc = arg;
+							continue;
+						case 37:
+							frame.scope = scope = { parent: scope, slots: [] };
+							continue;
+						case 38:
+							frame.scope = scope = scope.parent;
+							continue;
+						// The FUSED pairs. pc already points at the second
+						// instruction; each case runs it and steps past it.
+						case 39:
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							stack.push(b.v);
+							a = code[pc + 1];
+							pc += 2;
+							sc = scope;
+							for (d = a >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[a & 0xffff];
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							stack.push(b.v);
+							continue;
+						case 40:
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							stack.push(b.v);
+							stack.push(consts[code[pc + 1]]);
+							pc += 2;
+							continue;
+						case 41:
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							a = code[pc + 1];
+							pc += 2;
+							stack.push(b.v[consts[a]]);
+							continue;
+						case 42:
+							v = stack.pop();
+							sc = scope;
+							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+							b = sc.slots[arg & 0xffff];
+							if (b.kind === 2 && b.init)
+								throw new TypeError('Assignment to constant variable.');
+							if (!b.init) throw new ReferenceError(TDZ_READ);
+							b.v = v;
+							pc += 1;
+							continue;
+						case 43:
+							a = stack[stack.length - 1];
+							b = code[pc + 1];
+							pc += 2;
+							stack.push(a[consts[b]]);
+							continue;
+						case 44:
+							a = stack.pop();
+							pc += 1;
+							stack.push(a + consts[arg]);
+							continue;
+						case 45:
+							b = stack.pop();
+							a = stack.pop();
+							pc = a < b ? pc + 2 : code[pc + 1];
+							continue;
+						case 46:
+							b = stack.pop();
+							a = stack.pop();
+							pc = a === b ? pc + 2 : code[pc + 1];
+							continue;
+						case 47:
+							b = stack.pop();
+							a = stack.pop();
+							pc = a > b ? pc + 2 : code[pc + 1];
+							continue;
+						case 48:
+							b = stack.pop();
+							a = stack.pop();
+							pc = a !== b ? pc + 2 : code[pc + 1];
+							continue;
+						case 49:
+							stack.push(consts[arg]);
+							continue;
+					}
+					frame.pc = pc;
+					sig = handlers[word >> 8](
 						frame,
 						arg,
 						consts,
@@ -1790,17 +2979,16 @@
 						buildClass,
 						moduleCtx,
 					);
+					pc = frame.pc;
+					scope = frame.scope;
 				} catch (error) {
 					if (!unwindFrame(frame, error)) throw error;
+					pc = frame.pc;
+					scope = frame.scope;
 					continue;
 				}
 				if (sig) return sig;
 			}
-		}
-
-		function burstStep() {
-			steps++;
-			if (stepCap && steps > stepCap) throw fatal('step budget exceeded');
 		}
 
 		function runSync(frame) {
@@ -1816,7 +3004,7 @@
 		// whose body has no try or for-of/in, so the frame never holds a handler
 		// across a yield: throw(e) with no handler propagates and return(v) stops
 		// the generator, which is the correct behavior without a pending finally.
-		function makeGenerator(frame) {
+		function makeGenerator(frame, fn) {
 			let done = false;
 			let started = false;
 			// The iterator of an active `yield*`, or null. While set, next/throw/
@@ -1838,7 +3026,7 @@
 					const method = sig.value[Symbol.iterator];
 					if (typeof method !== 'function')
 						throw new TypeError('Value is not iterable');
-					delegate = Reflect.apply(method, sig.value, []);
+					delegate = nativeReflectApply(method, sig.value, []);
 					if (
 						delegate == null ||
 						(typeof delegate !== 'object' && typeof delegate !== 'function')
@@ -1874,14 +3062,14 @@
 						const thrower = delegate.throw;
 						if (thrower == null) {
 							const closer = delegate.return;
-							if (closer != null) Reflect.apply(closer, delegate, []);
+							if (closer != null) nativeReflectApply(closer, delegate, []);
 							delegate = null;
 							return resumeFrame(
 								new TypeError('The iterator does not provide a throw method'),
 								'throw',
 							);
 						}
-						result = Reflect.apply(thrower, delegate, [value]);
+						result = nativeReflectApply(thrower, delegate, [value]);
 					} else if (mode === 'return') {
 						const closer = delegate.return;
 						if (closer == null) {
@@ -1889,9 +3077,9 @@
 							done = true;
 							return { value: value, done: true };
 						}
-						result = Reflect.apply(closer, delegate, [value]);
+						result = nativeReflectApply(closer, delegate, [value]);
 					} else {
-						result = Reflect.apply(delegate.next, delegate, [value]);
+						result = nativeReflectApply(delegate.next, delegate, [value]);
 					}
 				} catch (error) {
 					delegate = null;
@@ -1950,7 +3138,10 @@
 				}
 				return resumeFrame(value, mode);
 			}
+			// Defined, not assigned: the inherited next and the rest may be
+			// read-only under frozen intrinsics.
 			const gen = {
+				__proto__: generatorObjectProto(fn, GENERATOR_PROTO),
 				next: function (value) {
 					return resume(value, 'next');
 				},
@@ -1960,9 +3151,9 @@
 				return: function (value) {
 					return resume(value, 'return');
 				},
-			};
-			gen[Symbol.iterator] = function () {
-				return this;
+				[Symbol.iterator]: function () {
+					return this;
+				},
 			};
 			return gen;
 		}
@@ -2011,15 +3202,56 @@
 		// requests settle in order. A request runs the frame until it yields (the
 		// request resolves to { value, done: false }), awaits (the value is
 		// awaited and the frame resumed), returns or halts (resolves to
-		// { value, done: true }), or throws (rejects). The generator body has no
-		// try/for-of/in (the compiler declines those in a generator), so the
-		// frame never holds a handler across a suspend. yield* is declined for
-		// async generators, so SIG_YIELD_STAR never reaches here.
-		function makeAsyncGenerator(frame) {
+		// { value, done: true }), or throws (rejects). A return request at
+		// a suspended yield unwinds pending try/finally and synchronous for-of
+		// handlers, potentially awaiting/yielding in finally before settling.
+		// Async yield* uses the native delegation algorithm through a tiny
+		// adapter so it handles sync/async iterators and return/throw correctly.
+		function makeAsyncGenerator(frame, fn) {
 			let done = false;
 			let started = false;
 			let running = false;
+			let delegate = null;
 			const queue = [];
+
+			async function* nativeAsyncDelegate(iterable) {
+				return yield* iterable;
+			}
+
+			function driveDelegate(value, mode) {
+				let pending;
+				try {
+					pending = delegate[mode](value);
+				} catch (error) {
+					delegate = null;
+					advance(error, 'throw');
+					return;
+				}
+				Promise.resolve(pending).then(
+					function (result) {
+						if (!result.done) {
+							const req = queue.shift();
+							running = false;
+							req.resolve(result);
+							pump();
+							return;
+						}
+						delegate = null;
+						// Normal next/throw completion resumes the yield*
+						// expression. Return completion leaves the expression and
+						// routes through any outer finally handlers first.
+						if (mode === 'return') {
+							advance(result.value, 'return');
+						} else {
+							advance(result.value, 'next');
+						}
+					},
+					function (error) {
+						delegate = null;
+						advance(error, 'throw');
+					},
+				);
+			}
 
 			function enqueue(value, mode) {
 				return new Promise(function (resolve, reject) {
@@ -2038,13 +3270,26 @@
 				const req = queue[0];
 				if (done) {
 					queue.shift();
-					if (req.mode === 'throw') req.reject(req.value);
-					else
-						req.resolve({
-							value: req.mode === 'return' ? req.value : undefined,
-							done: true,
-						});
-					pump();
+					if (req.mode === 'throw') {
+						req.reject(req.value);
+						pump();
+					} else if (req.mode === 'return') {
+						// AsyncGeneratorResumeNext awaits return values even when
+						// the generator body has already finished.
+						running = true;
+						Promise.resolve(req.value)
+							.then(
+								(v) => req.resolve({ value: v, done: true }),
+								(e) => req.reject(e),
+							)
+							.then(() => {
+								running = false;
+								pump();
+							});
+					} else {
+						req.resolve({ value: undefined, done: true });
+						pump();
+					}
 					return;
 				}
 				running = true;
@@ -2054,6 +3299,7 @@
 			// Resume the frame, then react to how it suspends. Called first for the
 			// queued request, then again after each awaited value settles.
 			function advance(value, mode) {
+				if (delegate) return driveDelegate(value, mode);
 				let sig;
 				try {
 					if (!started) {
@@ -2065,7 +3311,11 @@
 						if (!unwindFrame(frame, value)) return reactFinish('throw', value);
 						sig = runFrame(frame);
 					} else if (mode === 'return') {
-						return reactFinish('return', value);
+						const returned = doReturn(frame, value);
+						if (returned) return reactFinish('return', returned.value);
+						// A finally was entered. It may yield or await, so the
+						// current request runs until its next suspension.
+						sig = runFrame(frame);
 					} else {
 						frame.stack.push(value);
 						sig = runFrame(frame);
@@ -2089,10 +3339,25 @@
 					return;
 				}
 				if (sig.type === SIG_YIELD) {
-					const req = queue.shift();
-					running = false;
-					req.resolve({ value: sig.value, done: false });
-					pump();
+					// AsyncYield awaits the yielded value. A rejected thenable
+					// throws at the suspended yield expression, so an enclosing
+					// try/catch in the generator can handle that rejection.
+					Promise.resolve(sig.value).then(
+						function (value) {
+							const req = queue.shift();
+							running = false;
+							req.resolve({ value, done: false });
+							pump();
+						},
+						function (error) {
+							advance(error, 'throw');
+						},
+					);
+					return;
+				}
+				if (sig.type === SIG_YIELD_STAR) {
+					delegate = nativeAsyncDelegate(sig.value);
+					driveDelegate(undefined, 'next');
 					return;
 				}
 				reactFinish('return', sig.value);
@@ -2102,13 +3367,27 @@
 			function reactFinish(mode, value) {
 				done = true;
 				const req = queue.shift();
-				running = false;
-				if (mode === 'throw') req.reject(value);
-				else req.resolve({ value: value, done: true });
-				pump();
+				if (mode === 'throw') {
+					running = false;
+					req.reject(value);
+					pump();
+				} else {
+					Promise.resolve(value)
+						.then(
+							(v) => req.resolve({ value: v, done: true }),
+							(e) => req.reject(e),
+						)
+						.then(() => {
+							running = false;
+							pump();
+						});
+				}
 			}
 
+			// Defined, not assigned: the inherited next and the rest may be
+			// read-only under frozen intrinsics.
 			const gen = {
+				__proto__: generatorObjectProto(fn, ASYNC_GENERATOR_PROTO),
 				next: function (value) {
 					return enqueue(value, 'next');
 				},
@@ -2118,17 +3397,24 @@
 				return: function (value) {
 					return enqueue(value, 'return');
 				},
-			};
-			gen[Symbol.asyncIterator] = function () {
-				return this;
+				[Symbol.asyncIterator]: function () {
+					return this;
+				},
 			};
 			return gen;
 		}
 
+		// A classic script passes `self`, its top-level `this`. With `step`, run
+		// returns a resume function instead of running to the end: each call runs
+		// the main until its next top-level `let`, `const` or `class` binding
+		// (compiled as a yield) and returns that binding's value, which the
+		// script's native declaration then initializes. The last call runs to the
+		// end and returns the completion value.
 		function run(args) {
 			steps = 0;
 			const def = functions[program.m || 0];
-			const frame = makeFrame(def, null, undefined, args || []);
+			const frame = makeFrame(def, null, opts.self, args || []);
+			if (opts.step) return setNativeSource(() => runFrame(frame).value);
 			return def.a ? runAsync(frame) : runSync(frame);
 		}
 

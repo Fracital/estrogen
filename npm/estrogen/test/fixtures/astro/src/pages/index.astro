@@ -1,0 +1,29 @@
+---
+import { HolyLink, HolyText } from '@sysce/estrogen/cloak/astro';
+import EncryptionKey from '../components/EncryptionKey.astro';
+import Website2Text from '../components/Website2Text.astro';
+import Website2Link from '../components/Website2Link.astro';
+
+const textCipher = await Astro.locals.encryptText('Private title');
+const hrefCipher = await Astro.locals.encryptText('/private/route');
+const labelCipher = await Astro.locals.encryptText('Open page');
+---
+<!doctype html>
+<html lang="en">
+	<head><meta charset="utf-8" /><title>Cloak Astro smoke</title></head>
+	<body>
+		<EncryptionKey />
+		<HolyText text="Public title" />
+		<HolyText ciphertext={textCipher} />
+		<HolyLink hrefCipher={hrefCipher} text="Open page" labelCiphertext={labelCipher} data-route="private" />
+		<HolyText id="auto-text" class="auto-text" text="Request-local secret" />
+		<HolyLink id="auto-link" href="/private/auto" text="Auto encrypted label" data-mode="implicit" />
+		<HolyText spanHost id="span-text" class="legacy-inline" text="Span secret title" />
+		<HolyLink spanHost id="span-link" class="legacy-route" href="/span/route" target="_blank" text="Span secret label" />
+		<Website2Text id="wrapped-text" class="wrapped-title" text="Website2 wrapper title" />
+		<Website2Link id="wrapped-link" class="wrapped-link" href="/wrapped/link" text="Website2 wrapper label" />
+		<Website2Link id="wrapped-slot" href="/wrapped/slot"><b><Website2Text text="Website2 slotted label" /></b></Website2Link>
+		<HolyText plain text="Direct website title" id="direct-title" class="public-label" />
+		<HolyLink plain href="/public" text="Direct link" id="direct-link" class="public-nav" />
+	</body>
+</html>

@@ -1,0 +1,58 @@
+--- a/src/middleware.ts
++++ b/src/middleware.ts
+@@ -10,7 +10,7 @@
+ import engines from "@lib/searchEngines";
+ import { getRandomCloak, type AppCloak } from "@lib/cloak";
+ import { appConfig } from "@config/config";
+-import crypto from "node:crypto";
++import { createRequestCloak } from "@sysce/estrogen/cloak/server";
+ import {
+   createProxyRouteSeed,
+   getProxyRouteMap,
+@@ -51,22 +51,12 @@
+       301,
+     );
+ 
+-  const clientKey = crypto.randomBytes(32);
+-  const iv = crypto.randomBytes(16);
+-
+-  context.locals.clientKey = Buffer.concat([iv, clientKey]).toString("base64");
+-
+-  const encryptText = async (text: string) => {
+-    const cipher = crypto.createCipheriv("aes-256-cbc", clientKey, iv);
+-    const encrypted = Buffer.concat([
+-      cipher.update(text, "utf8"),
+-      cipher.final(),
+-    ]);
+-    const ivAndCiphertext = encrypted.toString("base64");
+-    return ivAndCiphertext;
+-  };
+-
+-  context.locals.encryptText = encryptText;
++  // Keep one encryption session per request. The Astro locals contract and
++  // on-wire AES-256-CBC format are unchanged.
++  const cloak = createRequestCloak();
++  context.locals.clientKey = cloak.clientKey;
++  context.locals.cloakSession = cloak.session;
++  context.locals.encryptText = cloak.encryptText;
+ 
+   const proto = ["localhost", "127.0.0.1"].includes(context.url.hostname)
+     ? "http:"
+--- a/src/env.d.ts
++++ b/src/env.d.ts
+@@ -30,6 +30,7 @@
+ 
+     // unique encryption key
+     clientKey: string;
++    cloakSession: import("@sysce/estrogen/cloak/server").EncryptionSession;
+     encryptText: (data: string) => Promise<string>;
+ 
+     // obfus: import("@lib/Obfuscator").default;
+--- a/src/components/EncryptionKey.astro
++++ b/src/components/EncryptionKey.astro
+@@ -1 +1,4 @@
+-<div id="eckey" style="display:none" set:text={Astro.locals.clientKey} />
++---
++import { cloakKeyMarkup } from "@sysce/estrogen/cloak/server";
++---
++<Fragment set:html={cloakKeyMarkup(Astro.locals.cloakSession)} />

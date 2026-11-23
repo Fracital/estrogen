@@ -8,6 +8,7 @@
 //! nonzero exit.
 
 mod cli;
+mod warning;
 mod watch;
 
 use std::path::Path;
@@ -51,6 +52,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
 
     let options = cli.build_options().map_err(|e| e.to_string())?;
     let check = options.check;
+    let warn_function_source = options.function_source_warning;
     let quiet = common.quiet;
     let verbose = common.verbose;
 
@@ -83,6 +85,9 @@ fn run(cli: &Cli) -> Result<u8, String> {
                     if !quiet {
                         print_report(report, verbose);
                     }
+                    if warn_function_source {
+                        warning::print(report);
+                    }
                 }
                 Err(message) => eprintln!("estrogen: {message}"),
             },
@@ -104,6 +109,10 @@ fn run(cli: &Cli) -> Result<u8, String> {
 
     if !quiet {
         print_report(&report, verbose);
+    }
+    // A warning, so it prints under --quiet too; only its own toggle hides it.
+    if warn_function_source {
+        warning::print(&report);
     }
 
     if check && report.has_unprotected() {

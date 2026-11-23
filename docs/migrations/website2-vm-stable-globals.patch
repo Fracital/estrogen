@@ -1,0 +1,29 @@
+--- a/src/lib/proxyRoutes.js
++++ b/src/lib/proxyRoutes.js
+@@ -19,6 +19,10 @@
+ // served, via this createRequire shim — never via esbuild's __require stub.
+ // The shim is defined here, before any engine access.
+ const require = createRequire(import.meta.url);
++
++// Keep browser proxy identifiers stable when the shipped client is VM code.
++// The response hook cannot rename identifiers already stored in VM bytecode.
++const stableGlobals = process.env.ESTROGEN_VM_STABLE_PROXY_GLOBALS === "1";
+ 
+ let vendorAssetRegistry;
+ let injectedEnginePaths = null;
+@@ -195,6 +199,7 @@
+ }
+ 
+ function globalIdentifier(seed, label) {
++  if (stableGlobals) return label;
+   const length = label.length;
+   const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+   const bytes = crypto
+@@ -408,6 +413,7 @@
+ }
+ 
+ export function rewriteProxyGlobals(source, routes) {
++  if (stableGlobals) return source;
+   let out = source;
+   const orderedGlobals = [...globalVariableNames].sort((left, right) => {
+     const leftLength =

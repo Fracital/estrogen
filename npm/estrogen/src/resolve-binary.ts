@@ -1,4 +1,5 @@
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { arch as processArch, platform as processPlatform } from 'node:process';
 
 /**
@@ -60,6 +61,14 @@ export class MissingBinaryError extends Error {
 }
 
 /**
+ * The tail of every {@link MissingBinaryError} message: the two ways to run a
+ * binary that did not come from a per-platform package.
+ */
+const OVERRIDE_HINT =
+	'To use a binary built elsewhere, set ESTROGEN_BINARY for the estrogen ' +
+	'command, or pass the binaryPath option to obfuscate() and the plugins.';
+
+/**
  * Locate the estrogen binary for the running platform.
  *
  * Resolution order:
@@ -71,7 +80,8 @@ export class MissingBinaryError extends Error {
  * `req` is a `require` function anchored in the launcher package, so resolution
  * finds the optional dependency whether npm installed it beside the launcher or
  * hoisted it to a parent `node_modules`. Throws {@link MissingBinaryError} when
- * the platform is unsupported or the package is not installed.
+ * the platform is unsupported, the package is not installed, or the package
+ * has no binary in it.
  */
 export function resolveBinaryPath(req: NodeRequire, override?: string): string {
 	if (override !== undefined && override !== '') return override;
@@ -81,20 +91,32 @@ export function resolveBinaryPath(req: NodeRequire, override?: string): string {
 	if (key === null || pkg === null) {
 		const supported = Object.keys(PLATFORM_PACKAGES).join(', ');
 		throw new MissingBinaryError(
-			`estrogen has no binary for ${processPlatform}-${processArch}. ` +
-				`Supported targets: ${supported}.`,
+			`estrogen has no prebuilt binary for ${processPlatform}-${processArch}. ` +
+				`Supported targets: ${supported}. ${OVERRIDE_HINT}`,
 		);
 	}
 
+	let pkgDir: string;
 	try {
-		const pkgJson = req.resolve(`${pkg}/package.json`);
-		const pkgDir = pkgJson.slice(0, pkgJson.length - '/package.json'.length);
-		return join(pkgDir, binSubpath());
+		pkgDir = dirname(req.resolve(`${pkg}/package.json`));
 	} catch {
 		throw new MissingBinaryError(
 			`estrogen could not find its binary package ${pkg} for ${key}. ` +
-				`Install it, for example with "npm install ${pkg}", ` +
-				`or reinstall @sysce/estrogen so the optional dependency is picked up.`,
+				`npm installs it as an optional dependency of @sysce/estrogen, so ` +
+				`it is missing after an install with --omit=optional or ` +
+				`--no-optional, or when the lockfile was written on another ` +
+				`platform. Run "npm install ${pkg}" with the same version as ` +
+				`@sysce/estrogen, or reinstall without --omit=optional. ` +
+				OVERRIDE_HINT,
 		);
 	}
+
+	const binary = join(pkgDir, binSubpath());
+	if (!existsSync(binary)) {
+		throw new MissingBinaryError(
+			`estrogen found ${pkg} at ${pkgDir}, but it has no binary at ` +
+				`${binary}. Reinstall ${pkg}. ${OVERRIDE_HINT}`,
+		);
+	}
+	return binary;
 }

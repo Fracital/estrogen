@@ -1,8 +1,10 @@
 //! The compiled program and its on-disk shape.
 //!
-//! A program is `{ version, layout, consts, functions, mainIndex }`, the same
-//! JSON object abulxt's shield runtime executes (its `ShieldProgram`, minus the
-//! module descriptor estrogen does not emit yet). estrogen serializes it, then
+//! A program is `{ layout, consts, functions, mainIndex }`, compatible with
+//! abulxt's shield runtime (its `ShieldProgram`, minus the module descriptor
+//! estrogen does not emit). A function may have an optional `e` map from
+//! iterator opcode offsets to source labels for native-style TypeErrors.
+//! estrogen serializes it, then
 //! wraps the JSON in its own ChaCha20 pool so the bytecode and the string
 //! constants never ship in the clear. The runtime decodes the pool, JSON-parses
 //! the program, and runs it. See [`super`] and docs/SHIELD-VM.md.
@@ -49,6 +51,10 @@ fn encode_code(code: &[i64]) -> String {
 pub struct FunctionDef {
     /// Opcode bytes and their inline operands, in execution order.
     pub code: Vec<i64>,
+    /// GET_ITERATOR bytecode offsets and the constant-pool indices of their
+    /// source expression names. These are used only when an iterable check
+    /// throws. Opcode IDs and arities stay identical to the shield runtime.
+    pub iterator_error_names: Vec<(usize, usize)>,
     /// The function name, or `None` for the anonymous main.
     pub name: Option<String>,
     /// Whether the function body is async (top-level await). Always false in the
@@ -64,17 +70,31 @@ pub struct FunctionDef {
     /// Whether the function runs in sloppy mode. A plain call then binds `this`
     /// to the global object instead of undefined. False (strict) for a module.
     pub is_sloppy: bool,
+    /// Whether it is a concise method or accessor. Like an async function or a
+    /// generator, it is not a constructor and has no `prototype` of its own.
+    pub is_method: bool,
+    /// The function's own source text, kept only when the chunk turns the
+    /// function into a string. The runtime returns it from `toString`.
+    pub source: Option<String>,
 }
 
 impl FunctionDef {
     /// Serialize with single-character keys and no default fields, so a
     /// function costs the fewest bytes in the encrypted program. The runtime
     /// defaults every omitted field: `c`=code, `n`=name, `a`=isAsync,
-    /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy. A false flag, a
-    /// zero param count, and a missing name are left out.
+    /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy,
+    /// `e`=iteratorErrorNames, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
+    /// absent optional map or name are left out.
     fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
+        if !self.iterator_error_names.is_empty() {
+            let mut names = Map::new();
+            for &(pc, constant) in &self.iterator_error_names {
+                names.insert(pc.to_string(), Value::from(constant as u64));
+            }
+            obj.insert("e".to_string(), Value::Object(names));
+        }
         if let Some(name) = &self.name {
             obj.insert("n".to_string(), Value::from(name.clone()));
         }
@@ -93,6 +113,12 @@ impl FunctionDef {
         if self.is_sloppy {
             obj.insert("s".to_string(), Value::from(1u8));
         }
+        if self.is_method {
+            obj.insert("m".to_string(), Value::from(1u8));
+        }
+        if let Some(source) = &self.source {
+            obj.insert("t".to_string(), Value::from(source.clone()));
+        }
         Value::Object(obj)
     }
 }
@@ -106,6 +132,13 @@ pub struct ConstPool {
     index: HashMap<String, usize>,
 }
 
+/// The cooked text of one tagged-template quasi. JavaScript strings can hold
+/// lone UTF-16 surrogates, which JSON strings and Rust UTF-8 cannot represent.
+pub enum TemplateCooked {
+    Utf8(String),
+    Utf16(Vec<u16>),
+}
+
 impl ConstPool {
     /// Store a class descriptor among the VM constants. It contains function
     /// indices and plain property names, and is consumed only by BUILD_CLASS.
@@ -114,9 +147,34 @@ impl ConstPool {
         self.intern(key, || descriptor)
     }
 
+    /// Store an OBJ_LITERAL key list, in source order with repeats kept.
+    pub fn add_keys(&mut self, keys: &[String]) -> usize {
+        let list = Value::Array(keys.iter().cloned().map(Value::from).collect());
+        self.intern(format!("keys:{list}"), || {
+            let mut obj = Map::new();
+            obj.insert("$".to_string(), Value::from("keys"));
+            obj.insert("k".to_string(), list.clone());
+            Value::Object(obj)
+        })
+    }
+
     /// Intern a string constant and return its pool index.
     pub fn add_str(&mut self, s: &str) -> usize {
         self.intern(format!("s:{s}"), || Value::from(s.to_string()))
+    }
+
+    /// Keep UTF-16 code units verbatim for a template containing lone
+    /// surrogates. The VM constructs the JS string from those units at load.
+    pub fn add_utf16(&mut self, units: &[u16]) -> usize {
+        self.intern(format!("u16:{units:?}"), || {
+            let mut obj = Map::new();
+            obj.insert("$".to_string(), Value::from("utf16"));
+            obj.insert(
+                "u".to_string(),
+                Value::Array(units.iter().copied().map(Value::from).collect()),
+            );
+            Value::Object(obj)
+        })
     }
 
     /// Store an abrupt-jump record `{ t: target, s: stop }` that ABRUPT_JUMP
@@ -163,31 +221,41 @@ impl ConstPool {
         })
     }
 
-    /// Intern a tagged-template strings object. The runtime's `decodeConst`
-    /// builds one frozen array (with its frozen `.raw`) per call site at load,
-    /// so every evaluation of the site passes the same object, as the language
-    /// requires. A `None` cooked value (an invalid escape in a tagged template)
-    /// becomes `undefined` in the cooked array while `.raw` keeps the text.
-    pub fn add_template(&mut self, cooked: &[Option<String>], raw: &[String]) -> usize {
-        let key = format!("tpl:{cooked:?}|{raw:?}");
-        self.intern(key, || {
-            let mut obj = Map::new();
-            obj.insert("$".to_string(), Value::from("tpl"));
-            obj.insert(
-                "c".to_string(),
-                Value::Array(
-                    cooked
-                        .iter()
-                        .map(|c| c.as_ref().map_or(Value::Null, |s| Value::from(s.clone())))
-                        .collect(),
-                ),
-            );
-            obj.insert(
-                "r".to_string(),
-                Value::Array(raw.iter().map(|s| Value::from(s.clone())).collect()),
-            );
-            Value::Object(obj)
-        })
+    /// Store a different frozen strings object for every syntactic call site.
+    /// The same site reuses its array, but separate sites with identical text
+    /// have different identities. A missing cooked value denotes an invalid
+    /// tagged escape, while a UTF-16 cooked value preserves lone surrogates.
+    pub fn add_template(&mut self, cooked: &[Option<TemplateCooked>], raw: &[String]) -> usize {
+        let mut obj = Map::new();
+        obj.insert("$".to_string(), Value::from("tpl"));
+        obj.insert(
+            "c".to_string(),
+            Value::Array(
+                cooked
+                    .iter()
+                    .map(|c| match c {
+                        None => Value::Null,
+                        Some(TemplateCooked::Utf8(s)) => Value::from(s.clone()),
+                        Some(TemplateCooked::Utf16(units)) => {
+                            let mut encoded = Map::new();
+                            encoded.insert("$".to_string(), Value::from("utf16"));
+                            encoded.insert(
+                                "u".to_string(),
+                                Value::Array(units.iter().copied().map(Value::from).collect()),
+                            );
+                            Value::Object(encoded)
+                        }
+                    })
+                    .collect(),
+            ),
+        );
+        obj.insert(
+            "r".to_string(),
+            Value::Array(raw.iter().map(|s| Value::from(s.clone())).collect()),
+        );
+        let index = self.entries.len();
+        self.entries.push(Value::Object(obj));
+        index
     }
 
     fn intern(&mut self, key: String, make: impl FnOnce() -> Value) -> usize {
@@ -247,6 +315,41 @@ pub struct Program {
     /// Names the chunk exports from its own bindings, in declaration order. The
     /// wrapper re-exports each from the module exports object the VM fills.
     pub exports: Vec<String>,
+    /// The global declarations and free-name accessors of a classic script, or
+    /// `None` for a module. Not serialized; it drives the native shell the
+    /// wrapper writes around the VM call.
+    pub classic: Option<ClassicGlobals>,
+}
+
+/// Read access to a free name: the accessor table needs `() => name`.
+pub const GLOBAL_READ: u8 = 1;
+/// A sloppy-mode write: the accessor table needs `v => name = v`.
+pub const GLOBAL_WRITE: u8 = 2;
+/// A `typeof name`: the accessor table needs `() => typeof name`.
+pub const GLOBAL_TYPEOF: u8 = 4;
+/// A strict-mode write: the accessor table needs a strict setter.
+pub const GLOBAL_STRICT_WRITE: u8 = 8;
+
+/// What a classic script declares in the global environment, and how its code
+/// reaches free names. The wrapper repeats each declaration natively so the
+/// engine runs GlobalDeclarationInstantiation itself (ECMA-262 16.1.7): the
+/// redeclaration checks, the non-configurable `var` and function properties,
+/// and the global lexical bindings with their TDZ.
+#[derive(Debug, Clone, Default)]
+pub struct ClassicGlobals {
+    /// The script has a top-level `"use strict"` directive.
+    pub strict: bool,
+    /// Every var-scoped declaration in source order: a `var` name declared
+    /// outside any function (false) or a top-level function declaration
+    /// (true). A name can repeat, as it can in the source.
+    pub var_scoped: Vec<(String, bool)>,
+    /// Top-level `let`, `const` and `class` bindings in the order the main
+    /// initializes them, each with whether it is `const`. The main yields once
+    /// per entry, in this order, with the binding's value.
+    pub lexicals: Vec<(String, bool)>,
+    /// Each free name the code resolves through the global environment, with
+    /// the `GLOBAL_*` access flags it needs.
+    pub access: std::collections::BTreeMap<String, u8>,
 }
 
 impl Program {

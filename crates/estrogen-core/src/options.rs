@@ -92,7 +92,8 @@ pub struct ProxyConfig {
     /// entry is a regex fragment (for example `bare[-_]?mux`).
     pub names: Vec<String>,
     /// Globs that select the files which take the proxy path instead of full
-    /// literal encryption. A JS file matching any glob is a proxy vendor file.
+    /// literal encryption. A JS file whose path relative to the dist root
+    /// matches any glob is a proxy vendor file. A `[[vendor]]` file never is.
     pub vendor: Vec<String>,
     /// App-shared globals that must stay real at runtime. Each maps a name to the
     /// pieces it is rebuilt from, so the published global keeps its exact name
@@ -180,6 +181,52 @@ impl Default for ProxyConfig {
 /// The default path for the vendor manifest, under the dist root.
 pub const DEFAULT_VENDOR_MANIFEST: &str = "estrogen-vendor-manifest.json";
 
+/// Opt-in page injection. The frontend runs in its own document inside a closed
+/// shadow overlay, so its styles, scripts, fonts and application root stay intact.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct InjectorConfig {
+    /// Whether the injector runs. The default is false.
+    pub enabled: bool,
+    /// HTML page to modify, relative to the output directory.
+    pub target: PathBuf,
+    /// Frontend build directories or individual HTML pages.
+    #[serde(deserialize_with = "deserialize_cloaks")]
+    pub cloaks: Vec<PathBuf>,
+    /// Keyboard shortcut used to toggle the overlay. Default Ctrl+E.
+    pub shortcut: String,
+    /// CSS selector for the decoy region to cover. When absent, cover the page.
+    pub mount: Option<String>,
+}
+
+impl Default for InjectorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target: PathBuf::from("index.html"),
+            cloaks: Vec::new(),
+            shortcut: "Ctrl+E".to_string(),
+            mount: None,
+        }
+    }
+}
+
+fn deserialize_cloaks<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMore {
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    Ok(match OneOrMore::deserialize(deserializer)? {
+        OneOrMore::One(path) => vec![path],
+        OneOrMore::Many(paths) => paths,
+    })
+}
+
 /// The `[options]` table of an estrogen config.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -194,6 +241,12 @@ struct ConfigOptions {
     minify_css: Option<bool>,
     top_level_names: Option<bool>,
     shared_runtime: Option<bool>,
+    function_source: Option<bool>,
+    function_source_warning: Option<bool>,
+    /// JS files known to load as ESM even without import/export syntax.
+    module_globs: Vec<String>,
+    /// JS files that skip the VM and take the literal-pool path.
+    no_vm_globs: Vec<String>,
     /// Where `build` writes the vendor manifest. Absent uses
     /// [`DEFAULT_VENDOR_MANIFEST`]; an empty string turns it off. A relative path
     /// lands under the dist root, an absolute path is used as is.
@@ -278,6 +331,12 @@ pub struct VendorInput {
     /// Reference rewrites applied to each copied file's text.
     #[serde(default)]
     pub rewrite: Vec<Rewrite>,
+    /// Compile each obfuscated JS file as an ES module. Off by default: a
+    /// vendored file's kind comes from its own syntax (`import`, `export` or
+    /// `import.meta` make it a module), and `module_globs` never applies to it,
+    /// so a classic package script copied into `_astro/` keeps its globals.
+    #[serde(default)]
+    pub module: bool,
 }
 
 /// The whole estrogen config file, before it becomes [`Options`].
@@ -289,6 +348,7 @@ struct ConfigFile {
     options: ConfigOptions,
     proxy: ProxyConfig,
     vendor: Vec<VendorInput>,
+    injector: InjectorConfig,
 }
 
 /// Everything a run needs besides the input directories.
@@ -375,6 +435,31 @@ pub struct Options {
     /// chunk keeps the inline copy. It applies to the directory walk, not to a
     /// single in-memory chunk. The CLI exposes `--shared-runtime`.
     pub shared_runtime: bool,
+    /// Glob patterns relative to the dist root for ESM scripts that have no
+    /// import/export declaration to prove their module scope. Off by default.
+    /// This must only match assets served with `type="module"` or imported as
+    /// ESM; a classic script's top-level var is a page global.
+    pub module_globs: Vec<String>,
+    /// Glob patterns relative to the dist root for JS files that must not be
+    /// compiled to the VM. They take the literal-pool and name passes instead,
+    /// and the inventory counts them as protected fallback. Use this for code
+    /// that reads its own function source, such as a controller that rebuilds
+    /// functions from `fn.toString()` in another frame: a VM function's text
+    /// is the VM's call wrapper, not the original source. Empty by default.
+    pub no_vm_globs: Vec<String>,
+    /// Keep the source text of a VM function the chunk turns into a string.
+    /// The compiler finds `f.toString()`, `String(f)`, `f + ''`, `` `${f}` ``
+    /// and similar on a function it can resolve to its definition, and that
+    /// function's `toString` then returns its original source, so code that
+    /// rebuilds it from its text in another frame or worker still runs. The
+    /// function itself still runs in the VM, but its source is readable at run
+    /// time. On by default; off, such a function reads as `[native code]`.
+    pub function_source: bool,
+    /// Print a warning that lists each stringified function, whether or not
+    /// [`Options::function_source`] keeps its source. On by default.
+    pub function_source_warning: bool,
+    /// Opt-in HTML page overlay injector.
+    pub injector: InjectorConfig,
 }
 
 impl Default for Options {
@@ -396,11 +481,28 @@ impl Default for Options {
             minify_css: true,
             top_level_names: false,
             shared_runtime: false,
+            module_globs: Vec::new(),
+            no_vm_globs: Vec::new(),
+            function_source: true,
+            function_source_warning: true,
+            injector: InjectorConfig::default(),
         }
     }
 }
 
 impl Options {
+    /// Read vendor inputs from a JSON file: an array of objects with the same
+    /// fields as a `[[vendor]]` table. A relative `from` resolves against the
+    /// working directory, as it does in the config. The CLI's `--vendor-file`
+    /// appends these to [`Options::vendor`].
+    pub fn load_vendor_json(path: &Path) -> Result<Vec<VendorInput>> {
+        let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        serde_json::from_str(&text).map_err(|e| Error::Config {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })
+    }
+
     /// Load options from a TOML config file.
     ///
     /// The file may set `[names]`, `[[canary]]` and `[options]`; any table left
@@ -429,7 +531,20 @@ impl Options {
             minify_css: file.options.minify_css.unwrap_or(true),
             top_level_names: file.options.top_level_names.unwrap_or(false),
             shared_runtime: file.options.shared_runtime.unwrap_or(false),
+            module_globs: file.options.module_globs,
+            no_vm_globs: file.options.no_vm_globs,
+            function_source: file.options.function_source.unwrap_or(true),
+            function_source_warning: file.options.function_source_warning.unwrap_or(true),
+            injector: file.injector,
         };
+        // Config paths are relative to their TOML file. Command-line paths are
+        // interpreted in the caller's working directory instead.
+        let base = path.parent().unwrap_or(Path::new("."));
+        for cloak in &mut opts.injector.cloaks {
+            if cloak.is_relative() {
+                *cloak = base.join(&*cloak);
+            }
+        }
         opts.canaries.retain(|c| !c.value.is_empty());
         if opts.jobs == 0 {
             opts.jobs = default_jobs();
@@ -533,6 +648,61 @@ sourcemap = "/tmp/private-maps"
     }
 
     #[test]
+    fn module_globs_are_opt_in_and_accept_paths_with_spaces() {
+        assert!(Options::default().module_globs.is_empty());
+        let path = tmp_file(
+            "known-modules.toml",
+            "[options]\nmodule_globs = ['_astro/*.js', 'assets/ES modules/*.mjs']\n",
+        );
+        let options = Options::from_config(&path).unwrap();
+        assert_eq!(
+            options.module_globs,
+            vec!["_astro/*.js", "assets/ES modules/*.mjs"]
+        );
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn no_vm_globs_are_opt_in() {
+        assert!(Options::default().no_vm_globs.is_empty());
+        let path = tmp_file(
+            "no-vm.toml",
+            "[options]\nno_vm_globs = ['vendor/ctl*.js']\n",
+        );
+        let options = Options::from_config(&path).unwrap();
+        assert_eq!(options.no_vm_globs, vec!["vendor/ctl*.js"]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn injector_config_resolves_cloak_inputs_relative_to_config() {
+        let path = tmp_file(
+            "injector.toml",
+            "[injector]\nenabled = true\ntarget = 'nested/index.html'\ncloaks = ['cloaks/my page.html', 'cloaks/second']\nshortcut = 'Alt+Shift+Q'\n",
+        );
+        let options = Options::from_config(&path).unwrap();
+        assert!(options.injector.enabled);
+        assert_eq!(options.injector.target, PathBuf::from("nested/index.html"));
+        assert_eq!(
+            options.injector.cloaks[0],
+            path.parent().unwrap().join("cloaks/my page.html")
+        );
+        assert_eq!(options.injector.shortcut, "Alt+Shift+Q");
+        fs::remove_file(&path).ok();
+
+        let one = tmp_file(
+            "injector-one.toml",
+            "[injector]\nenabled = true\ncloaks = 'one.html'\n",
+        );
+        let options = Options::from_config(&one).unwrap();
+        assert_eq!(
+            options.injector.cloaks,
+            vec![one.parent().unwrap().join("one.html")]
+        );
+        fs::remove_file(one).ok();
+    }
+
+    #[test]
     fn canary_list_json_parses_and_drops_empty_values() {
         let path = tmp_file(
             "canary.json",
@@ -626,6 +796,23 @@ sourcemap = "/tmp/private-maps"
     }
 
     #[test]
+    fn function_source_and_its_warning_default_on_and_toggle_apart() {
+        let defaults = Options::default();
+        assert!(defaults.function_source && defaults.function_source_warning);
+        let path = tmp_file(
+            "fns.toml",
+            "[options]\nfunction_source = false\nfunction_source_warning = true\n",
+        );
+        let options = Options::from_config(&path).unwrap();
+        assert!(!options.function_source && options.function_source_warning);
+        fs::remove_file(&path).ok();
+        let path = tmp_file("fnw.toml", "[options]\nfunction_source_warning = false\n");
+        let options = Options::from_config(&path).unwrap();
+        assert!(options.function_source && !options.function_source_warning);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn shared_runtime_defaults_off_and_is_configurable() {
         // Default off, and a config that omits it stays off.
         assert!(!Options::default().shared_runtime);
@@ -669,6 +856,23 @@ count = 2
         assert_eq!(rw[0].count, None);
         assert!(!rw[1].required);
         assert_eq!(rw[2].count, Some(2));
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn vendor_json_takes_the_table_fields_and_module_defaults_off() {
+        let path = tmp_file(
+            "vendor.json",
+            r#"[{"from":"node_modules/uv","to":"_astro","mode":"obfuscate"},
+                {"from":"lib/esm","to":"m","module":true,
+                 "rewrite":[{"find":"a","to":"b","required":false}]}]"#,
+        );
+        let inputs = Options::load_vendor_json(&path).unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].mode, VendorMode::Obfuscate);
+        assert!(!inputs[0].module);
+        assert!(inputs[1].module);
+        assert!(!inputs[1].rewrite[0].required);
         fs::remove_file(&path).ok();
     }
 }

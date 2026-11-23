@@ -1,0 +1,31 @@
+---
+import { textElementProps, type CloakTextProps } from '../props.js';
+
+type Props = CloakTextProps & { plain?: boolean; spanHost?: boolean; [attribute: string]: unknown };
+const { plain: plainProp, spanHost = false, text, ciphertext, ellipsis, revealForBots, ...rest } = Astro.props as Props;
+const plain = plainProp ?? (Astro.locals as { isMainWebsite?: boolean }).isMainWebsite ?? false;
+// website2's HolyText encrypts its text on each SSR request. Keep that
+// contract in the shared component, rather than emitting an unencrypted
+// fallback when a caller supplies text but not a precomputed ciphertext.
+let encrypted = ciphertext;
+if (!plain && text !== undefined && !encrypted) {
+	const encryptText = (Astro.locals as { encryptText?: (text: string) => Promise<string> }).encryptText;
+	if (!encryptText) {
+		throw new Error('cloak: HolyText needs Astro.locals.encryptText or an explicit ciphertext');
+	}
+	encrypted = await encryptText(text);
+}
+const { attributes, placeholder } = textElementProps({ text, ciphertext: encrypted, ellipsis, revealForBots });
+---
+{plain ? (
+	<span {...rest} set:text={text ?? ''} />
+) : spanHost ? (
+	<span {...rest} data-ectext={attributes.ciphertext}>{placeholder}</span>
+) : (
+	<holy-text {...rest} ciphertext={attributes.ciphertext} ellipsis={attributes.ellipsis} reveal-for-bots={attributes['reveal-for-bots']}>{placeholder}</holy-text>
+)}
+<script>
+	import '../elements.js';
+	import { setupSpanCloak } from '../span.js';
+	setupSpanCloak();
+</script>

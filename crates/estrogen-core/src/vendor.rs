@@ -464,6 +464,7 @@ mod tests {
             mode: crate::options::VendorMode::Verbatim,
             stamp: true,
             rewrite,
+            module: false,
         }
     }
 

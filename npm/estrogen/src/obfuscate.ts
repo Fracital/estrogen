@@ -1,8 +1,16 @@
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { resolve as resolvePath } from 'node:path';
 import { getRequire } from './node-require.js';
 import { buildArgs, normalizeDirs, type Options } from './options.js';
-import { EstrogenError, parseDetails, type Report } from './report.js';
+import {
+	EstrogenError,
+	functionSourceWarning,
+	parseDetails,
+	type Report,
+} from './report.js';
 import { resolveBinaryPath } from './resolve-binary.js';
+import { stageVendor } from './vendor.js';
 
 /**
  * Run estrogen over one or more built directories.
@@ -51,13 +59,72 @@ export function obfuscate(options: Options): Promise<Report> {
 		return Promise.reject(error);
 	}
 
-	const args = buildArgs(options);
+	if (!options.vendor?.length)
+		return run(binaryPath, buildArgs(options), dirs, options);
+	return vendorRun(binaryPath, dirs, options);
+}
+
+/**
+ * Stage the vendor inputs, run `estrogen build` with them, and read each dir's
+ * vendor manifest into the report. The staging directory is removed after the
+ * run, whether it passed or not.
+ */
+async function vendorRun(
+	binaryPath: string,
+	dirs: string[],
+	options: Options,
+): Promise<Report> {
+	const cwd = options.cwd ?? process.cwd();
+	const staged = await stageVendor(options.vendor ?? [], cwd);
+	try {
+		const args = [
+			'build',
+			'--vendor-file',
+			staged.vendorFile,
+			...buildArgs(options),
+		];
+		const report = await run(binaryPath, args, dirs, options);
+		const manifest = options.manifest;
+		if (manifest === false) return report;
+		report.manifests = await Promise.all(
+			dirs.map((dir) =>
+				readFile(
+					resolvePath(
+						resolvePath(cwd, dir),
+						manifest ?? 'estrogen-vendor-manifest.json',
+					),
+					'utf8',
+				)
+					.then((text) => JSON.parse(text) as unknown)
+					.catch(() => undefined),
+			),
+		);
+		return report;
+	} finally {
+		await staged.cleanup();
+	}
+}
+
+/** Spawn the binary once with `args` and collect its output. */
+function run(
+	binaryPath: string,
+	args: string[],
+	dirs: string[],
+	options: Options,
+): Promise<Report> {
 	const started = Date.now();
 
 	return new Promise<Report>((resolve, reject) => {
+		// The binary sees a pipe, so ask it for color when this process
+		// writes its warning to a terminal.
+		const color =
+			process.stderr.isTTY &&
+			process.env.NO_COLOR === undefined &&
+			process.env.FORCE_COLOR === undefined;
 		const child = spawn(binaryPath, args, {
 			cwd: options.cwd ?? process.cwd(),
 			stdio: ['ignore', 'pipe', 'pipe'],
+			env: color ? { ...process.env, FORCE_COLOR: '1' } : process.env,
 		});
 
 		let stdout = '';
@@ -89,6 +156,9 @@ export function obfuscate(options: Options): Promise<Report> {
 
 		child.on('close', (code, signal) => {
 			const exitCode = code ?? -1;
+			// A plugin never prints stderr, so pass the warning through here.
+			const warning = functionSourceWarning(stderr);
+			if (warning !== undefined) process.stderr.write(warning);
 			const report: Report = {
 				ok: exitCode === 0,
 				exitCode,
@@ -99,6 +169,7 @@ export function obfuscate(options: Options): Promise<Report> {
 				stderr,
 				durationMs: Date.now() - started,
 				details: parseDetails(stdout),
+				warning,
 			};
 			if (report.ok) {
 				resolve(report);

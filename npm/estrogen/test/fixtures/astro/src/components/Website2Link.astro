@@ -1,0 +1,7 @@
+---
+import { HolyLink } from '@sysce/estrogen/cloak/astro';
+
+type Props = astroHTML.JSX.IntrinsicElements['div'] & { href?: string; target?: string; text?: string };
+const { href, target, text, ...props } = Astro.props;
+---
+<HolyLink spanHost href={href} target={target} text={text} {...props}><slot /></HolyLink>

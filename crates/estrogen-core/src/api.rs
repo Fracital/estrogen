@@ -221,20 +221,17 @@ mod tests {
 
     #[test]
     fn a_chunk_off_the_vm_subset_falls_back_with_a_map() {
-        // An async generator whose body holds a handler across a suspension is
-        // outside the VM subset (its return/throw would settle a promise through
-        // an async close that is not ported), so the whole chunk takes the literal
-        // edit-and-splice path instead of compiling to bytecode. That path keeps
-        // an edit list, so the private debug map is written. (Imports and local
-        // exports on their own now compile through the VM wrapper, and a sync
-        // generator with a try now compiles too.)
+        // Direct eval is deliberately outside the VM subset because eval must
+        // see the original lexical scope. This keeps a fallback coverage test
+        // for edit-and-splice and the private debug source map, even when more
+        // generator forms become valid VM bytecode.
         let opts = Options {
             seed: Some(b"vm".to_vec()),
             minify: false,
             ..Options::default()
         };
         let out = obfuscate_js(
-            "export const s = 'hello world'; async function* g() { try { yield s; } finally {} }",
+            "export const s = 'hello world'; function f() { return eval('s'); }",
             &opts,
         )
         .unwrap();

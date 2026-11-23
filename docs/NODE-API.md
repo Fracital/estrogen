@@ -108,9 +108,10 @@ esbuild, rsbuild, Vite and Rollup plugins and the Astro integration. Every field
 is optional for the plugins, which infer `dirs` from the build; `obfuscate()`
 needs at least `dirs`.
 
-`dirs: string[]`
-: The built directories to process. For the plugins this defaults to the build's
-output directory.
+`dirs?: string | string[]`
+: The built directories to process, one string or a list. `obfuscate()` rejects
+without it. The plugins set it to the build's output directory and ignore a
+value passed in.
 
 `config?: string`
 : Path to a TOML config file. Fields set directly on the options object override
@@ -139,11 +140,90 @@ shipped build.
 returned `Report` says what would change. A file that would fail rejects the
 promise.
 
+`moduleGlobs?: string[]`
+: Explicit ES-module paths relative to the output root. Use only for chunks
+that the bundler loads as modules even when their JavaScript has no
+`import`/`export` declarations. Example: `['_astro/*.js']` for a static
+Astro/Vite build. Default is `[]`; classic scripts keep their global bindings.
+
+`noVmGlobs?: string[]`
+: Paths relative to the output root that stay out of the bytecode VM and take
+the literal-pool and name passes (`--no-vm-glob`). Use for code that rebuilds a
+function from its source text where `functionSource` cannot see it, such as a
+function stringified through a parameter. Default is `[]`.
+
+`functionSource?: boolean`
+: Keep the source text of VM functions the code turns into strings
+(`f.toString()`, `String(f)`, `f + ''`), so code that rebuilds them from that
+text still runs. That text is readable through `toString()`. `false` passes
+`--no-function-source`, and such functions read as `[native code]`. Default is
+`true`. See `--no-function-source` in [CLI.md](CLI.md) for what the scan finds.
+
+`functionSourceWarning?: boolean`
+: List the functions the code turns into strings. `obfuscate()` writes the
+warning to `process.stderr`, since a plugin prints nothing else from the binary,
+and returns it as `report.warning`. `false` passes
+`--no-function-source-warning`. Default is `true`.
+
+`vendor?: VendorInput[]`
+: Files to copy into each dir before obfuscating, as `[[vendor]]` tables do
+(see [VENDORING.md](VENDORING.md)). Setting it runs `estrogen build`. Each
+input has `from`, `to`, `mode` (`'verbatim'` or `'obfuscate'`, default
+`'verbatim'`), `stamp`, `module` and `rewrite`, plus two hooks.
+`rename(path, info)` gets the path relative to `from` and returns a new path
+under `to`, `undefined` to keep it, or `null` to skip the file.
+`transform(contents, info)` gets the file's bytes and returns a string or bytes
+to vendor instead, or `undefined` to keep them, and may be async. `info` has
+`path` and the absolute `file`. With a hook, `from` must be a file or a
+directory, not a glob. The inputs are staged in a temporary directory that is
+removed after the run.
+
+`manifest?: string | false`
+: Where `estrogen build` writes the vendor manifest, relative to each dir or
+absolute (`--manifest`). `false` writes none (`--no-manifest`); set it when a
+dir is served as is. Default `estrogen-vendor-manifest.json` under each dir.
+
+`sharedRuntime?: boolean`
+: Emit the VM runtime once as a module that each ES module VM chunk imports
+(`--shared-runtime`). A classic script and a vendored file keep an inline
+copy. Default `false`.
+
+`optimizeSvg?: boolean`
+: Shrink each plain image `.svg` with the SVGO default job set. Default `true`.
+`false` passes `--no-optimize-svg`.
+
+`minifyHtml?: boolean`
+: Minify `.html` shells. Default `true`. `false` passes `--no-minify-html`.
+
+`minifyCss?: boolean`
+: Minify `.css` stylesheets. Default `true`. `false` passes `--no-minify-css`.
+
+`injector?: LiveInjectorOptions`
+: Enable the live injector. `cloaks` (a path, a file URL, or a list of them) is
+required; `target` defaults to `'index.html'`, `shortcut` to `'Ctrl+E'`, and
+`mount` is a CSS selector for a partial-page overlay. They map to
+`--cloak-target`, `--cloaks`, `--cloak-shortcut` and `--cloak-mount`. See
+[CLOAK.md](CLOAK.md).
+
 `quiet?: boolean`
 : Suppress progress output.
 
 `verbose?: boolean`
 : Emit per-file detail.
+
+`binaryPath?: string`
+: Run this estrogen binary instead of the one from the matching
+`@sysce/estrogen-<os>-<cpu>` package. Use it for a local build, or when the
+install left out optional dependencies. The `estrogen` command reads the
+`ESTROGEN_BINARY` environment variable for the same purpose.
+
+`cwd?: string`
+: Working directory for the spawned binary. Default `process.cwd()`.
+
+`extraArgs?: string[]`
+: Arguments placed after the typed flags and before the directories, for CLI
+flags with no typed field, such as `['--no-vm']`, `['--top-level']` or
+`['--no-minify']`.
 
 ## Report
 
@@ -161,6 +241,8 @@ interface Report {
 	stderr: string; // captured stderr
 	durationMs: number; // wall-clock time for the run
 	details?: unknown; // parsed per-file detail when estrogen emits it
+	warning?: string; // the function source warning, when there is one
+	manifests?: unknown[]; // with vendor: each dir's vendor manifest
 }
 ```
 
@@ -171,7 +253,10 @@ output for a failing file.
 
 ## TypeScript
 
-The package ships type declarations for every entry point (`@sysce/estrogen` and
-its `/esbuild`, `/rsbuild`, `/vite` and `/rollup` plugins and its `/astro`
-integration). The `Options` and `Report` types are exported from
-`@sysce/estrogen`.
+The package ships type declarations for every entry point: `@sysce/estrogen`, its
+`/esbuild`, `/rsbuild`, `/vite` and `/rollup` plugins, its `/astro`
+integration, and the `/cloak` subpaths. The `Options`, `PluginOptions`,
+`LiveInjectorOptions`, `VendorInput` and `Report` types are exported from
+`@sysce/estrogen`. The subpath types resolve under `moduleResolution` `node16`,
+`nodenext` and `bundler`; the legacy `node` (`node10`) setting reads no
+`exports` map and finds only the root entry.

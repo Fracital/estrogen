@@ -1,0 +1,8 @@
+---
+// Mirrors the existing website2 component's public Props and span DOM host.
+import { HolyText } from '@sysce/estrogen/cloak/astro';
+
+type Props = astroHTML.JSX.IntrinsicElements['div'] & { text: string };
+const { text, ...props } = Astro.props;
+---
+<HolyText spanHost text={text} {...props} />

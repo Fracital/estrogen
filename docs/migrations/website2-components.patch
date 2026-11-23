@@ -1,0 +1,123 @@
+--- a/src/components/HolyText.astro
++++ b/src/components/HolyText.astro
+@@ -1,42 +1,7 @@
+ ---
+-type Props = astroHTML.JSX.IntrinsicElements["div"] & {
+-  text: string;
+-};
+-import { makeDashPlaceholder } from "@sysce/estrogen/cloak";
++import { HolyText as CloakHolyText } from '@sysce/estrogen/cloak/astro';
+ 
++type Props = astroHTML.JSX.IntrinsicElements['div'] & { text: string };
+ const { text, ...props } = Astro.props;
+ ---
+-
+-{
+-  Astro.locals.isMainWebsite ? (
+-    <span {...props} set:text={text} />
+-  ) : (
+-    <span
+-      {...props}
+-      data-ectext={await Astro.locals.encryptText(text)}
+-      set:text={makeDashPlaceholder(text)}
+-    />
+-  )
+-}
+-<script>
+-  import { holyDecrypt, isLikelyBot } from "@sysce/estrogen/cloak";
+-
+-  const parseText = () => {
+-    if (isLikelyBot()) return;
+-
+-    for (const t of document.querySelectorAll<HTMLSpanElement>(
+-      "[data-ectext]"
+-    )) {
+-      const ectext = t.getAttribute("data-ectext")!;
+-      t.removeAttribute("data-ectext");
+-      const text = holyDecrypt(ectext);
+-      if (text) {
+-        const root = t.attachShadow({ mode: "closed" });
+-        root.append(text);
+-      }
+-    }
+-  };
+-
+-  parseText();
+-  document.addEventListener("astro:page-load", parseText);
+-</script>
++<CloakHolyText spanHost text={text} {...props} />
+--- a/src/components/HolyLink.astro
++++ b/src/components/HolyLink.astro
+@@ -1,67 +1,13 @@
+ ---
+-import HolyText from "@components/HolyText.astro";
++import { HolyLink as CloakHolyLink } from '@sysce/estrogen/cloak/astro';
+ 
+-type Props = astroHTML.JSX.IntrinsicElements["div"] & {
++type Props = astroHTML.JSX.IntrinsicElements['div'] & {
+   href?: string;
+   target?: string;
+   text?: string;
+ };
+-
+ const { href, target, text, ...props } = Astro.props;
+ ---
+-
+-{
+-  Astro.locals.isMainWebsite ? (
+-    <a {...props} href={href} target={target}>
+-      {typeof text === "string" ? text : <slot />}
+-    </a>
+-  ) : (
+-    <span
+-      {...props}
+-      data-target={target}
+-      data-eclink={
+-        typeof href == "string"
+-          ? await Astro.locals.encryptText(href)
+-          : undefined
+-      }
+-    >
+-      {typeof text === "string" ? <HolyText text={text} /> : <slot />}
+-    </span>
+-  )
+-}
+-<script>
+-  import { holyDecrypt } from "@sysce/estrogen/cloak";
+-  import { navigate } from "astro:transitions/client";
+-
+-  const parseLinks = () => {
+-    for (const s of document.querySelectorAll<HTMLSpanElement>(
+-      "[data-eclink]"
+-    )) {
+-      const eclink = s.getAttribute("data-eclink")!;
+-      s.removeAttribute("data-eclink");
+-      const href = holyDecrypt(eclink);
+-      const target = s.getAttribute("data-target");
+-      s.removeAttribute("data-target");
+-
+-      s.addEventListener("mouseup", (event) => {
+-        if (event.button === 1) {
+-          event.preventDefault();
+-          window.open(href, "_blank");
+-        }
+-      });
+-
+-      s.addEventListener("click", (event) => {
+-        event.preventDefault();
+-
+-        if (event.ctrlKey) {
+-          window.open(href, "_blank");
+-        } else {
+-          if (target !== null) window.open(href, target);
+-          else navigate(href);
+-        }
+-      });
+-    }
+-  };
+-  parseLinks();
+-  document.addEventListener("astro:page-load", parseLinks);
+-</script>
++<CloakHolyLink spanHost href={href} target={target} text={text} {...props}>
++  <slot />
++</CloakHolyLink>

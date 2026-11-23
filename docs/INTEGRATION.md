@@ -1,5 +1,9 @@
 # Integration
 
+For per-request text cloaking and optional frontend overlays, see
+[Text cloak and live injector](CLOAK.md). The `injector` option is passed to
+the same integration plugins described below and is disabled by default.
+
 estrogen runs after a bundler, over the directory the bundler wrote. It never runs
 the bundler itself. Wire it as the last step of the build, before you publish or
 deploy the output. Keep your canary check in the pipeline; estrogen runs the canary

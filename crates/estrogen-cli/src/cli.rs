@@ -47,9 +47,43 @@ pub struct Common {
     #[arg(value_name = "DIR")]
     pub dirs: Vec<PathBuf>,
 
+    /// Enable the live injector and select an HTML page relative to each dist.
+    #[arg(long = "cloak-target", value_name = "HTML")]
+    pub cloak_target: Option<PathBuf>,
+
+    /// A frontend build directory or HTML page to load into the overlay.
+    /// Repeat to list several pages. Also enables the live injector.
+    #[arg(long = "cloaks", value_name = "PAGE_OR_DIR")]
+    pub cloaks: Vec<PathBuf>,
+
+    /// Keyboard shortcut for the overlay, for example Ctrl+E or Ctrl+Shift+Q.
+    #[arg(long = "cloak-shortcut", value_name = "KEYS")]
+    pub cloak_shortcut: Option<String>,
+
+    /// Cover only a selected decoy region so surrounding page chrome stays visible.
+    #[arg(long = "cloak-mount", value_name = "CSS_SELECTOR")]
+    pub cloak_mount: Option<String>,
+
     /// estrogen config file (TOML): per-site names, canary list, vendor inputs.
     #[arg(short = 'c', long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
+
+    /// Vendor inputs as JSON: an array of objects with the fields of a
+    /// `[[vendor]]` table. Repeatable; each file's inputs are added after the
+    /// config's. `build` vendors them.
+    #[arg(long = "vendor-file", value_name = "FILE")]
+    pub vendor_files: Vec<PathBuf>,
+
+    /// Where `build` writes the vendor manifest. A relative path lands under
+    /// each dist root, an absolute one is used as is. Overrides the config's
+    /// `manifest`. The default is `estrogen-vendor-manifest.json` under dist.
+    #[arg(long = "manifest", value_name = "FILE", conflicts_with = "no_manifest")]
+    pub manifest: Option<PathBuf>,
+
+    /// Write no vendor manifest. Use it when the dist is served as is and the
+    /// app already knows where its vendored files are.
+    #[arg(long = "no-manifest")]
+    pub no_manifest: bool,
 
     /// Canary list (JSON). Overrides the config's canaries.
     #[arg(long = "canary", value_name = "FILE")]
@@ -94,6 +128,31 @@ pub struct Common {
     /// runtime); a classic-script chunk keeps the inline copy.
     #[arg(long = "shared-runtime")]
     pub shared_runtime: bool,
+
+    /// Treat matching JavaScript files as ES modules, even without import/export
+    /// syntax. Repeat for multiple globs relative to the dist root. Use only
+    /// when those files are loaded with type="module" or imported as ESM.
+    #[arg(long = "module-glob", value_name = "GLOB")]
+    pub module_globs: Vec<String>,
+
+    /// Keep matching JavaScript files out of the bytecode VM; they take the
+    /// literal-pool and name passes instead. Repeat for multiple globs relative
+    /// to the dist root. Use it for code that rebuilds functions from their own
+    /// source text in a way `function_source` cannot find, such as a function
+    /// passed in and stringified through a parameter.
+    #[arg(long = "no-vm-glob", value_name = "GLOB")]
+    pub no_vm_globs: Vec<String>,
+
+    /// Do not keep the source text of a VM function the code turns into a
+    /// string (`f.toString()`, `f + ''`, `String(f)`). Such a function then
+    /// reads as `[native code]`, and code that rebuilds it from its text breaks.
+    #[arg(long = "no-function-source")]
+    pub no_function_source: bool,
+
+    /// Do not print the warning that lists functions the code turns into
+    /// strings.
+    #[arg(long = "no-function-source-warning")]
+    pub no_function_source_warning: bool,
 
     /// Do not collapse the edit-and-splice JS output to a single line; keep the
     /// edit-preserving output and its private source map. Minification is on by
@@ -159,6 +218,14 @@ impl Cli {
             None => Options::default(),
         };
 
+        for path in &common.vendor_files {
+            options.vendor.extend(Options::load_vendor_json(path)?);
+        }
+        if common.no_manifest {
+            options.manifest = None;
+        } else if let Some(path) = &common.manifest {
+            options.manifest = Some(path.clone());
+        }
         if let Some(path) = &common.canary {
             options.canaries = CanaryList::from_json_file(path)?.canaries;
         }
@@ -191,6 +258,18 @@ impl Cli {
         if common.shared_runtime {
             options.shared_runtime = true;
         }
+        if !common.module_globs.is_empty() {
+            options.module_globs.clone_from(&common.module_globs);
+        }
+        if !common.no_vm_globs.is_empty() {
+            options.no_vm_globs.clone_from(&common.no_vm_globs);
+        }
+        if common.no_function_source {
+            options.function_source = false;
+        }
+        if common.no_function_source_warning {
+            options.function_source_warning = false;
+        }
         if common.no_minify {
             options.minify = false;
         }
@@ -202,6 +281,23 @@ impl Cli {
         }
         if common.no_minify_css {
             options.minify_css = false;
+        }
+
+        if let Some(target) = &common.cloak_target {
+            options.injector.target = target.clone();
+            options.injector.enabled = true;
+        }
+        if !common.cloaks.is_empty() {
+            options.injector.cloaks = common.cloaks.clone();
+            options.injector.enabled = true;
+        }
+        if let Some(shortcut) = &common.cloak_shortcut {
+            options.injector.shortcut.clone_from(shortcut);
+            options.injector.enabled = true;
+        }
+        if let Some(mount) = &common.cloak_mount {
+            options.injector.mount = Some(mount.clone());
+            options.injector.enabled = true;
         }
 
         Ok(options)
@@ -324,6 +420,25 @@ mod tests {
         assert!(opts.seed.is_none());
         assert!(!opts.check);
         assert!(opts.vendor.is_empty());
+        assert!(opts.module_globs.is_empty());
+    }
+
+    #[test]
+    fn explicit_module_globs_preserve_cli_patterns() {
+        let opts = parse(&[
+            "estrogen",
+            "--module-glob",
+            "_astro/*.js",
+            "--module-glob",
+            "assets/es modules/*.js",
+            "dist",
+        ])
+        .build_options()
+        .unwrap();
+        assert_eq!(
+            opts.module_globs,
+            vec!["_astro/*.js", "assets/es modules/*.js"]
+        );
     }
 
     #[test]
@@ -359,6 +474,66 @@ mod tests {
     }
 
     #[test]
+    fn vendor_files_add_inputs_after_the_config() {
+        let path =
+            std::env::temp_dir().join(format!("estrogen-cli-vendor-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"[{"from":"a","to":"x"},{"from":"b","to":"y","mode":"obfuscate"}]"#,
+        )
+        .unwrap();
+        let file = path.display().to_string();
+        let options = parse(&["estrogen", "build", "--vendor-file", &file, "dist"])
+            .build_options()
+            .unwrap();
+        std::fs::remove_file(&path).ok();
+        let to: Vec<&str> = options.vendor.iter().map(|v| v.to.as_str()).collect();
+        assert_eq!(to, ["x", "y"]);
+    }
+
+    #[test]
+    fn manifest_flags_move_or_drop_the_vendor_manifest() {
+        let default = parse(&["estrogen", "build", "dist"])
+            .build_options()
+            .unwrap();
+        assert_eq!(
+            default.manifest,
+            Some(PathBuf::from("estrogen-vendor-manifest.json"))
+        );
+        let moved = parse(&["estrogen", "build", "--manifest", "../vendor.json", "dist"])
+            .build_options()
+            .unwrap();
+        assert_eq!(moved.manifest, Some(PathBuf::from("../vendor.json")));
+        let none = parse(&["estrogen", "build", "--no-manifest", "dist"])
+            .build_options()
+            .unwrap();
+        assert_eq!(none.manifest, None);
+        assert!(Cli::try_parse_from([
+            "estrogen",
+            "build",
+            "--manifest",
+            "a.json",
+            "--no-manifest",
+            "dist"
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn function_source_and_its_warning_turn_off_apart() {
+        let on = parse(&["estrogen", "dist"]).build_options().unwrap();
+        assert!(on.function_source && on.function_source_warning);
+        let quiet = parse(&["estrogen", "--no-function-source-warning", "dist"])
+            .build_options()
+            .unwrap();
+        assert!(quiet.function_source && !quiet.function_source_warning);
+        let off = parse(&["estrogen", "--no-function-source", "dist"])
+            .build_options()
+            .unwrap();
+        assert!(!off.function_source && off.function_source_warning);
+    }
+
+    #[test]
     fn jobs_overlays_into_options() {
         let cli = parse(&["estrogen", "-j", "2", "dist"]);
         let opts = cli.build_options().unwrap();
@@ -379,5 +554,40 @@ mod tests {
     #[test]
     fn good_hex_parses() {
         assert_eq!(parse_hex("00ff10").unwrap(), vec![0x00, 0xff, 0x10]);
+    }
+
+    #[test]
+    fn cloak_flags_enable_injector_and_preserve_paths() {
+        let cli = parse(&[
+            "estrogen",
+            "--cloak-target",
+            "nested/index.html",
+            "--cloaks",
+            "cloak builds/first page.html",
+            "--cloaks",
+            "cloak builds/second",
+            "--cloak-shortcut",
+            "Ctrl+Shift+Q",
+            "--cloak-mount",
+            "#decoy",
+            "dist",
+        ]);
+        let opts = cli.build_options().unwrap();
+        assert!(opts.injector.enabled);
+        assert_eq!(opts.injector.target, PathBuf::from("nested/index.html"));
+        assert_eq!(opts.injector.cloaks.len(), 2);
+        assert_eq!(
+            opts.injector.cloaks[0],
+            PathBuf::from("cloak builds/first page.html")
+        );
+        assert_eq!(opts.injector.shortcut, "Ctrl+Shift+Q");
+        assert_eq!(opts.injector.mount.as_deref(), Some("#decoy"));
+        assert!(
+            !parse(&["estrogen", "dist"])
+                .build_options()
+                .unwrap()
+                .injector
+                .enabled
+        );
     }
 }

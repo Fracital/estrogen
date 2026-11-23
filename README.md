@@ -86,8 +86,91 @@ encrypt the decoder the first run added.
 To bring packages into the build as well, run `estrogen build dist` with a
 `[[vendor]]` config. See the [CLI reference](docs/CLI.md).
 
+## Benchmarks
+
+estrogen and [javascript-obfuscator](https://github.com/javascript-obfuscator/javascript-obfuscator)
+5.10.1 build the same inputs, and each build runs in its own Node 24.19.0
+process on a Ryzen 9 7950X. The suite is ten small workloads in
+`bench/workloads` (median of 5 processes, 10 timed calls each); the library row
+is Prettier 3.10.1's browser build, 610 KB of minified ES modules, formatting one
+file 20 times (median of 3 processes). javascript-obfuscator runs its three
+shipped presets unchanged, `debugProtection` and `disableConsoleOutput`
+included. Every build returns the same result as the original, and the VM
+compiled every file it was given. The method and full tables are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md); `npm run bench` reruns it.
+
+|                                          | estrogen, VM | estrogen, `--no-vm` | javascript-obfuscator, default | medium   | high      |
+| ---------------------------------------- | ------------ | ------------------- | ------------------------------ | -------- | --------- |
+| Suite, slowdown (geomean)                | 22.9x        | 2.29x               | 1.19x                          | 5.75x    | 8.14x     |
+| Suite, gzip size (geomean)               | 19.6x        | 2.88x               | 1.87x                          | 15.2x    | 61.7x     |
+| Suite, build of 10 files                 | 12 ms        | 9 ms                | 330 ms                         | 746 ms   | 1,436 ms  |
+| Prettier, format 20 times (native 12 ms) | 276 ms       | 28 ms               | 16 ms                          | 124 ms   | 393 ms    |
+| Prettier, gzip (native 169 KB)           | 316 KB       | 326 KB              | 296 KB                         | 1,320 KB | 3,263 KB  |
+| Prettier, import (native 14 ms)          | 67 ms        | 33 ms               | 21 ms                          | 147 ms   | 522 ms    |
+| Prettier, build                          | 75 ms        | 36 ms               | 2,753 ms                       | 6,170 ms | 10,378 ms |
+
+estrogen builds 27 to 140 times faster: Prettier takes 75 ms through the VM
+and 10.4 s through the high preset. The default preset costs the least at run
+time, 1.19x on the suite, and leaves strings readable in a plain string array;
+`--no-vm` encrypts every string for 2.29x.
+
+The VM is the slowest on the small workloads, 22.9x, because each one is a tight
+loop that runs every instruction through the interpreter. On Prettier it runs at
+22x, ahead of the high preset's 32x, and its output is smaller: 316 KB gzip
+against 3,263 KB, and 1.9x native against the high preset's 19x. On the small
+workloads the VM's size is mostly the runtime, about 9 KB gzip per file, which
+`--shared-runtime` ships once for a build of ES modules. Hot code can leave the
+VM with `--no-vm-glob`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/summary-dark.png">
+  <img alt="Geometric mean slowdown, gzip size and build time for each tool and preset" src="docs/assets/bench/summary.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/library-dark.png">
+  <img alt="Prettier format time, gzip size and build time for each tool and preset" src="docs/assets/bench/library.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/slowdown-dark.png">
+  <img alt="Steady-state slowdown against native for each workload, tool and preset" src="docs/assets/bench/slowdown.png">
+</picture>
+
+## Compared with javascript-obfuscator
+
+[javascript-obfuscator](https://github.com/javascript-obfuscator/javascript-obfuscator)
+5.10.1 is the open-source package. Its bytecode VM and HTML parsing are Pro
+features of obfuscator.io: the source is uploaded to its cloud API, which needs a
+paid token, so the benchmark above runs the local package.
+
+| Technique                   | estrogen                                                                                     | javascript-obfuscator                                                                                   |
+| --------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Bytecode VM                 | Local, on by default, opcode bytes shuffled per build                                        | Pro only, compiled on obfuscator.io's servers                                                           |
+| String literals             | Every string in a ChaCha20 pool, keyed per file                                              | String array; base64 or RC4 is opt-in (RC4 in the high preset), 75% of strings by default               |
+| Template literals           | Static parts pooled                                                                          | Rewritten to `concat` calls; parts pooled at the string array threshold                                 |
+| Property names              | Static member names and object keys pooled                                                   | Member names through the string array; object keys with `transformObjectKeys`                           |
+| Number and boolean literals | Rewritten as xor and sum expressions, `!0`, `!![]`                                           | `numbersToExpressions` (medium and high presets); `!![]`, `![]`                                         |
+| Local names                 | Shortened; module top-level bindings too                                                     | Hexadecimal or mangled; `renameGlobals` and `renameProperties` opt-in                                   |
+| Control flow flattening     | No separate pass; VM code runs as bytecode                                                   | Yes (medium and high presets)                                                                           |
+| Dead code injection         | No                                                                                           | Yes (medium and high presets)                                                                           |
+| Self-defending, anti-debug  | No                                                                                           | `selfDefending`, `debugProtection`, `disableConsoleOutput`, `domainLock`                                |
+| `Function.toString`         | VM functions print `[native code]`, in every realm the page opens                            | Prints the obfuscated source                                                                            |
+| HTML and SVG                | Inline scripts, markup pass, HTML, SVG and CSS minified                                      | Pro only (`parseHtml`)                                                                                  |
+| Proxy runtimes and wasm     | Proxy and store names replaced, plus the matching names in embedded wasm                     | No                                                                                                      |
+| Input                       | A built output directory, rewritten in place; fails closed; canary check                     | A source string, file or directory of scripts                                                           |
+| Vendoring                   | `estrogen build` copies packages into the build under stamped names                          | No                                                                                                      |
+| Source maps                 | Private V3 maps written outside the served tree                                              | Inline or separate                                                                                      |
+| Reproducible output         | `--seed`                                                                                     | `seed`                                                                                                  |
+| Integrations                | esbuild, rsbuild, Vite and Rollup plugins and an Astro integration in the package; `--watch` | webpack, Rollup, gulp and Grunt plugins as separate packages; esbuild and Vite plugins by third parties |
+| Implementation              | Rust on OXC, one native binary per platform, files in parallel                               | TypeScript on Node                                                                                      |
+| In the browser              | [estro.help](https://estro.help), the engine as WebAssembly, run locally                     | [obfuscator.io](https://obfuscator.io)                                                                  |
+| License                     | ISC                                                                                          | BSD-2-Clause                                                                                            |
+
 ## Documentation
 
+- [Text cloak and live injector](docs/CLOAK.md): per-request ciphertext,
+  framework components, Ctrl+E overlays and opt-in frontend build inputs.
 - [CLI reference](docs/CLI.md): every flag, examples, exit codes, the
   fail-closed rule.
 - [Node API](docs/NODE-API.md): `obfuscate()`, the esbuild, rsbuild, Vite and
@@ -95,6 +178,12 @@ To bring packages into the build as well, run `estrogen build dist` with a
 - [Rust API](docs/RUST-API.md): the `estrogen-core` public surface.
 - [Integration](docs/INTEGRATION.md): esbuild, rsbuild, Vite, Rollup, Astro, and
   a plain CLI step in `package.json`.
+- [Benchmarks](docs/BENCHMARKS.md): what the VM and the literal pool cost at
+  run time and load, per workload, and the harness in `bench/`.
+- [Project status](docs/PROJECT_STATUS.md): current validation and remaining
+  compatibility work.
+- [Proxy integration coverage](docs/PROXY_COVERAGE.md): per-site builds,
+  browser evidence, VM percentages and remaining gaps.
 - [Wiki](https://github.com/Fracital/estrogen/wiki): install, configuration,
   source maps, security and limits, contributing.
 
@@ -103,7 +192,7 @@ To bring packages into the build as well, run `estrogen build dist` with a
 <table>
 <tr><th></th><th>Site</th><th>Link</th><th>Repo</th></tr>
 <tr>
-<td align="center" valign="middle"><img src="docs/assets/brands/abstract.svg" alt="abstract v2" width="28"></td>
+<td align="center" valign="middle"><img src="docs/assets/brands/abstract.png" alt="abstract v2" width="28"></td>
 <td valign="middle">abstract v2</td>
 <td valign="middle"><a href="https://abstracteducation.loan">abstracteducation.loan</a></td>
 <td valign="middle"></td>

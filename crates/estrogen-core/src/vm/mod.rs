@@ -25,6 +25,7 @@ mod compress;
 mod layout;
 pub mod opcodes;
 mod program;
+pub mod stringified;
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -47,6 +48,8 @@ use crate::keys::FileKeys;
 use crate::options::Options;
 
 pub use compiler::Unsupported;
+use program::{ClassicGlobals, GLOBAL_READ, GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE};
+pub use stringified::StringifiedFunction;
 
 /// The VM runtime execution core, vendored from abulxt's shield runtime. This is
 /// the maintainable, Prettier-clean source; [`runtime_iife`] mangles and minifies
@@ -58,18 +61,23 @@ const RUNTIME_JS: &str = include_str!("runtime.js");
 /// it. Importing a name the helper uses would silently capture that binding.
 fn runtime_free_names() -> &'static HashSet<String> {
     static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, RUNTIME_JS, SourceType::mjs()).parse();
-        let built = SemanticBuilder::new().build(&parsed.program);
-        built
-            .semantic
-            .scoping()
-            .root_unresolved_references()
-            .keys()
-            .map(|name| name.as_str().to_string())
-            .collect()
-    })
+    NAMES.get_or_init(|| unresolved_names(RUNTIME_JS))
+}
+
+/// The free identifiers a JS source reads, the names it resolves outside
+/// itself. A classic script's global declaration that shares one of these
+/// names with the wrapper's helper code would be the binding the helper reads.
+fn unresolved_names(source: &str) -> HashSet<String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    let built = SemanticBuilder::new().build(&parsed.program);
+    built
+        .semantic
+        .scoping()
+        .root_unresolved_references()
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .collect()
 }
 
 /// Compile `source` to a VM program and return the JSON the runtime runs, or
@@ -99,7 +107,8 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
     }) {
         return None;
     }
-    match compiler::compile_program(&ret.program, seed, true) {
+    let found = stringified::scan(&ret.program, source, true);
+    match compiler::compile_program(&ret.program, seed, true, found.sources) {
         Ok(program) => Some(program.into_json_string()),
         Err(_) => None,
     }
@@ -112,7 +121,7 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
 /// uses a construct outside the subset (the caller then falls back), and `Err`
 /// only on an internal failure drawing the pool key.
 pub fn try_compile_chunk(source: &str, options: &Options) -> Result<Option<String>> {
-    compile_chunk(source, options, None)
+    Ok(compile_chunk(source, options, None, false)?.map(|(code, _)| code))
 }
 
 /// Like [`try_compile_chunk`], but an eligible ES-module chunk imports the VM
@@ -125,14 +134,39 @@ pub fn try_compile_chunk_shared(
     options: &Options,
     shared_import: Option<&str>,
 ) -> Result<Option<String>> {
-    compile_chunk(source, options, shared_import)
+    Ok(compile_chunk(source, options, shared_import, false)?.map(|(code, _)| code))
+}
+
+/// Compile a directory-walk script with an explicit verified ES module kind.
+/// The caller must only pass `known_module = true` for files served as module
+/// scripts or imported as ESM, never for classic scripts with global vars.
+pub fn try_compile_chunk_with_kind(
+    source: &str,
+    options: &Options,
+    shared_import: Option<&str>,
+    known_module: bool,
+) -> Result<Option<String>> {
+    Ok(compile_chunk(source, options, shared_import, known_module)?.map(|(code, _)| code))
+}
+
+/// Like [`try_compile_chunk_with_kind`], and also returns the functions the
+/// chunk turns into strings (see [`stringified`]), so the caller can warn that
+/// their source is kept, or that they read as `[native code]`.
+pub fn try_compile_chunk_reporting(
+    source: &str,
+    options: &Options,
+    shared_import: Option<&str>,
+    known_module: bool,
+) -> Result<Option<(String, Vec<StringifiedFunction>)>> {
+    compile_chunk(source, options, shared_import, known_module)
 }
 
 fn compile_chunk(
     source: &str,
     options: &Options,
     shared_import: Option<&str>,
-) -> Result<Option<String>> {
+    known_module: bool,
+) -> Result<Option<(String, Vec<StringifiedFunction>)>> {
     if crate::watermark::marked_js(source) {
         return Ok(None);
     }
@@ -158,20 +192,22 @@ fn compile_chunk(
         return Ok(None);
     };
     let seed = layout_seed(options, source);
-    let program = match compiler::compile_program(&ret.program, &seed, false) {
-        Ok(p) => p,
-        Err(reason) => {
-            #[cfg(not(target_arch = "wasm32"))]
-            if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
-                eprintln!(
-                    "estrogen VM fallback ({} bytes): {}",
-                    source.len(),
-                    reason.0
-                );
+    let found = stringified::scan(&ret.program, source, options.function_source);
+    let mut program =
+        match compiler::compile_program(&ret.program, &seed, known_module, found.sources) {
+            Ok(p) => p,
+            Err(_reason) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
+                    eprintln!(
+                        "estrogen VM fallback ({} bytes): {}",
+                        source.len(),
+                        _reason.0
+                    );
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
-    };
+        };
     let module = ModuleContext {
         needs_meta: program.uses_import_meta,
         needs_import: program.uses_dynamic_import,
@@ -179,13 +215,14 @@ fn compile_chunk(
         // A top-level await makes the main async, so the module evaluates to a
         // promise the wrapper must await before it is considered evaluated.
         main_is_async: program.functions[program.main_index].is_async,
+        classic: program.classic.take(),
     };
     // Which opcode handlers this chunk needs, computed before the program is
     // consumed into JSON, so the emitted runtime drops the handlers it never
     // dispatches.
     let used = program.used_opcode_names();
     let json = program.into_json_string();
-    Ok(Some(emit_chunk(
+    let code = emit_chunk(
         &json,
         source,
         options,
@@ -193,7 +230,8 @@ fn compile_chunk(
         &module,
         &used,
         shared_import,
-    )?))
+    )?;
+    Ok(code.map(|code| (code, found.functions)))
 }
 
 /// What the emitted wrapper must pass to the runtime beyond imported bindings:
@@ -203,6 +241,9 @@ struct ModuleContext {
     needs_import: bool,
     exports: Vec<String>,
     main_is_async: bool,
+    /// A classic script's global declarations and free-name accessors, which
+    /// the wrapper writes as a native shell around the VM call.
+    classic: Option<ClassicGlobals>,
 }
 
 #[derive(Default)]
@@ -286,7 +327,8 @@ impl NativeImports {
 
 /// Assemble the replacement chunk: the marker, the runtime, the encrypted
 /// program as an estrogen ChaCha20 pool of one entry, and the call that decodes
-/// and runs it.
+/// and runs it. `None` declines a classic script whose global declarations
+/// would shadow a name the wrapper's own code reads.
 fn emit_chunk(
     program_json: &str,
     source: &str,
@@ -295,7 +337,7 @@ fn emit_chunk(
     module: &ModuleContext,
     used_opcodes: &HashSet<&'static str>,
     shared_import: Option<&str>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let mut keys = FileKeys::new(options, source.as_bytes())?;
     // The short generated name the chunk binds the runtime to, drawn from the
     // same key material and in the same `$XXXX` shape as the pool decoder name
@@ -528,10 +570,158 @@ fn emit_chunk(
             format!("const {vm_name}={};", runtime_iife_pruned(used_opcodes)),
         ),
     };
-    Ok(format!(
+    if let Some(classic) = &module.classic {
+        return Ok(emit_classic_shell(
+            classic,
+            source,
+            &pool_name,
+            &vm_name,
+            &format!("{runtime_binding}{decoder}{decompress_prologue}{setup}"),
+            &program_arg,
+            &opts,
+        ));
+    }
+    Ok(Some(format!(
         "/* {MARKER} */{runtime_import}{imports}{runtime_binding}{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
         imports = imports.statements,
-    ))
+    )))
+}
+
+/// Write a classic script's chunk: a native shell that makes the engine run
+/// GlobalDeclarationInstantiation (ECMA-262 16.1.7) for the original
+/// declarations, around the helper code and the VM call.
+///
+/// - Each top-level `var` and function name is declared natively, `var a;`
+///   and a stub `function f(){}`, in source order. The engine performs the redeclaration checks
+///   before any of the script runs and creates the non-configurable global
+///   object properties; a `var` keeps an existing global's value. The VM main
+///   stores each real function over its stub before its first statement.
+/// - Every free name the VM reaches goes through an accessor written here at
+///   the top level, `()=>a`, `$=>a=$`, `()=>typeof a`, and a strict setter.
+///   It resolves through the real global environment: a global `let` from any
+///   script wins over a global object property, a TDZ read throws, a `const`
+///   rejects a write, and a sloppy write to an undeclared name creates a
+///   global, each natively.
+/// - Each top-level `let`, `const` or `class` binding is a native declaration,
+///   `let x=S();`, in the order the main initializes them. The VM runs in
+///   steps: `S()` runs the main up to the next binding and returns its value,
+///   and the last `S()` runs it to the end. A throw leaves every later binding
+///   in its TDZ for good, as it does natively.
+/// - The helper code runs inside an arrow function, so it declares no global.
+///   A script with no global lexical binding can run twice, as natively.
+///
+/// Returns `None` when a declared name is one the helper code reads (such as
+/// `JSON` or `Object`), since the declaration would replace what the helper
+/// runs with.
+fn emit_classic_shell(
+    classic: &ClassicGlobals,
+    source: &str,
+    pool_name: &str,
+    vm_name: &str,
+    helpers: &str,
+    program_arg: &str,
+    opts: &[String],
+) -> Option<String> {
+    let mut reserved = unresolved_names(helpers);
+    reserved.extend(runtime_free_names().iter().cloned());
+    reserved.insert("JSON".to_string());
+    let declared = classic
+        .var_scoped
+        .iter()
+        .chain(&classic.lexicals)
+        .map(|(name, _)| name);
+    for name in declared {
+        if reserved.contains(name) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
+                eprintln!(
+                    "estrogen VM fallback ({} bytes): classic global `{name}` shadows a wrapper name",
+                    source.len()
+                );
+            }
+            return None;
+        }
+    }
+    let fresh = |base: &str| {
+        let mut name = base.to_string();
+        while source.contains(&name) || name == pool_name {
+            name.push('_');
+        }
+        name
+    };
+    let env_name = fresh(&format!("{vm_name}_n"));
+    let step_name = fresh(&format!("{vm_name}_s"));
+    let param = fresh(&format!("{vm_name}_v"));
+    let mut out = format!("/* {MARKER} */");
+    if classic.strict {
+        out.push_str("\"use strict\";");
+    }
+    // The declarations in source order, since engines create the global
+    // properties in that order.
+    for (name, is_function) in &classic.var_scoped {
+        if *is_function {
+            out.push_str(&format!("function {name}(){{}}"));
+        } else {
+            out.push_str(&format!("var {name};"));
+        }
+    }
+    let mut env = format!("const {env_name}={{__proto__:null");
+    for (name, flags) in &classic.access {
+        // `__proto__` as a plain key would set the prototype; a computed key
+        // makes it an ordinary property.
+        let key = if name == "__proto__" {
+            "[\"__proto__\"]".to_string()
+        } else if is_plain_identifier_name(name) {
+            name.clone()
+        } else {
+            serde_json::to_string(name).expect("global name JSON")
+        };
+        let slot = |flag: u8, text: String| {
+            if flags & flag != 0 {
+                text
+            } else {
+                String::new()
+            }
+        };
+        let strict_setter = if classic.strict {
+            format!("{param}=>{name}={param}")
+        } else {
+            format!("function({param}){{\"use strict\";{name}={param}}}")
+        };
+        env.push_str(&format!(
+            ",{key}:[{},{},{},{}]",
+            slot(GLOBAL_READ, format!("()=>{name}")),
+            slot(GLOBAL_WRITE, format!("{param}=>{name}={param}")),
+            slot(GLOBAL_TYPEOF, format!("()=>typeof {name}")),
+            slot(GLOBAL_STRICT_WRITE, strict_setter),
+        ));
+    }
+    env.push_str("};");
+    let mut fields = vec![format!("env:{env_name}"), "self:this".to_string()];
+    fields.extend(opts.iter().cloned());
+    if !classic.lexicals.is_empty() {
+        fields.push("step:1".to_string());
+    }
+    // The helpers run inside an arrow function, so the runtime, the pool
+    // decoder and the accessor table add no global binding or property; the
+    // arrow keeps the script's `this`. Only the step function of a script with
+    // global lexical bindings is a top-level name, since each native
+    // declaration calls it.
+    let run = format!(
+        "(()=>{{{helpers}{env}return {vm_name}(JSON.parse({program_arg}),{{{}}})()}})()",
+        fields.join(",")
+    );
+    if classic.lexicals.is_empty() {
+        out.push_str(&format!("{run};"));
+    } else {
+        out.push_str(&format!("const {step_name}={run};"));
+        for (name, is_const) in &classic.lexicals {
+            let kind = if *is_const { "const" } else { "let" };
+            out.push_str(&format!("{kind} {name}={step_name}();"));
+        }
+        out.push_str(&format!("{step_name}();"));
+    }
+    Some(out)
 }
 
 /// The export name the shared runtime module provides and each importing chunk
@@ -539,13 +729,14 @@ fn emit_chunk(
 const SHARED_EXPORT: &str = "V";
 
 /// The file name of the shared runtime module, written at the dist root when
-/// `shared_runtime` is on. It is stable across a build so every chunk imports the
-/// same file. The runtime is the same public interpreter for every build, so the
-/// name need not be secret; it is a fixed hashed token that is unlikely to clash
-/// with a dist's own files.
+/// `shared_runtime` is on: the 64-bit FNV-1a hash of the module's bytes. Every
+/// chunk of a build imports the same file, and a release that changes the
+/// runtime changes the name, so a cache that keeps the file for good never
+/// serves an old runtime to new bytecode. The runtime is the same public
+/// interpreter for every build, so the name need not be secret.
 pub fn shared_runtime_filename() -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in b"estrogen-shared-runtime" {
+    for b in shared_runtime_module().as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }

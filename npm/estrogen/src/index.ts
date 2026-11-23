@@ -17,7 +17,15 @@
  * @packageDocumentation
  */
 export { obfuscate } from './obfuscate.js';
-export type { Options, PluginOptions } from './options.js';
+export type {
+	CloakInput,
+	LiveInjectorOptions,
+	Options,
+	PluginOptions,
+	VendorFileInfo,
+	VendorInput,
+	VendorRewrite,
+} from './options.js';
 export { normalizeDirs, buildArgs } from './options.js';
 export { EstrogenError } from './report.js';
 export type { Report } from './report.js';

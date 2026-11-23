@@ -1,0 +1,26 @@
+--- a/src/server/obfuscation-strings.ts
++++ b/src/server/obfuscation-strings.ts
+@@ -1,4 +1,5 @@
+-import { type EncryptionSession, encryptText } from "./crypto-utils.js";
++import { buildEncryptedStringMap as sharedStringMap } from "@sysce/estrogen/cloak/server";
++import { type EncryptionSession } from "./crypto-utils.js";
+ 
+ // Strings registered here ship ONLY as AES-CBC ciphertext in the app shell's
+ // __FRX_STRINGS__ map (the map itself is then ChaCha-encrypted again by the
+@@ -62,12 +63,8 @@
+ ];
+ 
+ export function buildEncryptedStringMap(session: EncryptionSession, extraStrings: string[] = []): Record<string, string> {
+-	const map: Record<string, string> = {};
+-	const allStrings = Array.from(new Set([...DEFAULT_OBFUSCATED_STRINGS, ...extraStrings]));
+-
+-	for (const str of allStrings) {
+-		map[str] = encryptText(str, session);
+-	}
+-
+-	return map;
++	return sharedStringMap(
++		{ key: session.clientKey, iv: session.iv, combinedKeyBase64: session.combinedKeyBase64 },
++		[...DEFAULT_OBFUSCATED_STRINGS, ...extraStrings],
++	);
+ }

@@ -19,7 +19,16 @@ const hashedOutput = {
 
 export default defineConfig({
 	output: 'static',
-	integrations: [estrogen({ binaryPath: estrogenBin })],
+		integrations: [
+			estrogen({
+				binaryPath: estrogenBin,
+				// Astro/Vite emits these as ESM, including the main chunk after
+				// Rollup removes its final import/export declarations. The scope
+				// hint is limited to these module-only assets; classic scripts
+				// outside _astro keep their native global bindings.
+				moduleGlobs: ['_astro/*.js'],
+			}),
+		],
 	vite: {
 		build: {
 			// Keep the standalone VM script as a file so estrogen can rewrite it.

@@ -121,8 +121,8 @@ impl ProxyEngine {
         })
     }
 
-    /// Whether a JS file at `path` takes the proxy path instead of full literal
-    /// encryption.
+    /// Whether a JS file at `path`, relative to the dist root, takes the proxy
+    /// path instead of full literal encryption.
     pub fn is_vendor(&self, path: &Path) -> bool {
         // Match against the forward-slash form so the globs are portable.
         let s = path.to_string_lossy().replace('\\', "/");

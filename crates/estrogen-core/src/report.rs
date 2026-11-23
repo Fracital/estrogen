@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::vm::StringifiedFunction;
 use crate::walk::{FileKind, SkipReason};
 
 /// What estrogen did with one file.
@@ -40,6 +41,10 @@ pub struct FileReport {
     pub kind: FileKind,
     /// What estrogen did with it.
     pub status: FileStatus,
+    /// The functions this VM chunk turns into strings: their source is kept
+    /// as their `toString` text, or, with `function_source` off, they read as
+    /// `[native code]`. Empty for any other file.
+    pub stringified: Vec<StringifiedFunction>,
 }
 
 impl FileReport {
@@ -49,6 +54,7 @@ impl FileReport {
             path: path.into(),
             kind,
             status: FileStatus::Obfuscated,
+            stringified: Vec::new(),
         }
     }
 
@@ -58,6 +64,7 @@ impl FileReport {
             path: path.into(),
             kind,
             status: FileStatus::Unchanged,
+            stringified: Vec::new(),
         }
     }
 
@@ -67,6 +74,7 @@ impl FileReport {
             path: path.into(),
             kind,
             status: FileStatus::Skipped(reason),
+            stringified: Vec::new(),
         }
     }
 
@@ -78,6 +86,7 @@ impl FileReport {
             path: path.into(),
             kind,
             status: FileStatus::Vendored { obfuscated },
+            stringified: Vec::new(),
         }
     }
 

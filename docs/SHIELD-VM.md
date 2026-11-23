@@ -71,7 +71,11 @@ does not emit yet. The keys are single characters and a default field is left
 out, to keep the encrypted payload small: `l`=layout, `k`=consts, `f`=functions,
 `m`=mainIndex (omitted when 0); a function is `c`=code, `n`=name, `a`=isAsync,
 `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy, each omitted when false,
-null, or 0. `s` marks a sloppy-mode function, whose plain call binds `this` to the
+null, or 0. An optional `e` map gives bytecode offsets of `GET_ITERATOR` and
+`GET_ASYNC_ITERATOR` to the constant-pool indices of their source labels. The
+runtime uses those labels only for native-style TypeError messages; an old
+program without `e` still loads. `s` marks a sloppy-mode function, whose plain
+call binds `this` to the
 global object; a module, a `"use strict"` function, and every class body are strict,
 so they omit `s`.
 The unused version tag is gone. The runtime defaults every omitted field, so a
@@ -351,7 +355,11 @@ falls back. The subset:
   `Reflect.construct` and binds the result as `this`, which starts uninitialized
   so using `this` before `super()` throws. `super.prop` and `super.method()` read
   and call through the prototype of the method's home object with `this` as the
-  receiver, and `new.target` loads from the frame. The class prototype stays
+  receiver, and `new.target` loads from the frame. `super.prop = v` compiles
+  to SUPER_BASE, which checks that `this` is bound before the right side runs,
+  then SUPER_SET, which reads the home object's prototype at the write (as V8
+  does) and sets the property with `this` as the receiver. A failed write
+  throws in strict code and is silent in sloppy code. The class prototype stays
   non-writable. A derived class's instance fields initialize right after
   `super()` binds `this`: the constructor frame carries the field initializers
   and `SUPER_CALL` runs them on the new receiver, and an implicit derived
@@ -458,10 +466,12 @@ falls back. The subset:
 
 Falls back (declines, so the literal and name passes run instead):
 
-- A decorated class and a
-  computed super member (`super[x]`). A computed method, field, getter, or setter
-  key compiles, each key expression evaluated in source order into the array
-  BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
+- A decorated class, a computed super member (`super[x]`), a compound or
+  destructuring write through `super` (`super.x += 1`, `super.x++`,
+  `[super.x] = a`), and any `super` in an object literal method, getter or
+  setter, which has no home object in the runtime yet. A computed method, field, getter, or setter
+  key compiles, each key expression evaluated and converted to a property key
+  (TO_PROPERTY_KEY) in source order into the array BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
   including a symbol key, whose `get <key>`/`set <key>` name renders a symbol as
   `[<description>]`. A computed object-literal getter or setter key compiles too.
   A numeric literal method or object-pattern key (`0() {}`, `{ 0: x }`) compiles
@@ -476,7 +486,8 @@ Falls back (declines, so the literal and name passes run instead):
   holds a handler across a suspension declines the same way a standalone async
   generator does; a sync generator method with a handler across a `yield`
   compiles. Native
-  static imports and reexports work, and a local `export const`, an
+  static imports and reexports work, and a local `export const` (including a
+  destructuring one, `export const { a, b } = o`), an
   `export { a as b }` list, `export default`, and a declaration-form
   `export function`/`export class` compile through the hybrid
   wrapper: the VM writes each binding's final value to the exports object, which
@@ -511,8 +522,187 @@ Falls back (declines, so the literal and name passes run instead):
   copied back, and the update runs in the canonical scope. The update itself runs
   in that canonical scope, not the per-iteration one, so a closure in the update
   would capture a different environment and declines instead.
-- Root `var` when the caller cannot prove ES module scope, `using`, a BigInt
-  operand of `++`/`--`, method object keys, tagged templates, and `yield`.
+- `using`, a BigInt operand of `++`/`--`, method object keys, tagged
+  templates, and `yield`.
+- In a classic script: a function declared inside a block outside any function
+  when the script is sloppy (Annex B.3.2.2 also binds it as a global `var`, which
+  the compiler does not model), and a global declaration whose name the wrapper's
+  own code reads, such as `JSON`, `Object`, `atob` or `Promise`. A chunk of
+  unknown kind that awaits at the top level runs as a module, so a top-level
+  declaration in it declines.
+
+## Function identity
+
+A VM closure is a native function that drives the interpreter. Its `name` and
+`length` match the source, a computed key names it through SET_FUNCTION_NAME, and
+an async, generator or async generator closure inherits from the realm's own
+AsyncFunction, GeneratorFunction or AsyncGeneratorFunction prototype, read once
+when the runtime starts. So `(async function(){}).constructor` is AsyncFunction,
+which bare-mux uses to build its transport loader, `instanceof` holds, and
+`Object.prototype.toString` gives the native tag.
+`crates/estrogen-core/tests/vm_function_kind_parity.rs` checks this in Node.
+
+Only a plain function and a class are constructors. A concise method, a getter
+or setter, and an async function are wrapped in a concise method of the
+runtime, so each has no `prototype` and `new` throws the engine's TypeError. A
+generator or async generator is not a constructor either, but has its own
+`prototype` (writable, not enumerable, not configurable) that inherits from the
+realm's `%GeneratorPrototype%` or `%AsyncGeneratorPrototype%`, and each
+generator object it returns inherits from that `prototype` as read at the call,
+or from the intrinsic when it is not an object. The generator object defines
+its `next`, `throw` and `return` rather than assigning them, so a frozen
+`%GeneratorPrototype%`, as under SES, does not break it. The test
+`function_kinds_construct_and_carry_prototypes_like_native` in
+`crates/estrogen-core/tests/vm_node.rs` checks every kind against Node.
+
+Its source text is the text of a built-in. The runtime keeps a WeakMap from
+each VM closure, class and method to `function name() { [native code] }`, built
+from the name the closure has when it is made, and replaces
+`Function.prototype.toString` with a method that answers from that map and
+passes every other function to the toString it replaced. The hook reports itself
+as `function toString() { [native code] }`, has no `prototype`, and throws the
+engine's own TypeError, with a `<anonymous>` frame, when `this` is not a
+function. `crates/estrogen-core/tests/vm_function_tostring.rs` checks this in
+Node.
+
+One table serves the whole tab. A runtime that starts calls its realm's
+toString, then each parent's, with a fixed probe argument; a hook from an
+earlier copy answers with its table, and the new copy registers its closures
+there and asks that copy to hook its realm. With no earlier copy, the runtime
+owns the table and hooks every same-origin realm it can reach, so each realm
+gets one hook however many VM chunks and frames the page has:
+
+- **Frames at insertion.** `appendChild`, `insertBefore`, `replaceChild`,
+  `append`, `prepend`, `before`, `after`, `replaceWith`, `replaceChildren`,
+  `insertAdjacentElement`, `insertAdjacentHTML`, the `innerHTML`, `outerHTML`
+  and `document.body` setters, `setHTMLUnsafe`, `setHTML`, `document.write`,
+  `writeln`, `open`, `execCommand` and `Range.insertNode` and
+  `surroundContents` walk the frame tree from `top` after the native runs, so
+  `window[0]` is hooked by the time the call returns. The walk indexes
+  cross-origin frames too, since one can hold a same-origin frame.
+- **Parser-inserted frames.** A MutationObserver on each document walks the
+  tree at the microtask checkpoint the parser runs before the next script.
+- **Navigated frames.** A capture `load` listener on each document walks the
+  tree when a frame, `srcdoc` or `<object>` finishes loading. A load event
+  stops at the document, so the listener is there, and a write or open adds it
+  again after `document.open` drops it. A realm keeps its global when Chrome
+  reuses an initial about:blank window for a same-origin page, but the document
+  is new, so each document gets its own observer and listener.
+- **Windows a getter hands out.** `contentWindow`, `contentDocument` and
+  `getSVGDocument` on iframe, frame, object and embed, `Document.defaultView`,
+  `MessageEvent.source`, `UIEvent.view`, `parent`, `opener`, `open` and
+  Document Picture-in-Picture hook the window they return. Popups and the
+  opener join the walk.
+- **Other tables.** A function from another realm whose toString is not this
+  one, such as a frame hooked by a separate copy, is passed to that realm's own
+  toString, one hop at most.
+
+Each wrapper takes the `name` (`get contentWindow`, `set innerHTML`), `length`
+and text of the member it replaces, has no `prototype`, and belongs to the
+member's realm, so a native reads as `[native code]` through any realm's
+toString and a member a page script replaced before the realm was hooked still
+reads as that script's function. When the wrapped call throws, the wrapper's two
+frames are cut from the stack wherever they sit above the caller's frames, so a
+native's error starts at the caller and a script getter's error keeps its own
+frames, as they would without the wrapper.
+
+A realm is keyed by its `Function.prototype`, read from the prototype of its
+unforgeable `top` getter, since a page can replace `window.Function`; UV does in
+every proxied frame. A cross-origin window, which has a null prototype here, is
+left alone. `npm run test:vm-tostring` checks 17 realm paths in Chrome against a
+native build: parser, `document.write`, `appendChild`, `append`, `innerHTML`,
+`insertAdjacentHTML`, `contentDocument`, `<object>`, `srcdoc`, navigated,
+nested, popup, a frame running its own chunk read from the page and the
+reverse, a UV-style frame that replaces `window.Function` and answers toString
+for its own wrappers, a host page with no chunk, and a page whose script
+replaced natives before the chunk loaded. It also compares 64 replaced natives
+and the stacks of errors they throw.
+
+Two reads stay open. `top` cannot be replaced, so the walk covers it instead.
+A same-origin frame that navigates to a page with no VM chunk gets a new realm
+that is hooked at its `load` event or the next insertion or getter, whichever
+comes first. Between its first script and that point, code that reaches it by
+index sees the engine's toString. A page with a chunk of its own joins at once.
+
+Stacks still show the VM itself. A function the VM runs appears in a stack as
+the interpreter's frames, not the source function's, so an error raised under VM
+code, including a wrapped native called from a VM-compiled proxy hook, lists
+those frames up to `Error.stackTraceLimit`. In abstract's STomp frame,
+`injectDocument.js` is a VM chunk, and the 10-frame limit fills with its
+interpreter frames before the page's callers, where the native build shows the
+callers.
+
+### Functions turned into strings
+
+Some code rebuilds a function from its text in another frame or worker, which
+`[native code]` cannot do. Fracital's Scramjet controller writes
+`getInjectScripts.toString()` and its codec's `encode.toString()` and
+`decode.toString()` into a `data:` script for each proxied frame, and abstract's
+`scramjet.all.js` and `scramjet.bundle.js` rebuild the codec with
+``Function(`return ${src}`)``. So before a
+chunk compiles, `crates/estrogen-core/src/vm/stringified.rs` scans it for
+functions it turns into strings, and with `function_source` on (the default)
+each one keeps its original source:
+
+1. A cheap pass collects the names and member keys the chunk stringifies and
+   the names and keys functions are bound to. When none of them meet, the scan
+   ends there and builds no scope analysis.
+2. Otherwise it builds OXC scope analysis and resolves each target: an
+   identifier to the binding it reads, `a.k` to property `k` of binding `a`,
+   `x.p.k` to property `k` of an object stored under key `p`, and a function
+   literal to itself. A key alone never matches, so `t.value.toString()` does
+   not keep every `value: function` in a bundle.
+3. It records each matched function's source span, keyed by the start of its
+   body, which is where the compiler meets the function.
+
+The compiler stores that text as the `t` field of the `FunctionDef`, inside the
+encrypted program, and the runtime registers it in the toString table in place
+of the `[native code]` text. `crates/estrogen-core/tests/vm_function_source.rs`
+runs every form natively and through the VM, requires byte-identical output, and
+rebuilds a Scramjet-style codec from the kept text in a fresh `node:vm` context.
+A function stringified only through a parameter is out of reach and stays
+`[native code]`; `--no-vm-glob` or `no_vm_globs` keeps such a file off the VM.
+
+The kept text is readable through `toString()`, so the CLI lists each function
+on stderr, and `function_source = false` (`--no-function-source`) turns the
+feature off. `function_source_warning = false`
+(`--no-function-source-warning`) hides the list. See [CLI.md](CLI.md).
+
+## Classic scripts
+
+A chunk with no `import`, `export` or `import.meta`, and no `--module-glob`
+match, is a classic script. Its top-level `var`, `function`, `let`, `const` and
+`class` declarations are page globals that other scripts read by name. The VM
+wrapper keeps them native, so the engine itself runs GlobalDeclarationInstantiation
+(ECMA-262 16.1.7) for them:
+
+- Each `var` and top-level function is repeated as `var a;` or a stub
+  `function f(){}`, in source order. The engine checks for redeclaration before
+  any of the script runs, creates the non-configurable global properties in that
+  order, and keeps the value of a `var` that already exists. The VM main stores
+  each real function over its stub before its first statement, so the function is
+  callable from the start of the script.
+- Every free name the VM reads or writes goes through an accessor written in the
+  wrapper's top-level code: `()=>a`, `$=>a=$`, `()=>typeof a`, and a strict
+  setter for strict code. The accessor resolves the name the way the source
+  would, so a global `let` from another script wins over a global object
+  property, a read in the TDZ throws, a write to a `const` throws, and a sloppy
+  write to an undeclared name creates a global. The cost is that each free name
+  the chunk uses is spelled in the wrapper.
+- Each `let`, `const` and `class` is a native declaration, `let x=S();`, in the
+  order the main initializes them. The main runs in steps: each `S()` runs it up
+  to the next binding and returns that binding's value, and a last `S()` runs the
+  rest. A throw leaves every later binding in its TDZ for good, as it does in the
+  source. A class body sees its own immutable inner binding.
+- The runtime, the pool decoder and the accessor table run inside an arrow
+  function, so the wrapper adds no global of its own except `S` in a script with
+  a global lexical binding. Top-level `this` is the script's `this`.
+
+`crates/estrogen-core/tests/vm_classic_global_parity.rs` runs sequences of
+scripts in one Node global, natively and as VM chunks (all VM, and two
+interleavings of VM and native), in both a `node:vm` context and the process's
+own global, and compares every thrown error, value, `typeof`, descriptor,
+`delete` result and the order of the new global properties.
 
 ## The proof
 
@@ -605,8 +795,10 @@ bulk of a small chunk: a one-line `export const a = 1 + 2;` compiles to about
 13.5 KB, almost all runtime. A directory of many VM chunks repeats it many times.
 
 `--shared-runtime` (the `shared_runtime` option, off by default) emits the full
-runtime once as a module at the dist root, under a stable hashed name, exporting
-the factory as `V`. Each eligible chunk drops its inline `const <vm> = <runtime>`
+runtime once as a module at the dist root, exporting the factory as `V`. Its
+name is the 64-bit FNV-1a hash of its bytes, so every chunk of a build imports
+one file, and a release that changes the runtime changes the name: a cache that
+keeps the file indefinitely never pairs an old runtime with new bytecode. Each eligible chunk drops its inline `const <vm> = <runtime>`
 and instead does `import { V as <vm> } from "<relative>/<hashed>.js"`. The module
 graph loads the shared file first, and the runtime reads each program's layout
 from its own `l` field, so one runtime runs chunks of every per-build layout.

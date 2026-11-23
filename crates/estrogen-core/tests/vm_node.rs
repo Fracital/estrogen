@@ -11,7 +11,9 @@ use std::io::Write;
 use std::process::Command;
 
 use estrogen_core::options::Options;
-use estrogen_core::vm::{compile_module_json, runtime_iife, try_compile_chunk};
+use estrogen_core::vm::{
+    compile_module_json, runtime_iife, try_compile_chunk, try_compile_chunk_with_kind,
+};
 
 /// Whether `node` can be run. Prints a SKIP line and returns false when not.
 fn node_available(test: &str) -> bool {
@@ -324,6 +326,12 @@ const CLASSES: &[&str] = &[
     "class C { #x = 1; static read(o) { return o.#x; } } let e = ''; try { C.read({}); } catch (err) { e = err.constructor.name; } e",
     // `#x in obj` is a brand check
     "class C { #x = 1; static has(o) { return #x in o; } } [C.has(new C()), C.has({})]",
+    // Private optional chaining short-circuits on nullish receivers only,
+    // still brand-checks non-nullish values, and keeps the method receiver.
+    "class C { #x = 7; static read(o) { return o?.#x; } } [C.read(null), C.read(undefined), C.read(new C())]",
+    "class C { #x = 7; static read(o) { return o?.#x; } } let e = ''; try { C.read({}); } catch (err) { e = err.name; } e",
+    "class C { #x = { n: 4 }; static read(o) { return o?.#x.n; } } [C.read(null), C.read(new C())]",
+    "class C { #n = 8; #fn() { return this.#n + 1; } static call(o) { return o?.#fn(); } } [C.call(null), C.call(new C())]",
     // a private field holding a function keeps `this` when called
     "class C { #f = function () { return this.#v; }; #v = 9; run() { return this.#f(); } } new C().run()",
     // a derived class declares its own private field
@@ -827,6 +835,48 @@ const ASYNC_CASES: &[&str] = &[
     "(async () => { let i = 0; const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { log.push('n'); const v = i + 1; i++; return Promise.resolve({ value: v, done: false }); }, return() { log.push('r'); return Promise.resolve({ value: 0, done: true }); } }; const run = async () => { for await (const x of it) { log.push('b' + x); if (x === 1) return 'early'; } return 'done'; }; const out = await run(); return [out, log]; })()",
     // a body throw closes the iterator and propagates; a close that also throws is swallowed
     "(async () => { let i = 0; const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { log.push('n'); const v = i + 1; i++; return Promise.resolve({ value: v, done: false }); }, return() { log.push('r'); throw new Error('closeErr'); } }; try { for await (const x of it) { log.push('b' + x); throw new Error('bodyErr'); } } catch (e) { log.push('c:' + e.message); } return log; })()",
+    // Async generators retain try/catch/finally handlers across both yields and
+    // awaits. A consumer return must run the pending finally before settling.
+    "const log = []; async function* g() { try { yield 1; await Promise.resolve(2); yield 3; } finally { await Promise.resolve(); log.push('finally'); } } const it = g(); (async () => { const first = await it.next(); const last = await it.return(9); return [first, last, log]; })()",
+    // A finally can itself yield before completing the pending return record.
+    "async function* g() { try { yield 1; } finally { yield 2; } } const it = g(); (async () => { const first = await it.next(); const middle = await it.return(7); const last = await it.next(); return [first, middle, last]; })()",
+    // throw into a suspended yield is delivered to the pending catch.
+    "async function* g() { try { yield 1; } catch (e) { yield e.message; } } const it = g(); (async () => { const first = await it.next(); const second = await it.throw(new Error('caught')); const last = await it.next(); return [first, second, last]; })()",
+    // A rejected await inside the handler routes into its catch and finally.
+    "async function* g() { try { yield await Promise.reject(new Error('bad')); } catch(e) { yield e.message; } finally { yield 'done'; } } const it = g(); (async () => [await it.next(), await it.next(), await it.next()])()",
+    // A synchronous for-of iterator in an async generator closes on a consumer
+    // return even after an await while its iterator handler is active.
+    "const log = []; const source = { [Symbol.iterator]() { let i = 0; return { next() { return { value: ++i, done: false }; }, return() { log.push('closed'); return { done: true }; } }; } }; async function* g() { for (const x of source) { yield await Promise.resolve(x); } } const it = g(); (async () => [await it.next(), await it.return(6), log])()",
+    // Early consumer throw still closes an active sync iterator.
+    "const log = []; const source = { [Symbol.iterator]() { return { next() { return { value: 3, done: false }; }, return() { log.push('closed'); return { done: true }; } }; } }; async function* g() { for (const x of source) { yield x; } } const it = g(); (async () => { await it.next(); try { await it.throw(new Error('stop')); } catch(e) { log.push(e.message); } return log; })()",
+    // The yield protocol awaits a promise value before exposing the iterator
+    // result. Rejection at yield is catchable inside the async generator.
+    "async function* g() { yield Promise.resolve(7); } (async () => await g().next())()",
+    "async function* g() { try { yield Promise.reject(new Error('bad yield')); } catch(e) { yield e.message; } } const it = g(); (async () => [await it.next(), await it.next()])()",
+    "async function* g() { return Promise.resolve(8); } (async () => await g().next())()",
+    "async function* g() { yield 1; } const it = g(); (async () => { await it.next(); return await it.return(Promise.resolve(9)); })()",
+    // Async yield* uses native AsyncFromSyncIterator or async delegation, and
+    // forwards next/throw/return across a suspended delegated iterator.
+    "async function* g() { const x = yield* [Promise.resolve(1), 2]; return x; } const it = g(); (async () => [await it.next(), await it.next(), await it.next()])()",
+    "async function* inner() { yield 3; yield Promise.resolve(4); return 5; } async function* outer() { const x = yield* inner(); return x + 1; } const it = outer(); (async () => [await it.next(), await it.next(), await it.next()])()",
+    "async function* inner() { const x = yield 1; return x + 3; } async function* outer() { return yield* inner(); } const it = outer(); (async () => [await it.next(), await it.next(7)])()",
+    "async function* inner() { try { yield 1; } catch (e) { yield 'caught ' + e.message; } } async function* outer() { yield* inner(); } const it = outer(); (async () => [await it.next(), await it.throw(new Error('oops')), await it.next()])()",
+    "const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { return Promise.resolve({value: 1, done:false}); }, return(v) { log.push('return ' + v); return Promise.resolve({value:'finished',done:true}); } }; async function* outer() { try { yield* it; } finally { log.push('finally'); } } const g=outer(); (async () => [await g.next(), await g.return(9), log])()",
+    "const log = []; let i = 0; const it = { [Symbol.asyncIterator]() { return this; }, next() { return Promise.resolve({value:++i,done:i>2}); }, return() { log.push('returned'); return Promise.resolve({value:'not done',done:false}); } }; async function* outer() { return yield* it; } const g=outer(); (async () => [await g.next(), await g.return(9), await g.next(), await g.next(), log])()",
+    "const log = []; const it = { [Symbol.asyncIterator]() { return this; }, next() { return Promise.resolve({value:1,done:false}); }, return() { log.push('closed'); return Promise.resolve({done:true}); } }; async function* outer() { try { yield* it; } catch(e) { yield e.name; } } const g=outer(); (async () => [await g.next(), await g.throw(new Error('oops')), await g.next(), log])()",
+    // Async generators can suspend while their for-await close/finally handler
+    // is live. A consumer return must await asynchronous IteratorClose.
+    "async function* g() { for await (const x of [1, 2, 3]) yield x; } const it = g(); (async () => [await it.next(), await it.next(), await it.return(8)])()",
+    "const log = []; const source = { [Symbol.asyncIterator]() { let i = 0; return { next() { return Promise.resolve({ value: ++i, done: false }); }, async return() { await Promise.resolve(); log.push('close'); return { done: true }; } }; } }; async function* g() { for await (const x of source) { yield x; } } const it = g(); (async () => [await it.next(), await it.return(5), log])()",
+    "const log = []; const source = { [Symbol.asyncIterator]() { return { next() { return Promise.resolve({ value: 1, done: false }); }, async return() { await Promise.resolve(); log.push('close'); return { done: true }; } }; } }; async function* g() { for await (const x of source) { yield x; } } const it = g(); (async () => { await it.next(); try { await it.throw(new Error('bad')); } catch(e) { log.push(e.message); } return log; })()",
+    // for-await binding and assignment head parity, including destructuring,
+    // default values, and member targets whose receiver runs once per value.
+    "(async () => { const out = []; for await (const [a, b] of [[1, 2], [3, 4]]) out.push(a + b); return out; })()",
+    "(async () => { const out = []; for await (let { x, y = 9 } of [{ x: 1 }, { x: 2, y: 3 }]) out.push([x, y]); return out; })()",
+    "(async () => { const out = []; for await (var [a, b] of [[1, 2], [3, 4]]) out.push(a * b); return [out, a, b]; })()",
+    "(async () => { let a = 0, b = 0; for await ([a, b] of [[1, 2], [3, 4]]) {} return [a, b]; })()",
+    "(async () => { const out = []; let calls = 0; const receiver = () => { calls++; return out; }; for await (receiver()[0] of [3, 4]) {} return [out[0], calls]; })()",
+    "(async () => { let a = 0, rest; for await ({ n: a, ...rest } of [{ n: 1, q: 2 }, { n: 3, r: 4 }]) {} return [a, rest]; })()",
 ];
 
 #[test]
@@ -885,54 +935,35 @@ fn vm_async_matches_native_eval() {
 /// falls back to the literal-pool and name passes instead of miscompiling.
 #[test]
 fn unsupported_constructs_decline() {
+    assert!(
+        compile_module_json("var z = 1; z", "seed").is_some(),
+        "a known-module var binding should VM-compile without exposing a page global"
+    );
     let unsupported = [
-        "var z = 1; z",
+        // A top-level var in a known module is no longer unsupported. The
+        // separate classic-script test below verifies that the public
+        // try_compile_chunk API still declines that global-binding form.
         "import x from './y.js'; x",
-        // an async generator method still declines when it would hold a handler
-        // across a suspension (its async return/throw close is not ported); a sync
-        // generator method with a try or for-of now compiles.
-        "class C { async *g() { try { await 1; } finally {} } }",
-        "class C { async *g() { for (const x of [1]) yield x; } }",
         // an anonymous class under a computed key, or as a default value, names
         // itself after the key/binding at run time; this path cannot name it, so
         // an observed name still declines rather than ship the empty string
         "const k = 'C'; const object = { [k]: class {} }; object.C.name",
         "function f(C = class {}) { return C.name; } f()",
-        // an async generator declines when its own frame would hold a handler
-        // across a suspension (try, for-of, for-in); a sync generator with these
-        // now compiles, since its consumer return/throw runs the finally and
-        // closes the iterator through the handler unwind
-        "async function* g() { try { yield 1; } finally {} }",
-        // an await inside a generator's try or for-of body is a suspension while
-        // the handler is live too, so it declines the same as a yield does
-        "async function* g() { try { await 1; } finally {} }",
-        "async function* g() { for (const x of [1]) { await x; } }",
-        // yield* in an async generator still declines; a for-await in an async
-        // generator declines (it holds a handler across the await), while a plain
-        // async function's for-await compiles (see the for-await parity test).
-        "async function* g() { yield* [1, 2]; }",
-        "async function* g() { for await (const x of []) { yield x; } }",
         "const o = { value: 7, get: function () { return this.value; } }; (o?.get)()",
         "function f() { const x = 7; return eval('x'); } f()",
         // a break or continue inside a finally that escapes it would abandon the
         // pending completion record, which is not ported, so it declines.
         "for (;;) { try { x(); } finally { continue; } }",
-        // a labeled jump that crosses a catch (not a finally) is not routed
-        "outer: for (;;) { try { break outer; } catch (e) {} }",
         // an unlabeled break/continue out of a for-of across a try now compiles
         // (the trampoline closes or keeps the iterator); a labeled jump whose
         // target is the for-of is not routed through it yet, so it declines.
         "outer: for (const x of [1, 2]) { try { if (x === 1) break outer; } finally {} }",
-        "try { throw { x: 1 }; } catch ({ x }) {}",
         // a closure in the update runs in the canonical scope, not the
         // per-iteration one, so the capturing update still declines
         "const fns = []; for (let i = 0; i < 3; i = (() => i + 1)()) { fns.push(() => i); } fns[0]()",
         // a function declaration in a switch case has Annex B hoisting the VM does
         // not model, so it declines even though lexical case bindings compile
         "switch (1) { case 1: function g() { return 1; } g(); }",
-        // a labeled break that would close more than one for-of iterator at once
-        // declines, matching the conservative multi-iterator unwinding stance.
-        "L: for (const x of [1, 2]) { for (const y of [3, 4]) { break L; } }",
     ];
     for src in unsupported {
         assert!(
@@ -943,67 +974,112 @@ fn unsupported_constructs_decline() {
 }
 
 /// A classic script's top-level declarations are page globals: another script
-/// tag on the page reads them. The VM wrapper would scope them to itself and the
-/// global would vanish, so a chunk with no module syntax and any top-level
-/// declaration must decline and take the literal fallback, which keeps the
-/// bindings. A classic chunk that declares nothing at the top level still
-/// compiles. This is the vibeOS 2048/Breakout regression: `tile.js` defines
-/// `Tile`, `application.js` reads it.
+/// tag on the page reads them. This is the vibeOS 2048/Breakout regression:
+/// `tile.js` defines `Tile`, `application.js` reads it. The VM wrapper declares
+/// each one natively, so every form compiles and the bindings stay globals.
+/// tests/vm_classic_global_parity.rs compares the full semantics to native.
 #[test]
-fn classic_script_top_level_declarations_decline_and_keep_globals() {
+fn classic_script_top_level_declarations_compile_and_keep_globals() {
     let opts = Options {
         seed: Some(b"vm-classic-globals".to_vec()),
         ..Options::default()
     };
-    // Every kind of top-level declaration in a classic script declines.
-    for source in [
-        "function Tile() { this.x = 1 }",
+    let sources = [
+        "function Tile(n) { this.n = n }",
         "class Grid {}",
         "var VERSION = 2;",
         "let counter = 0;",
         "const LABEL = 'x';",
-        "function Tile() { this.x = 1 } var VERSION = 2;",
-    ] {
-        assert!(
-            try_compile_chunk(source, &opts)
-                .expect("classic fallback")
-                .is_none(),
-            "expected a classic top-level declaration to decline: {source}"
-        );
-    }
-    // A classic chunk that binds nothing at the top level still VM-compiles: an
-    // assignment to a global with no declaration of its own.
-    for source in [
         "window.foo = function () { return 1 };",
-        "globalThis.counter = (globalThis.counter || 0) + 1;",
-    ] {
+        "globalThis.counter2 = (globalThis.counter2 || 0) + 1;",
+    ];
+    let mut outputs = Vec::new();
+    for source in sources {
         let output = try_compile_chunk(source, &opts)
-            .expect("expression chunk")
-            .unwrap_or_else(|| panic!("VM declined an expression-only classic chunk: {source}"));
+            .expect("classic compile")
+            .unwrap_or_else(|| panic!("VM declined a classic chunk: {source}"));
         assert!(output.contains("JSON.parse("), "not bytecode: {source}");
+        outputs.push(output);
     }
 
-    if !node_available("classic_script_top_level_declarations_decline_and_keep_globals") {
+    if !node_available("classic_script_top_level_declarations_compile_and_keep_globals") {
         return;
     }
-    // The literal fallback keeps the bindings: run as a classic script, the
-    // obfuscated output still has a usable `Tile` and `VERSION`.
-    let source = "function Tile(n) { this.n = n } var VERSION = 2;";
-    let obf = estrogen_core::obfuscate_js(source, &opts)
-        .expect("obfuscate")
-        .code;
-    assert!(
-        !obf.contains("JSON.parse("),
-        "should have fallen back: {obf}"
+    // Run every chunk as a classic script in one global, in order, then read
+    // the bindings from a later native script, as application.js would.
+    let observe = "JSON.stringify([typeof Tile, new Tile(5).n, typeof Grid, VERSION, counter, LABEL, foo(), counter2, Object.hasOwn(globalThis, 'Tile'), Object.hasOwn(globalThis, 'Grid')])";
+    let run = |scripts: Vec<String>, tag: &str| {
+        let harness = format!(
+            "const vm = require('node:vm');globalThis.window = globalThis;for (const s of {}) vm.runInThisContext(s);console.log(vm.runInThisContext({}));",
+            serde_json::to_string(&scripts).unwrap(),
+            serde_json::to_string(observe).unwrap()
+        );
+        let (ok, stdout, stderr) = run_node_classic(&harness, tag);
+        assert!(ok, "classic scripts failed: {stderr}");
+        stdout
+    };
+    let native = run(
+        sources.iter().map(|s| s.to_string()).collect(),
+        "classic-native",
     );
-    let check = format!("{obf}\nconsole.log(typeof Tile, VERSION, new Tile(5).n);");
-    let (ok, stdout, stderr) = run_node_classic(&check, "classic-globals");
-    assert!(ok, "classic script failed: {stderr}");
+    let vm = run(outputs, "classic-vm");
     assert_eq!(
-        stdout.trim(),
-        "function 2 5",
-        "the fallback dropped a classic top-level binding: {stdout}"
+        native.trim(),
+        r#"["function",5,"function",2,0,"x",1,1,true,false]"#
     );
+    assert_eq!(vm, native, "a classic top-level binding changed");
+}
+
+/// A bundler can emit an ES module without import/export tokens, such as a
+/// Vite entry with module-local `var`. Only the caller's explicit module-kind
+/// hint compiles it as a module; without it the chunk compiles as a classic
+/// script whose top-level names stay page globals.
+#[test]
+fn explicit_module_kind_keeps_top_level_vars_local_and_strict() {
+    let opts = Options {
+        seed: Some(b"module-hint".to_vec()),
+        ..Options::default()
+    };
+    let source = "var privateValue = 7; function read() { return privateValue; } globalThis.__hint = [read(), typeof globalThis.privateValue, (function(){ return this; })() === undefined];";
+    // Without the hint the source is a classic script: `privateValue` and
+    // `read` are page globals and a plain call's `this` is the global object,
+    // exactly what the classic VM wrapper keeps.
+    let classic = try_compile_chunk(source, &opts)
+        .expect("classic probe")
+        .expect("VM declined a classic var chunk");
+    assert!(
+        classic.contains("var privateValue;"),
+        "lost the classic global"
+    );
+    if node_available("explicit_module_kind_keeps_top_level_vars_local_and_strict") {
+        let observe = |code: &str, tag: &str| {
+            let harness = format!(
+                "require('node:vm').runInThisContext({});console.log(JSON.stringify(globalThis.__hint));",
+                serde_json::to_string(code).unwrap()
+            );
+            let (ok, stdout, stderr) = run_node_classic(&harness, tag);
+            assert!(ok, "classic run failed: {stderr}");
+            stdout
+        };
+        let native = observe(source, "hint-classic-native");
+        assert_eq!(native.trim(), r#"[7,"number",false]"#);
+        assert_eq!(observe(&classic, "hint-classic-vm"), native);
+    }
+    let output = try_compile_chunk_with_kind(source, &opts, None, true)
+        .expect("explicit module compile")
+        .expect("VM unexpectedly declined an explicitly known ESM chunk");
+    assert!(output.contains("JSON.parse("), "not bytecode");
+    if !node_available("explicit_module_kind_keeps_top_level_vars_local_and_strict") {
+        return;
+    }
+    let observe = "\nconsole.log(JSON.stringify(globalThis.__hint));";
+    let (native_ok, native_out, native_err) =
+        run_node(&format!("{source}{observe}"), "hint-native");
+    assert!(native_ok, "native module failed: {native_err}");
+    let (compiled_ok, compiled_out, compiled_err) =
+        run_node(&format!("{output}{observe}"), "hint-vm");
+    assert!(compiled_ok, "compiled module failed: {compiled_err}");
+    assert_eq!(compiled_out, native_out);
 }
 
 #[test]
@@ -1121,6 +1197,38 @@ fn a_nullish_assignment_as_a_call_argument_matches_native() {
 }
 
 #[test]
+fn an_exported_destructuring_const_matches_native() {
+    // scramjet's ExternalStubPlugin output: `export const { A, B } = global`.
+    // Every leaf is an export, including renamed, nested, defaulted and rest
+    // leaves, and a later declarator sees the earlier ones.
+    let src = "globalThis.__ext = { A: 1, B: 'b', C: { D: [4, 5] }, F: 6, G: 7 };\nconst __external = globalThis.__ext;\nexport const { A, B, C: { D: [d0, ...dRest] }, E = 'dflt', ...others } = __external, sum = A + d0;\n";
+    let opts = Options {
+        seed: Some(b"vm-export-destructure".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a module: {src}"));
+    assert!(out.contains("JSON.parse("), "not bytecode: {src}");
+
+    if !node_available("an_exported_destructuring_const_matches_native") {
+        return;
+    }
+    let observe = "[m.A, m.B, m.d0, m.dRest, m.E, m.others, m.sum, Object.keys(m).sort()]";
+    let native = import_namespace(src, observe, "export-destructure-native");
+    let vm = import_namespace(&out, observe, "export-destructure-vm");
+    assert_eq!(
+        native.0, vm.0,
+        "an exported destructuring const ran differently\n{}",
+        vm.1
+    );
+    assert_eq!(
+        native.0.trim(),
+        r#"[1,"b",4,[5],"dflt",{"F":6,"G":7},5,["A","B","E","d0","dRest","others","sum"]]"#
+    );
+}
+
+#[test]
 fn every_logical_assignment_form_as_an_operand_matches_native() {
     // `??=`, `||=`, and `&&=` each as a call argument, on the assign path and the
     // short-circuit (keep) path, inside `new`, nested in another call, and on a
@@ -1216,22 +1324,23 @@ fn a_reexport_whose_public_name_equals_an_import_local_does_not_redeclare() {
 }
 
 #[test]
-fn class_chunks_require_known_module_scope() {
+fn class_chunks_compile_as_classic_or_known_module() {
     let opts = Options {
         seed: Some(b"vm-class-module".to_vec()),
         ..Options::default()
     };
-    // A plain .js file can be a classic script. Its root class binding must
-    // remain available to later script tags, which the VM cannot model yet.
+    // A plain .js file can be a classic script. Its root class binding is a
+    // global lexical binding later script tags read; the classic wrapper
+    // declares it natively (tests/vm_classic_global_parity.rs proves it).
     for source in ["class Plain {}", "const Plain = class {};"] {
         assert!(
             try_compile_chunk(source, &opts)
-                .expect("class fallback")
-                .is_none(),
-            "source kind is unknown: {source}"
+                .expect("classic class compile")
+                .is_some_and(|out| out.contains("JSON.parse(")),
+            "VM declined a classic class chunk: {source}"
         );
     }
-    if !node_available("class_chunks_require_known_module_scope") {
+    if !node_available("class_chunks_compile_as_classic_or_known_module") {
         return;
     }
     // A real import proves ESM scope. The original module and its VM version
@@ -1558,6 +1667,16 @@ fn vm_labeled_jump_across_finally_matches_native() {
         // a finally with a normal completion in between still runs its own finally
         // on the way out, and the labeled break skips the rest.
         "const log = []; top: for (let i = 0; i < 3; i++) { try { for (let k = 0; k < 2; k++) { try { if (i === 1) break top; } finally { log.push('k' + i + k); } } } finally { log.push('t' + i); } } globalThis.__r = log;",
+        // A bare catch has a handler but no finally: the labeled jump discards
+        // the catch and never runs its body, then the outer loop exits.
+        "const log = []; outer: for (let i = 0; i < 4; i++) { try { log.push(i); if (i === 2) break outer; } catch (e) { log.push('caught'); } } globalThis.__r = log;",
+        // Continue across two nested catches must drop both handlers before
+        // the next iteration, even when scopes close on the way out.
+        "const log = []; outer: for (let i = 0; i < 3; i++) { try { try { if (i === 1) continue outer; log.push('body' + i); } catch (e) { log.push('inner'); } } catch (e) { log.push('outer'); } log.push('end' + i); } globalThis.__r = log;",
+        // A catch inside a for-of must be discarded before closing the target
+        // iterator on break; a continue keeps the iterator advancing.
+        "const log = []; outer: for (const x of [1, 2, 3]) { try { if (x === 2) break outer; log.push(x); } catch (e) { log.push('caught'); } } globalThis.__r = log;",
+        "const log = []; outer: for (const x of [1, 2, 3]) { try { if (x === 2) continue outer; log.push(x); } catch (e) { log.push('caught'); } } globalThis.__r = log;",
     ];
     for (i, source) in cases.iter().enumerate() {
         let full = format!("import 'data:text/javascript,';\n{source}");
@@ -1842,7 +1961,9 @@ fn static_imports_use_native_linking_and_vm_bytecode() {
         "import { value as imported } from 'data:text/javascript,export const value=17'; globalThis.counter = imported; counter = 23; globalThis.__result = [counter, globalThis.counter]",
         "import { value } from 'data:text/javascript,export const value=7'; var local = value; if (false) { var missing = 9; } globalThis.__result = [local, missing, Object.hasOwn(globalThis, 'local')]",
         "import { value } from 'data:text/javascript,export const value=7'; for (var i = 0; i < value; i++) {} globalThis.__result = [i, Object.hasOwn(globalThis, 'i')]",
-        "import 'data:text/javascript,Object.defineProperty(globalThis,\"testValue\",{configurable:true,get:function(){return this===globalThis?11:22},set:function(v){globalThis.testSetter=this===globalThis?v:v+10}})'; globalThis.__result = testValue; testValue = 13; globalThis.__result = [globalThis.__result, globalThis.testSetter]",
+        // `?` is the query delimiter in a data: URL. Encode the ternary
+        // operators so Node 20 and newer all execute the same source payload.
+        "import 'data:text/javascript,Object.defineProperty(globalThis,\"testValue\",{configurable:true,get:function(){return this===globalThis%3F11:22},set:function(v){globalThis.testSetter=this===globalThis%3Fv:v+10}})'; globalThis.__result = testValue; testValue = 13; globalThis.__result = [globalThis.__result, globalThis.testSetter]",
     ];
     for (i, source) in examples.iter().enumerate() {
         let output = try_compile_chunk(
@@ -2266,6 +2387,19 @@ fn shared_runtime_chunks_import_one_runtime_and_run() {
 
     let shared = estrogen_core::vm::shared_runtime_filename();
     assert!(dir.join(&shared).is_file(), "shared runtime file missing");
+    // The name is the FNV-1a hash of the file's bytes, so a runtime change
+    // renames it and a long-lived cache cannot serve the old one.
+    let written = std::fs::read(dir.join(&shared)).expect("read shared runtime");
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &written {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(
+        shared,
+        format!("{h:016x}.js"),
+        "name is not the content hash"
+    );
 
     let a = std::fs::read_to_string(dir.join("a.js")).expect("read a");
     let b = std::fs::read_to_string(dir.join("sub").join("b.js")).expect("read b");
@@ -2310,4 +2444,387 @@ fn shared_runtime_chunks_import_one_runtime_and_run() {
     }
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn object_literal_properties_define_and_never_assign() {
+    // OBJ_SET takes a plain assignment when the literal still inherits from
+    // Object.prototype and nothing on that chain has the key. Every case where
+    // assignment would differ from CreateDataProperty must take the define:
+    // an inherited setter, a getter earlier in the same literal, a custom or
+    // null prototype, a proxy prototype whose traps would observe, a computed
+    // or symbol key, and a frozen Object.prototype.
+    let src = r#"
+const log = [];
+const desc = (o, k) => {
+	const d = Object.getOwnPropertyDescriptor(o, k);
+	return d ? [typeof d.get, d.value, d.writable, d.enumerable, d.configurable] : null;
+};
+Object.defineProperty(Object.prototype, 'trap', {
+	set(v) { log.push('proto setter ' + v); },
+	get() { return 'inherited'; },
+	configurable: true,
+});
+const a = { trap: 1 };
+const b = { get dup() { return 'getter'; }, dup: 2 };
+const c = { x: 1, x: 2, y: 3 };
+const proto = { set z(v) { log.push('custom setter ' + v); } };
+const d = { __proto__: proto, z: 4 };
+const traps = new Proxy({}, {
+	has(t, k) { log.push('has ' + String(k)); return Reflect.has(t, k); },
+	set(t, k, v, r) { log.push('set ' + String(k)); return Reflect.set(t, k, v, r); },
+});
+const e = { __proto__: traps, p: 5 };
+const f = { __proto__: null, n: 6 };
+const key = 'trap';
+const sym = Symbol('s');
+const g = { [key]: 7, [sym]: 8, ['comp' + 'uted']: 9 };
+const h = { b: 1, 2: 1, a: 1, 1: 1 };
+Object.freeze(Object.prototype);
+const i = { toString: 10, fresh: 11 };
+console.log(JSON.stringify([
+	log,
+	desc(a, 'trap'), desc(b, 'dup'), Object.keys(c), c.x, desc(d, 'z'),
+	Object.getPrototypeOf(d) === proto, desc(e, 'p'), desc(f, 'n'),
+	Object.getPrototypeOf(f), desc(g, 'trap'), g[sym], desc(g, 'computed'),
+	Object.keys(h), desc(i, 'toString'), desc(i, 'fresh'),
+]));
+"#;
+    let opts = Options {
+        seed: Some(b"vm-object-literal-define".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined an object literal chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("object_literal_properties_define_and_never_assign") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "object-literal-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "object-literal-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "object literal properties differ"
+    );
+    assert!(native.starts_with("[[],"), "a setter or trap ran: {native}");
+}
+
+#[test]
+fn closure_length_and_name_match_native() {
+    // A closure defines `length` only when it has counted parameters; the
+    // rest-parameter wrapper already reports 0.
+    let src = r#"
+function none() {}
+function two(a, b) {}
+function dflt(a, b = 1, c) {}
+function rest(a, ...r) {}
+const arrow = (x, y, z) => x;
+const anon = [function () {}, () => {}];
+const obj = { m(a) {}, get g() { return 1; } };
+class K { constructor(a, b) {} s(q) {} }
+const fns = [none, two, dflt, rest, arrow, anon[0], anon[1], obj.m, K, K.prototype.s];
+console.log(JSON.stringify(fns.map((f) => [
+	f.name, f.length, Object.getOwnPropertyNames(f),
+	Object.getOwnPropertyDescriptor(f, 'length'),
+])));
+"#;
+    let opts = Options {
+        seed: Some(b"vm-closure-length".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a closure chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("closure_length_and_name_match_native") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "closure-length-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "closure-length-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "closure length or name differs"
+    );
+}
+
+#[test]
+fn function_kinds_construct_and_carry_prototypes_like_native() {
+    // Only a plain function or class is a constructor with its own prototype.
+    // A method, accessor or async function has neither; a generator is not a
+    // constructor, but its own prototype is what its generator objects inherit
+    // from. Frozen intrinsics, as under SES, must not break a generator.
+    let src = r#"
+async function af() {}
+function* gf() { yield 1; }
+async function* agf() {}
+const o = { m() {}, *gm() { yield 2; }, async am() {}, get g() { return 1; }, set s(v) {}, ['c' + 'm']() {} };
+class K { *cg() { yield 3; } async ca() {} static *sg() {} cm() {} }
+const gs = Object.getOwnPropertyDescriptor(o, 'g').get;
+const ss = Object.getOwnPropertyDescriptor(o, 's').set;
+const fns = { af, gf, agf, m: o.m, gm: o.gm, am: o.am, gs, ss, cm: o.cm,
+	cg: K.prototype.cg, ca: K.prototype.ca, sg: K.sg, kcm: K.prototype.cm, plain: function () {} };
+const out = {};
+for (const [k, f] of Object.entries(fns)) {
+	let ctor;
+	try { new f(); ctor = 'constructed'; } catch (e) { ctor = e.constructor.name; }
+	const proto = Object.getOwnPropertyDescriptor(f, 'prototype');
+	out[k] = [Object.getOwnPropertyNames(f), ctor,
+		proto && [proto.writable, proto.enumerable, proto.configurable, Object.getOwnPropertyNames(proto.value)]];
+}
+const GenProto = Object.getPrototypeOf(gf.prototype);
+out.chain = [
+	GenProto === Object.getPrototypeOf(function* () {}).prototype,
+	Object.getPrototypeOf(gf()) === gf.prototype,
+	Object.getPrototypeOf(o.gm()) === o.gm.prototype,
+	Object.getPrototypeOf(new K().cg()) === K.prototype.cg.prototype,
+	gf() instanceof gf,
+	Object.prototype.toString.call(gf()),
+	Object.prototype.toString.call(agf()),
+];
+gf.prototype = 5;
+out.replaced = Object.getPrototypeOf(gf()) === GenProto;
+Object.freeze(GenProto);
+Object.freeze(Object.getPrototypeOf(GenProto));
+out.frozen = [...o.gm(), ...new K().cg()];
+console.log(JSON.stringify(out));
+"#;
+    let opts = Options {
+        seed: Some(b"vm-function-kinds".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined a function kinds chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("function_kinds_construct_and_carry_prototypes_like_native") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "function-kinds-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "function-kinds-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "function kinds differ from native"
+    );
+}
+
+#[test]
+fn superinstruction_pairs_match_native() {
+    // The runtime fuses hot instruction pairs at load. Each fused pair must
+    // behave as its two instructions: a loop or branch landing on the second
+    // instruction runs it alone, a TDZ or TypeError in the second half throws
+    // after the first half ran, a regular expression constant is still fresh
+    // per evaluation, comparisons call valueOf once and in order, and NaN
+    // takes the false branch.
+    let src = r#"
+const log = [];
+const v = (name, value) => ({ valueOf() { log.push(name); return value; } });
+let i = 0, j = 10, total = 0;
+while (i < j) { total += i; i++; }
+for (let k = 0; k !== 5; k++) { total = total + k; if (k === 3) continue; total += 1; }
+let a = 1, b = 2;
+label: for (;;) { a = a + b; if (a > 20) break label; b = b + a; }
+const objs = [{ x: 1 }, { x: 2 }];
+let sum = 0;
+for (const o of objs) sum = sum + o.x + 'p'.length;
+const get = { get g() { log.push('getter'); return 7; } };
+sum = sum + get.g;
+const rs = [];
+for (let n = 0; n < 2; n++) rs.push(/ab+c/g);
+const fresh = rs[0] !== rs[1] && rs[0].lastIndex === 0;
+const cmp = [v('l1', 1) < v('r1', 2), v('l2', NaN) < v('r2', 1), v('l3', 3) > v('r3', 1)];
+let nan = 0;
+if (NaN < 1) nan = 1; else nan = 2;
+if (NaN > 1) nan += 10; else nan += 20;
+let tdz;
+try { (() => { const x = y + 1; let y = 2; return x; })(); } catch (e) { tdz = e.constructor.name; }
+let nul;
+try { const o = null; o.prop; } catch (e) { nul = e.constructor.name; }
+let cst;
+try { const c = 1; c = 2; } catch (e) { cst = e.constructor.name; }
+let s = 'a';
+for (let n = 0; n < 3; n++) s = s + '-';
+const eq = [1 === 1, 'a' !== 'a', null === undefined];
+console.log(JSON.stringify([i, j, total, a, b, sum, fresh, cmp, nan, tdz, nul, cst, s, eq, log]));
+"#;
+    let opts = Options {
+        seed: Some(b"vm-superinstructions".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined the superinstruction chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("superinstruction_pairs_match_native") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "superinstructions-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "superinstructions-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "fused pairs differ from native"
+    );
+}
+
+#[test]
+fn static_object_literals_match_native() {
+    // A literal with only static keys builds from a cached template in one
+    // OBJ_LITERAL. Repeated keys keep their first position and last value,
+    // integer keys sort first, methods get their names and no prototype, an
+    // Object.prototype setter added after the template exists still never
+    // runs, a value that throws leaves nothing behind, and a literal holding
+    // a yield or an await resumes with its earlier values intact.
+    let src = r#"
+const log = [];
+const make = (n) => ({ b: n, 2: 'two', a: n * 2, b: n + 100, 1: 'one', m() { return this.a; }, f: function () {}, g: () => 0 });
+const first = make(1);
+Object.defineProperty(Object.prototype, 'a', { set(v) { log.push('setter ' + v); }, get() { return 'inh'; }, configurable: true });
+const second = make(2);
+const desc = (o) => Object.getOwnPropertyNames(o).map((k) => { const d = Object.getOwnPropertyDescriptor(o, k); return [k, typeof d.value === 'function' ? 'fn' : d.value, d.writable, d.enumerable, d.configurable]; });
+let thrown;
+try { ({ x: 1, y: (() => { throw new Error('mid'); })(), z: 3 }); } catch (e) { thrown = e.message; }
+function* gen() { const o = { p: 1, q: yield 'paused', r: 3 }; return o; }
+const it = gen();
+const y1 = it.next().value;
+const done = it.next('resumed').value;
+async function later() { return { u: 1, v: await Promise.resolve(2), w: 3 }; }
+const nested = { outer: { inner: { deep: [1, { leaf: true }] } }, toString: 5, constructor: 6, hasOwnProperty: 7 };
+later().then((awaited) => {
+	console.log(JSON.stringify([
+		log, desc(first), desc(second), Object.keys(second), second.m(), first.m.name, first.f.name, first.g.name,
+		'prototype' in first.m, thrown, y1, done, awaited, nested, Object.keys(nested),
+		Object.getPrototypeOf(second) === Object.prototype,
+	]));
+});
+"#;
+    let opts = Options {
+        seed: Some(b"vm-static-object".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined the static object chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("static_object_literals_match_native") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "static-object-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "static-object-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "static object literals differ"
+    );
+    assert!(native.starts_with("[[],"), "a setter ran: {native}");
+}
+
+#[test]
+fn an_object_prototype_polluted_before_load_does_not_change_vm_behavior() {
+    // The runtime reads optional flags (async, generator, arrow, strict,
+    // param count, class parts, const tags) from JSON-parsed program objects
+    // and reads its options from the shell's object literal. A page that
+    // defines those names on Object.prototype before the chunk loads must not
+    // reach any of them.
+    let prelude = r#"
+for (const k of ['a', 'g', 'm', 'r', 's', 'p', 'n', 't', 'e', 'c', 'f', 'k', 'l', 'u', 'v', '$', 'keys', 'hasSuper', 'ctor', 'methods', 'fields', 'privNames', 'bind', 'static', 'priv', 'fn', 'ckey', 'key', 'kind', 'block', 'budget', 'globals', 'meta', 'exports', 'import', 'env', 'self', 'step', 'template']) {
+	Object.defineProperty(Object.prototype, k, { get() { return 1; }, set(v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+}
+"#;
+    let src = r#"
+const out = [];
+function plain(x, y) { return x + y; }
+const arrow = (x) => x * 2;
+function* gen() { yield 1; yield 2; }
+async function later(x) { return x + 1; }
+class Base { #hidden = 3; static s = 4; static { this.t = 5; } constructor(v) { this.v = v; } get h() { return this.#hidden; } m() { return this.v; } }
+class Derived extends Base { constructor() { super(9); } m() { return super.m() + 1; } }
+const d = new Derived();
+let caught;
+try { throw new Error('boom'); } catch (e) { caught = e.message; }
+const tag = (s, ...v) => s.raw.join('|') + v.join(',');
+out.push(plain(1, 2), plain.length, plain.name, arrow(4), arrow.name, [...gen()], typeof later(1).then);
+out.push(d.m(), d.h, Base.s, Base.t, Derived.name, Derived.length, caught, tag`a${1}b${2}c`);
+out.push(String(10n ** 20n), Number.isNaN(0 / 0), 1 / -0, /x+/g.flags, { q: 1, w: [2] }.w[0]);
+out.push(Object.getPrototypeOf(gen) === Object.getPrototypeOf(function* () {}), 'prototype' in arrow);
+later(41).then((v) => { out.push(v); console.log(JSON.stringify(out)); });
+"#;
+    let opts = Options {
+        seed: Some(b"vm-proto-pollution".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined the pollution chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("an_object_prototype_polluted_before_load_does_not_change_vm_behavior") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(&format!("{prelude}{src}"), "proto-pollution-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&format!("{prelude}{out}"), "proto-pollution-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        native.trim(),
+        "polluted prototype changed the VM"
+    );
+}
+
+#[test]
+fn a_destructured_catch_parameter_matches_native() {
+    // `catch ({ errors: [first] })` binds the thrown value through a pattern:
+    // nested object and array parts, defaults, rest, a closure that keeps the
+    // binding, a default reading a later name (TDZ), and a thrown value the
+    // pattern cannot destructure, which throws from the catch clause itself.
+    let src = r#"
+const out = [];
+try { throw new AggregateError([new Error('a'), new Error('b')], 'agg'); } catch ({ errors: [first, ...others], message }) { out.push(first.message, others.length, message); }
+try { throw [1, , 3]; } catch ([x, y = 'dflt', z, w = x + z]) { out.push(x, y, z, w); }
+let keep;
+try { throw { v: 7 }; } catch ({ v, missing = v * 2 }) { keep = () => v + missing; v = 8; }
+out.push(keep());
+try { throw { a: 1, b: 2, c: 3 }; } catch ({ a, ...rest }) { out.push(a, Object.keys(rest).join()); }
+try { try { throw {}; } catch ({ p = q, q }) { out.push('bound'); } } catch (e) { out.push(e.constructor.name); }
+try { try { throw null; } catch ({ n }) { out.push('bound'); } } catch (e) { out.push(e.constructor.name); }
+function* g() { try { throw { y: 'yielded' }; } catch ({ y }) { yield y; } }
+out.push(...g());
+console.log(JSON.stringify(out));
+"#;
+    let opts = Options {
+        seed: Some(b"vm-catch-pattern".to_vec()),
+        ..Options::default()
+    };
+    let out = try_compile_chunk(src, &opts)
+        .expect("compile")
+        .unwrap_or_else(|| panic!("VM declined the destructured catch chunk"));
+    assert!(out.contains("JSON.parse("), "not bytecode");
+
+    if !node_available("a_destructured_catch_parameter_matches_native") {
+        return;
+    }
+    let (ok_n, native, err_n) = run_node(src, "catch-pattern-native");
+    assert!(ok_n, "native failed: {err_n}");
+    let (ok, stdout, stderr) = run_node(&out, "catch-pattern-vm");
+    assert!(ok, "VM chunk failed: {stderr}");
+    assert_eq!(stdout.trim(), native.trim(), "destructured catch differs");
 }

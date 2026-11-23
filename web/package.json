@@ -7,7 +7,8 @@
 		"dev": "astro dev",
 		"build:wasm": "bash scripts/build-wasm.sh",
 		"prebuild": "bash scripts/build-wasm.sh",
-		"build": "astro build && node scripts/verify-vm.mjs",
+		"build": "astro build && ESTROGEN_REQUIRE_FULL_VM=1 node scripts/verify-vm.mjs",
+		"test:browser": "node scripts/smoke-site-browser.mjs",
 		"preview": "astro preview"
 	},
 	"dependencies": {

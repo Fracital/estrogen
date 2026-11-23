@@ -21,6 +21,20 @@ export interface Report {
 	/** Wall-clock run time in milliseconds. */
 	durationMs: number;
 	/**
+	 * The function source warning from stderr, when the build turns a VM
+	 * function into a string. {@link obfuscate} also writes it to
+	 * `process.stderr`. See {@link Options.functionSourceWarning}.
+	 */
+	warning?: string;
+	/**
+	 * With {@link Options.vendor} set, each dir's vendor manifest, read from
+	 * {@link Options.manifest} (default `estrogen-vendor-manifest.json`), in
+	 * `dirs` order: the build stamp and the map from each vendored file's public
+	 * path to its served path. An entry is undefined when that dir has no
+	 * manifest there. Absent when `manifest` is `false`.
+	 */
+	manifests?: unknown[];
+	/**
 	 * Structured detail, when the binary prints a JSON object on stdout. The
 	 * shape is the binary's own and may grow; read it defensively.
 	 */
@@ -61,4 +75,20 @@ export function parseDetails(stdout: string): unknown {
 		}
 	}
 	return undefined;
+}
+
+/**
+ * Pull the function source warning out of estrogen's stderr: the block from
+ * its `⚠ estrogen:` headline through the line that says how to hide it.
+ * Returns undefined when stderr has no such block.
+ */
+export function functionSourceWarning(stderr: string): string | undefined {
+	const lines = stderr.split(/(?<=\n)/);
+	const start = lines.findIndex((line) => line.includes('⚠ estrogen:'));
+	if (start === -1) return undefined;
+	const end = lines.findIndex(
+		(line, index) =>
+			index > start && line.includes('--no-function-source-warning'),
+	);
+	return lines.slice(start, end === -1 ? undefined : end + 1).join('');
 }

@@ -1,0 +1,36 @@
+---
+import { linkElementProps, type CloakLinkProps } from '../props.js';
+import HolyText from './HolyText.astro';
+
+type Props = CloakLinkProps & { plain?: boolean; spanHost?: boolean; text?: string; labelCiphertext?: string; [attribute: string]: unknown };
+const { plain: plainProp, spanHost = false, href, hrefCipher, target, text, labelCiphertext, ...rest } = Astro.props as Props;
+const plain = plainProp ?? (Astro.locals as { isMainWebsite?: boolean }).isMainWebsite ?? false;
+// An HTML href must not ship in the cloak branch. Match website2's
+// request-local encryption when the link was given only a plaintext URL.
+let encryptedHref = hrefCipher;
+if (!plain && href !== undefined && !encryptedHref) {
+	const encryptText = (Astro.locals as { encryptText?: (text: string) => Promise<string> }).encryptText;
+	if (!encryptText) {
+		throw new Error('cloak: HolyLink needs Astro.locals.encryptText or an explicit hrefCipher');
+	}
+	encryptedHref = await encryptText(href);
+}
+const attributes = linkElementProps({ href, hrefCipher: encryptedHref, target });
+---
+{plain ? (
+	<a {...rest} href={href} target={target}>{typeof text === 'string' ? text : <slot />}</a>
+) : spanHost ? (
+	<span {...rest} data-eclink={attributes['href-cipher']} data-target={target}>
+		{typeof text === 'string' ? <HolyText spanHost text={text} ciphertext={labelCiphertext} /> : <slot />}
+	</span>
+) : (
+	<holy-link {...rest} href={attributes.href} href-cipher={attributes['href-cipher']} target={attributes.target}>
+		{typeof text === 'string' ? <HolyText text={text} ciphertext={labelCiphertext} /> : <slot />}
+	</holy-link>
+)}
+<script>
+	import '../elements.js';
+	import { navigate } from 'astro:transitions/client';
+	import { setupSpanCloak } from '../span.js';
+	setupSpanCloak(navigate);
+</script>

@@ -1,10 +1,10 @@
 {
 	"compilerOptions": {
 		"target": "ES2022",
-		"lib": ["ES2022"],
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
 		"moduleResolution": "node",
 		"declaration": true,
-		"declarationMap": true,
+		"declarationMap": false,
 		"sourceMap": false,
 		"strict": true,
 		"esModuleInterop": true,

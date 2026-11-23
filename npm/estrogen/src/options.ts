@@ -7,6 +7,82 @@
  * cost of reading that build. It is not secrecy: a decoder key ships in each
  * file, and anyone with devtools can run the code.
  */
+import { fileURLToPath } from 'node:url';
+
+/** A frontend input may be a file path or a file URL from import.meta.url. */
+export type CloakInput = string | URL;
+
+/** Optional live injector. Passing this object enables it for the build. */
+export interface LiveInjectorOptions {
+	/** Output HTML page relative to each dist root. Defaults to index.html. */
+	target?: string;
+	/** One or more frontend build directories or HTML pages. */
+	cloaks: CloakInput | CloakInput[];
+	/** Shortcut to show or hide the frontend. Defaults to Ctrl+E. */
+	shortcut?: string;
+	/** CSS selector for the decoy region to cover; leave unset to cover the viewport. */
+	mount?: string;
+}
+
+/** One reference rewrite on a vendored file (`[[vendor.rewrite]]`). */
+export interface VendorRewrite {
+	/** The text to find. */
+	find: string;
+	/** Its replacement. `{stamp}` expands to the per-build stamp. */
+	to: string;
+	/** Fail the build when `find` matches nothing across the input. Default `true`. */
+	required?: boolean;
+	/** Fail the build unless `find` matches exactly this many times. */
+	count?: number;
+}
+
+/** What a {@link VendorInput} hook learns about one file. */
+export interface VendorFileInfo {
+	/** The file's path relative to `from`, with forward slashes. */
+	path: string;
+	/** The absolute source file. */
+	file: string;
+}
+
+/**
+ * One vendored input, the same as a `[[vendor]]` table in the config, plus two
+ * optional hooks that run in Node before estrogen sees the file. With either
+ * hook set, `from` must be a file or a directory, not a glob.
+ */
+export interface VendorInput {
+	/** A file, a directory, or (without hooks) a glob, relative to `cwd`. */
+	from: string;
+	/** The destination under the dist root. */
+	to: string;
+	/** `'verbatim'` (the default) copies the file; `'obfuscate'` runs it through estrogen. */
+	mode?: 'verbatim' | 'obfuscate';
+	/** Insert the per-build stamp before each file's extension. Default `false`. */
+	stamp?: boolean;
+	/**
+	 * Compile each obfuscated JS file as an ES module. Default `false`: a
+	 * vendored file's kind comes from its own syntax, and `moduleGlobs` never
+	 * applies to it.
+	 */
+	module?: boolean;
+	/** Reference rewrites with required and count assertions. */
+	rewrite?: VendorRewrite[];
+	/**
+	 * Choose each file's destination, relative to `to`. Return a path to place
+	 * it there, `undefined` to keep its own path, or `null` to leave it out.
+	 */
+	rename?: (path: string, info: VendorFileInfo) => string | null | undefined;
+	/**
+	 * Change a file's contents before estrogen copies it. Return the new
+	 * contents, or `undefined` to keep them. Runs after `rename`, only for files
+	 * that are kept.
+	 */
+	transform?: (
+		contents: Buffer,
+		info: VendorFileInfo,
+	) =>
+		string | Uint8Array | undefined | Promise<string | Uint8Array | undefined>;
+}
+
 export interface Options {
 	/**
 	 * Directories to rewrite in place. Pass one string or a list. The CLI accepts
@@ -89,6 +165,61 @@ export interface Options {
 	 */
 	minifyCss?: boolean;
 
+	/** Inject a selected frontend in a closed shadow overlay after obfuscation. Off by default. */
+	injector?: LiveInjectorOptions;
+
+	/**
+	 * Glob patterns relative to the dist root that identify ES module scripts
+	 * without import/export syntax. Only set these for files actually loaded as
+	 * modules. Classic scripts expose top-level var/function on globalThis.
+	 */
+	moduleGlobs?: string[];
+
+	/**
+	 * Glob patterns relative to the dist root for JS files that stay out of the
+	 * bytecode VM (`--no-vm-glob`). They take the literal-pool and name passes.
+	 * Use for code that rebuilds functions from `fn.toString()`, since a VM
+	 * function's source text is the VM call wrapper.
+	 */
+	noVmGlobs?: string[];
+
+	/**
+	 * Keep the source text of a VM function the code turns into a string, such
+	 * as `f.toString()`, `String(f)` or `f + ''`, so code that rebuilds it from
+	 * its text still runs. On by default. `false` passes `--no-function-source`,
+	 * and such a function reads as `[native code]`.
+	 */
+	functionSource?: boolean;
+
+	/**
+	 * Print the warning that lists functions the code turns into strings. On by
+	 * default. `false` passes `--no-function-source-warning`.
+	 */
+	functionSourceWarning?: boolean;
+
+	/**
+	 * Files to copy into the dist before obfuscating, as `[[vendor]]` tables in
+	 * the config are. Setting this runs `estrogen build`, which also vendors the
+	 * config's own `[[vendor]]` inputs, and adds these after them. See
+	 * {@link VendorInput} for the `rename` and `transform` hooks.
+	 */
+	vendor?: VendorInput[];
+
+	/**
+	 * Where `estrogen build` writes the vendor manifest (`--manifest`): relative
+	 * to each dir, or absolute. `false` writes none (`--no-manifest`), for a
+	 * dist served as is where the manifest would be public. The default is
+	 * `estrogen-vendor-manifest.json` under each dir.
+	 */
+	manifest?: string | false;
+
+	/**
+	 * Emit the VM runtime once as a shared module that each ES module VM chunk
+	 * imports (`--shared-runtime`), instead of inlining a copy in every chunk.
+	 * A classic script and a vendored file keep the inline copy.
+	 */
+	sharedRuntime?: boolean;
+
 	/** Quiet output (`--quiet`). Suppresses progress logging. */
 	quiet?: boolean;
 
@@ -145,6 +276,36 @@ export function buildArgs(options: Options): string[] {
 	if (options.optimizeSvg === false) args.push('--no-optimize-svg');
 	if (options.minifyHtml === false) args.push('--no-minify-html');
 	if (options.minifyCss === false) args.push('--no-minify-css');
+	if (options.moduleGlobs)
+		for (const pattern of options.moduleGlobs)
+			args.push('--module-glob', pattern);
+	if (options.noVmGlobs)
+		for (const pattern of options.noVmGlobs) args.push('--no-vm-glob', pattern);
+	if (options.manifest === false) args.push('--no-manifest');
+	else if (options.manifest !== undefined)
+		args.push('--manifest', options.manifest);
+	if (options.sharedRuntime) args.push('--shared-runtime');
+	if (options.functionSource === false) args.push('--no-function-source');
+	if (options.functionSourceWarning === false)
+		args.push('--no-function-source-warning');
+	if (options.injector) {
+		args.push('--cloak-target', options.injector.target ?? 'index.html');
+		const inputs = Array.isArray(options.injector.cloaks)
+			? options.injector.cloaks
+			: [options.injector.cloaks];
+		if (inputs.length === 0)
+			throw new Error('estrogen: injector.cloaks must contain a frontend');
+		for (const input of inputs) {
+			args.push(
+				'--cloaks',
+				input instanceof URL ? fileURLToPath(input) : input,
+			);
+		}
+		if (options.injector.shortcut)
+			args.push('--cloak-shortcut', options.injector.shortcut);
+		if (options.injector.mount)
+			args.push('--cloak-mount', options.injector.mount);
+	}
 	if (options.quiet) args.push('--quiet');
 	if (options.verbose) args.push('--verbose');
 	if (options.extraArgs) args.push(...options.extraArgs);

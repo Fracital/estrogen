@@ -60,7 +60,48 @@ to = "ln.{stamp}.wasm"
   `obfuscate` runs the obfuscation pass over it on the way in.
 - `stamp`: insert the per-build stamp before each copied file's extension, so
   `sw.js` becomes `sw.<stamp>.js` and no served file names its package.
+- `module`: compile each copied script as an ES module even when it has no
+  `import`, `export` or `import.meta`. Default `false`, which reads the kind
+  from the file's own syntax and ignores `module_globs`, so a classic script
+  copied under `_astro/` keeps its globals where `module_globs = ['_astro/*.js']`
+  covers the app's chunks.
 - `rewrite`: reference rewrites applied to each copied file (see below).
+
+A vendored file never takes the `[proxy]` path, even when its destination
+matches a `[proxy] vendor` glob such as the default `**/sw.js`: its table
+already says how it is handled. The walk matches those globs against each
+file's path relative to the dist root.
+
+`--vendor-file vendor.json` adds inputs from a JSON array of objects with the
+same fields, after the config's. It is repeatable. The Node API writes one for
+its `vendor` option, which also takes two hooks a table cannot express:
+`rename(path, info)` returns a new path under `to`, or `null` to skip the file,
+and `transform(contents, info)` returns the text or bytes to vendor in place of
+the file's own. `from` must then be a file or a directory, not a glob. See
+[NODE-API.md](NODE-API.md#options).
+
+```js
+import { obfuscate } from '@sysce/estrogen';
+
+await obfuscate({
+	dirs: 'dist/client',
+	manifest: false,
+	vendor: [
+		{
+			from: 'node_modules/@titaniumnetwork-dev/ultraviolet/dist',
+			to: '_astro',
+			mode: 'obfuscate',
+			rename: (path) => (path.endsWith('.map') ? null : hashed(path)),
+			transform: (contents, { path }) =>
+				path.endsWith('.js') ? template(contents.toString()) : undefined,
+		},
+	],
+});
+```
+
+Holy Unblocker (`website2`) builds this way: `scripts/estrogen-build.mjs`
+templates each engine file for one route seed, renames it to its hashed
+`/_astro/` path, and has the VM compile it.
 
 ### The build stamp
 
