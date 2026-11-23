@@ -359,7 +359,7 @@ are checked. Any other nonzero exit is a failure too.
 ```json
 {
 	"version": 1,
-	"estrogen": "0.5.6",
+	"estrogen": "0.5.5",
 	"ok": false,
 	"roots": ["dist"],
 	"summary": {

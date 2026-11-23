@@ -15,7 +15,7 @@ use walkdir::WalkDir;
 use crate::error::{Error, Result};
 use crate::options::InjectorConfig;
 
-/// The attribute 0.5.5 and earlier put on the loader tag. A page that still
+/// The attribute 0.5.4 and earlier put on the loader tag. A page that still
 /// has one already carries a loader.
 const LEGACY_MARKER: &str = "data-estrogen-injector";
 const RUNTIME: &str = include_str!("injector-runtime.js");

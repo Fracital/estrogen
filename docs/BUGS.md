@@ -80,7 +80,7 @@ These are not engine bugs, but they block or weaken a release.
   `obfuscated` (28 of 270 icons from three sites on a second pass, 1 on a
   third).
 - Fix: 1bcaf4c. SVGO repeats until a pass no longer shrinks, at most 8 times.
-  Ships in 0.5.6.
+  Ships in 0.5.5.
 
 ### 6. The npm page README and description drifted from the repository
 
@@ -96,7 +96,7 @@ These are not engine bugs, but they block or weaken a release.
 - Symptom: `--canary` with `["Fracital"]` failed with `invalid type: string,
 expected a sequence`.
 - Fix: 1bcaf4c. A bare array and plain string entries load, and a bad file
-  names both shapes. Ships in 0.5.6.
+  names both shapes. Ships in 0.5.5.
 
 ### 8. `npm run format:check` fails on a local `.claude/settings.local.json`
 
@@ -149,7 +149,7 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   two epoxy wasm files carry 67 each); the STomp demo's
   `adblock-snapshot.dat.gz` and test PEM certs leak the same way. Expected:
   every served file is scanned, `.gz` unpacked, and a hit fails closed.
-- Fix: 55c4318, ships in 0.5.6. Every served file is scanned, skipped types and already obfuscated files included, with `.gz` unpacked; a served `.map` is left to the run, which deletes it.
+- Fix: 55c4318, ships in 0.5.5. Every served file is scanned, skipped types and already obfuscated files included, with `.gz` unpacked; a served `.map` is left to the run, which deletes it.
 
 ### 13. The canary scan matches only the literal as written
 
@@ -159,14 +159,14 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   `check-leaks.mjs` matches plain, base64 (3 alignments, standard and
   URL-safe), URL-encoded and percent-decoded forms; estrogen matches only the
   first.
-- Fix: 55c4318, ships in 0.5.6. Percent-decoded text and base64 at 3 alignments in both alphabets are matched.
+- Fix: 55c4318, ships in 0.5.5. Percent-decoded text and base64 at 3 alignments in both alphabets are matched.
 
 ### 22. Canary matching is case-sensitive and the docs do not say so
 
 - Found by: website2 integration, 2026-11-23.
 - Symptom: a list entry `scramjet` misses `Scramjet`, and `ALPHACANARY` passes
   a check for `alphacanary`. Neither CLI.md nor the JSON format mentions case.
-- Fix: 55c4318, ships in 0.5.6. `--canary-ignore-case`, `"ignoreCase": true`, `[options] canary_ignore_case` and the Node option `canaryIgnoreCase`; exact case stays the default, and CLI.md says so.
+- Fix: 55c4318, ships in 0.5.5. `--canary-ignore-case`, `"ignoreCase": true`, `[options] canary_ignore_case` and the Node option `canaryIgnoreCase`; exact case stays the default, and CLI.md says so.
 
 ### 24. A short canary can match VM output by chance
 
@@ -178,7 +178,7 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   SHIELD-VM.md promise no canary plaintext in a VM chunk without this caveat.
   SystemYA requires 8 characters, or 5 with a non-base64 character. Ask: a
   minimum length, whole-word matching, or a warning.
-- Fix: 55c4318, ships in 0.5.6. A canary under 8 bytes made only of base64 characters is ignored inside a run of 64 or more base64 characters and still fails anywhere else; it gets no base64 form.
+- Fix: 55c4318, ships in 0.5.5. A canary under 8 bytes made only of base64 characters is ignored inside a run of 64 or more base64 characters and still fails anywhere else; it gets no base64 form.
 
 ### 27. Inline `<script>` bodies are protected only when they hold a canary
 
@@ -195,7 +195,7 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   in `d/index.html`, `estrogen -v d`: both bodies unchanged. With
   `{"canaries":[{"value":"secretvalue"}]}` the first becomes a literal-pool
   decoder.
-- Fix: 0e8e426, ships in 0.5.6. Every inline script of a JavaScript type is
+- Fix: 0e8e426, ships in 0.5.5. Every inline script of a JavaScript type is
   protected, canary or not: the literal pool by default, the VM with
   `--inline-vm`. The VM is opt-in because each inline VM chunk carries its own
   runtime (SystemYA's HTML: 16.5 KB gzip plain, 25 KB literal pool, 181 KB VM).
@@ -218,7 +218,7 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   decoy loader, carries the same fingerprint and a domain. The audit scripts key
   on it. Ask: an option to drop or change the header, with another marker for
   the audits (the JSON report from 15).
-- Fix: 8c1772e, ships in 0.5.6. `--marker <text>`
+- Fix: 8c1772e, ships in 0.5.5. `--marker <text>`
   (`[options] marker`, Node `marker`) replaces the header, and an empty value
   drops it. The live injector's fingerprint is 31.
 
@@ -232,7 +232,7 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   when the output format changes. Ask: `--report <file.json>` with each file's
   class (VM, VM with classic shell, shared runtime, fallback and its reason,
   skipped and why, nothing to hide) and every canary hit.
-- Fix: 83e7499, ships in 0.5.6. `--report <file>` writes JSON with each file's
+- Fix: 83e7499, ships in 0.5.5. `--report <file>` writes JSON with each file's
   protection (`vm`, `vm-classic`, `vm-shared`, `literals` with the fallback
   reason, `proxy`, `markup`, `minified`), every canary leak and each failed
   gate. `--require-vm` exits 4, `--max-function-source N` exits 5, a canary
@@ -286,12 +286,12 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
 - Repro: website2 worktree `.claude/worktrees/estrogen-054-0e60b9`, commit
   cec4785, `HU_PROXY_SEED=0123456789abcdef0123456789abcdef0123456789abcdef
 npm run build`.
-- Cause: 0.5.4 and 0.5.5 checked each canary with
+- Cause: 0.5.4 checked each canary with
   `bytes.windows(len).any(|w| w == needle)`, a slice compare at every offset,
   once per canary.
-- Fix: 55c4318, ships in 0.5.6. One Aho-Corasick pass per form. On a fresh
+- Fix: 55c4318, ships in 0.5.5. One Aho-Corasick pass per form. On a fresh
   cec4785 build with the repro seed, the client step took 17403 ms on 0.5.4
-  with the 255-entry list and 1865 ms without; on 0.5.6 it takes 2573 to
+  with the 255-entry list and 1865 ms without; on 0.5.5 it takes 2573 to
   2619 ms with the list and 1787 ms without. The rest is scanning every
   served file in each encoded form.
 
@@ -308,7 +308,7 @@ npm run build`.
   (`__stompActivation`, `__stompRtcSnap` and more), export names
   (`StompController`, `LibcurlClient`, `epoxyInfo`), import specifiers
   (`./wispServer.mjs`), and STomp's `cf.html` title and meta.
-- Fix: e3c5580, ships in 0.5.6. `[proxy] scope = "build"` renames every
+- Fix: e3c5580, ships in 0.5.5. `[proxy] scope = "build"` renames every
   file of the build the same way before the VM and literal passes: VM
   chunks, globals, import and export names, markup (a port of
   `mapProxyMarkup`) and wasm (`mapWasmBytes`). `[proxy] keep` lists text the
@@ -330,7 +330,7 @@ npm run build`.
   with some files protected and others not (38 of 49 SystemYA scripts). The run
   exits nonzero, but a gate that retries or a server that serves the dir sees
   a mixed tree.
-- Fix: e3c5580, ships in 0.5.6. A run plans every file before it writes any;
+- Fix: e3c5580, ships in 0.5.5. A run plans every file before it writes any;
   if one fails, nothing in the walked tree is written and every failing file
   is listed (`Error::Canaries`, exit 3, or `Error::Many`, exit 1).
 
@@ -342,7 +342,7 @@ npm run build`.
   second time without canaries and scan on its own to list the other hits
   (105 more in SystemYA). Expected: every hit (file and canary), the summary,
   then a nonzero exit.
-- Fix: f959ecb, ships in 0.5.6. A run lists every canary hit, one line per
+- Fix: f959ecb, ships in 0.5.5. A run lists every canary hit, one line per
   file and canary after a count (`4 canary hits in 2 files`), and writes
   none of the tree. A base64 hit with no `+` or `/` is no longer reported a
   second time as base64url.
@@ -356,7 +356,7 @@ npm run build`.
   `__fooSecret:[()=>__fooSecret,,,]` in its env table, and a classic script's
   top-level `function secretName(){}` leaves a stub with the same name. Other
   scripts read those globals, so they cannot be renamed one file at a time.
-- Fix: 10a0431, ships in 0.5.6. The classic accessor table is an array and
+- Fix: 10a0431, ships in 0.5.5. The classic accessor table is an array and
   exports read by slot (`export const epoxyInfo=$e[0]`), so each name is
   spelled once. The JSON report lists the names a VM chunk keeps plain
   (classic declarations, export names) as `plainNames`. 8d860a2 passes
@@ -374,7 +374,7 @@ npm run build`.
   `obfuscate-build.mjs` renames it only in wasm data and custom sections and
   inside `__wbg_*` names, in the wasm and its JS glue. Ask: a wasm-internal
   token list in `[proxy]`.
-- Fix: 71996a4, ships in 0.5.6. `[proxy] wasm_names` renames a token only in
+- Fix: 71996a4, ships in 0.5.5. `[proxy] wasm_names` renames a token only in
   `__wbg_` glue names and in a wasm module's data and custom sections.
   Checked byte for byte against Fracital's script with
   `wasm_names = ["wisp"]`.
@@ -388,7 +388,7 @@ npm run build`.
   (`__fracital_fixture_nonexistent_proxy_token__`) that itself contains a brand
   canary. Ask: `[proxy] enabled = false`, or document that an empty list turns
   it off.
-- Fix: 71996a4, ships in 0.5.6. `[proxy] names = []` turns the rename off.
+- Fix: 71996a4, ships in 0.5.5. `[proxy] names = []` turns the rename off.
   See docs/PROXY-NAMES.md.
 
 ### 32. An inline script on the literal pool keeps its comments and member names
@@ -399,11 +399,11 @@ npm run build`.
   `public/error.html`, `top.__pmTorClient` and a comment naming it ship
   plain and fail the `__pmTorClient` canary. `--inline-vm` clears it.
 - Where: `crates/estrogen-core/src/pass/markup.rs`, `obfuscate_inline_js`.
-- Version: 0.5.5 and main at 8d860a2.
+- Version: 0.5.4 and main at 8d860a2.
 - Cause: the literal pass already encrypts member names
   (`top[$x(0)]`); the comment leaked, because inline bodies skipped the
   one-line reprint external chunks take.
-- Fix: 0b41a8b, ships in 0.5.6. Inline bodies from the literal pool and the
+- Fix: 0b41a8b, ships in 0.5.5. Inline bodies from the literal pool and the
   proxy transform take the same minify reprint, kept only when it re-parses
   and adds no `</script`.
 
@@ -413,7 +413,7 @@ npm run build`.
 - Symptom: the injector adds `<script data-estrogen-injector src=".../_estrogen/injector.js">`
   to the target page, so a site that sets `--marker` still names estrogen in
   its HTML and in a served path.
-- Fix: c3283fa, ships in 0.5.6. The directory and runtime names come from a
+- Fix: c3283fa, ships in 0.5.5. The directory and runtime names come from a
   hash of the injector config (`_` and 8 hex digits), the loader has no
   marker attribute, and the runtime carries no estrogen text or comments.
   `[injector] path` and `api` (`--cloak-path`, `--cloak-api`) set the
@@ -427,7 +427,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   property names ship as written. Some are site content the site should change
   (a rebranded title); paths and names that match `[proxy]` names should take
   the rename from 4.
-- Fix: e3c5580 (4) and 281afdf, ships in 0.5.6. A canary in a `<title>` or in a
+- Fix: e3c5580 (4) and 281afdf, ships in 0.5.5. A canary in a `<title>` or in a
   description, Open Graph, Twitter or app-name `<meta>` becomes neutral text.
   In the build scope, stylesheets take the proxy rename, custom properties
   included, and pages already did. A canary in body text, an `alt` or `title`
@@ -441,8 +441,8 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   unquoted. The markup pass read the unquoted value through the `>`, so the
   neutral description replaced it: `content=A fast, private workspace.<meta`,
   a broken tag whose words became attributes.
-- Version: 0.5.5 and earlier.
-- Fix: 281afdf, ships in 0.5.6. Unquoted values end at `>`, and the neutral text
+- Version: 0.5.4 and earlier.
+- Fix: 281afdf, ships in 0.5.5. Unquoted values end at `>`, and the neutral text
   is quoted when the value was not.
 
 ### 28. A leading marker comment may survive HTML minify
@@ -455,5 +455,5 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Cause: not the minifier. Fracital's `protect` runs `obfuscate-build.mjs`
   first, which marks files `__FRX_OBF__`; estrogen reads that as its legacy
   header and skips them, so the marker ships.
-- Fix: 45bc697, ships in 0.5.6. The skipped file's legacy header comments are
+- Fix: 45bc697, ships in 0.5.5. The skipped file's legacy header comments are
   rewritten to the site's header, or dropped with `--marker ""`.

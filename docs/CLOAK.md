@@ -229,7 +229,7 @@ digits, the runtime is 8 hex digits and `.js`, and the frontends sit at `0/`,
 cloak inputs' absolute paths, so it stays the same from run to run of one
 checkout and differs from site to site. `path` sets it instead. The loader is a
 plain `<script src="...">`, and a second run that finds it, or the
-`data-estrogen-injector` loader of 0.5.5 and earlier, adds no other.
+`data-estrogen-injector` loader of 0.5.4 and earlier, adds no other.
 
 ### CLI
 
@@ -301,7 +301,7 @@ another shortcut where necessary.
 
 With `api = 'siteOverlay'` (`--cloak-api siteOverlay`), the runtime exposes
 `window.siteOverlay` with `show(index)`, `hide()`, `toggle()` and
-`select(index)` methods. Without it, the runtime sets no global; 0.5.5 and
+`select(index)` methods. Without it, the runtime sets no global; 0.5.4 and
 earlier always set `window.estrogenInjector`. Indexes start at zero, using the order
 of `cloaks` inputs or the sorted contents of a collection folder.
 
