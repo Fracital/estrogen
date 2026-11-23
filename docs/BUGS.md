@@ -11,16 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 17. The markup pass leaves titles, meta content and paths plain
-
-- Found by: STomp demo integration, 2026-11-23.
-- Symptom: `<title>powerMouse</title>`, `<meta name="description"
-content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
-  property names ship as written. Some are site content the site should change
-  (a rebranded title); paths and names that match `[proxy]` names should take
-  the rename from 4.
-- State: open. Part of it lands with 4.
-
 ### 28. A leading marker comment may survive HTML minify
 
 - Found by: Fracital integration, 2026-11-23. Not reproduced.
@@ -407,3 +397,29 @@ npm run build`.
   marker attribute, and the runtime carries no estrogen text or comments.
   `[injector] path` and `api` (`--cloak-path`, `--cloak-api`) set the
   directory and an opt-in global API. `window.estrogenInjector` is gone.
+
+### 17. The markup pass leaves titles, meta content and paths plain
+
+- Found by: STomp demo integration, 2026-11-23.
+- Symptom: `<title>powerMouse</title>`, `<meta name="description"
+content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
+  property names ship as written. Some are site content the site should change
+  (a rebranded title); paths and names that match `[proxy]` names should take
+  the rename from 4.
+- Fix: e3c5580 (4) and 281afdf, ships in 0.5.6. A canary in a `<title>` or in a
+  description, Open Graph, Twitter or app-name `<meta>` becomes neutral text.
+  In the build scope, stylesheets take the proxy rename, custom properties
+  included, and pages already did. A canary in body text, an `alt` or `title`
+  attribute or a file path still fails the run: that is the site's content or
+  a file name, and estrogen does not rewrite either. docs/ASSETS.md says so.
+
+### 33. A canary description on a minified page breaks its `<meta>` tag
+
+- Found by: estrogen session fixing 17, 2026-11-23.
+- Symptom: the HTML minifier writes `<meta name=description content=X>`
+  unquoted. The markup pass read the unquoted value through the `>`, so the
+  neutral description replaced it: `content=A fast, private workspace.<meta`,
+  a broken tag whose words became attributes.
+- Version: 0.5.5 and earlier.
+- Fix: 281afdf, ships in 0.5.6. Unquoted values end at `>`, and the neutral text
+  is quoted when the value was not.
