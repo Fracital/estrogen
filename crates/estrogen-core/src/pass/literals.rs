@@ -238,16 +238,16 @@ impl<'a> LiteralVisitor<'a> {
     }
 
     /// Replace a non-negative integer literal with an equal integer expression
-    /// (hex, an xor, or a sum), varied per site. The value is preserved exactly;
-    /// floats, bigints, a value past the safe integer range, and a numeric
-    /// property key are left alone.
+    /// (a difference, an xor, or a sum), varied per site. The value is
+    /// preserved exactly; floats, bigints, a value past the safe integer range,
+    /// and a numeric property key are left alone.
     fn handle_number(&mut self, lit: &NumericLiteral<'a>) {
         let span = lit.span;
         if self.is_property_key(span) {
             return;
         }
         let v = lit.value;
-        if !(v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= 9_007_199_254_740_992.0) {
+        if !(v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= MAX_EXACT as f64) {
             return;
         }
         let n = v as u64;
@@ -531,13 +531,26 @@ fn mix(salt: u64, offset: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The largest integer the number disguise rewrites, 2^53. Every integer up to
+/// it is an exact double.
+const MAX_EXACT: u64 = 1 << 53;
+
 /// A parenthesized integer expression equal to `n`, chosen by `salt`. The value
-/// is exact: a hex rendering, an xor of two sub-2^31 halves (so JS's 32-bit
-/// signed `^` stays positive), or a sum of two positive parts. Always wrapped in
-/// parens so it is precedence-safe in any expression position.
+/// is exact: a difference of two positive parts, an xor of two sub-2^31 halves
+/// (so JS's 32-bit signed `^` stays positive), or a sum of two positive parts.
+/// Always wrapped in parens so it is precedence-safe in any expression position.
+///
+/// Every form is a binary expression, so it survives the default minify step
+/// ([`crate::minify`]). That step reprints each number in its shortest form,
+/// so a lone hex literal such as `(0x2a)` would ship as a plain `42`. The xor
+/// halves can lose their hex spelling there too, but the `^` stays.
 fn obf_number(n: u64, salt: u64) -> String {
     match salt % 3 {
-        0 => format!("(0x{n:x})"),
+        // The minuend stays at or under 2^53, so both parts are exact doubles.
+        0 if n <= MAX_EXACT - 0x1_0000 => {
+            let k = 1 + (salt >> 13) % 0xffff;
+            format!("({}-{k})", n + k)
+        }
         1 if n < 0x8000_0000 => {
             let a = (((salt >> 21) as u32) & 0x7fff_ffff) | 1;
             let b = a ^ (n as u32);
@@ -810,6 +823,69 @@ mod tests {
             !out.contains("Fracital"),
             "canary must not survive verbatim"
         );
+    }
+
+    /// The value a disguise text evaluates to in JS: `(a-b)`, `(a^b)` with JS's
+    /// 32-bit `^`, or `(a+b)`.
+    fn eval_disguise(text: &str) -> u64 {
+        let inner = text.strip_prefix('(').unwrap().strip_suffix(')').unwrap();
+        let int = |t: &str| match t.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16).unwrap(),
+            None => t.parse::<u64>().unwrap(),
+        };
+        if let Some((a, b)) = inner.split_once('-') {
+            int(a) - int(b)
+        } else if let Some((a, b)) = inner.split_once('^') {
+            ((int(a) as i32) ^ (int(b) as i32)) as u64
+        } else {
+            let (a, b) = inner.split_once('+').unwrap();
+            int(a) + int(b)
+        }
+    }
+
+    #[test]
+    fn every_number_disguise_is_exact_and_survives_the_minify_reprint() {
+        // Each form, at many salts and across the range the pass rewrites, must
+        // evaluate to `n` and stay a binary expression after the default minify
+        // reprint. A lone literal form (the old `(0x2a)`) fails the second check,
+        // since the reprint prints it as the bare decimal `42`.
+        let values = [
+            0,
+            1,
+            2,
+            3,
+            42,
+            99,
+            255,
+            65_535,
+            65_536,
+            0x7fff_ffff,
+            0x8000_0000,
+            1 << 40,
+            MAX_EXACT - 0x1_0000,
+            MAX_EXACT - 1,
+            MAX_EXACT,
+        ];
+        let mut forms = [false; 3];
+        for &n in &values {
+            for i in 0..64u64 {
+                let salt = mix(0x5eed, i);
+                let text = obf_number(n, salt);
+                assert_eq!(eval_disguise(&text), n, "{text} is not {n}");
+                let inner = &text[1..text.len() - 1];
+                forms[0] |= inner.contains('-');
+                forms[1] |= inner.contains('^');
+                forms[2] |= inner.contains('+');
+                let src = format!("x={text};");
+                let line = crate::minify::minify_js(std::path::Path::new("app.js"), &src).unwrap();
+                let expr = line.split_once("x=").unwrap().1.trim_end_matches(';');
+                assert!(
+                    expr.contains(['-', '^', '+']),
+                    "{text} reprinted as the plain literal {expr}"
+                );
+            }
+        }
+        assert_eq!(forms, [true; 3], "a disguise form never appeared");
     }
 
     #[test]

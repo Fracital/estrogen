@@ -9,10 +9,16 @@
 use std::io::Write;
 use std::process::Command;
 
+use estrogen_core::obfuscate_js;
 use estrogen_core::options::Options;
 use estrogen_core::pass::literals::LiteralsPass;
 use estrogen_core::pass::{FileContext, Pass};
 use estrogen_core::walk::FileKind;
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{BinaryExpression, Expression, NumericLiteral};
+use oxc_ast_visit::Visit;
+use oxc_parser::Parser;
+use oxc_span::{SourceType, Span};
 
 /// Whether `node` can be run. Prints a SKIP line and returns false when not.
 fn node_available(test: &str) -> bool {
@@ -178,7 +184,7 @@ fn numbers_and_booleans_are_disguised_but_keep_their_values() {
         "no boolean disguise appeared: {out}"
     );
     assert!(
-        out.contains("0x") || out.contains('^'),
+        out.contains('^') || out.contains('-'),
         "no numeric disguise appeared: {out}"
     );
     // The numeric property key stays a plain key, and the float and bigint are
@@ -188,6 +194,98 @@ fn numbers_and_booleans_are_disguised_but_keep_their_values() {
         out.contains("9007199254740993n"),
         "the bigint was altered: {out}"
     );
+}
+
+/// The values of the numeric literals in `code` that are not a direct operand
+/// of a binary expression, so a reader sees them as plain numbers.
+fn bare_numbers(code: &str) -> Vec<f64> {
+    #[derive(Default)]
+    struct Scan {
+        operands: Vec<Span>,
+        literals: Vec<(Span, f64)>,
+    }
+    impl<'a> Visit<'a> for Scan {
+        fn visit_binary_expression(&mut self, e: &BinaryExpression<'a>) {
+            for side in [&e.left, &e.right] {
+                if let Expression::NumericLiteral(lit) = side {
+                    self.operands.push(lit.span);
+                }
+            }
+            oxc_ast_visit::walk::walk_binary_expression(self, e);
+        }
+        fn visit_numeric_literal(&mut self, lit: &NumericLiteral<'a>) {
+            self.literals.push((lit.span, lit.value));
+        }
+    }
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    assert!(ret.diagnostics.is_empty(), "output does not parse: {code}");
+    let mut scan = Scan::default();
+    scan.visit_program(&ret.program);
+    scan.literals
+        .into_iter()
+        .filter(|(span, _)| !scan.operands.contains(span))
+        .map(|(_, v)| v)
+        .collect()
+}
+
+#[test]
+fn minified_build_keeps_every_number_disguise() {
+    if !node_available("minified_build_keeps_every_number_disguise") {
+        return;
+    }
+    // The default build: VM off so the literal pass runs, minify on (the
+    // default), which reparses and reprints every number as its shortest
+    // decimal. Each value repeats so its sites land on every disguise form.
+    // The values are distinct from anything the decoder or the dead branches
+    // emit, so a bare one in the output is an integer the pass disguised and
+    // the reprint undid.
+    let values: [u64; 10] = [
+        4242,
+        7777,
+        31337,
+        65537,
+        123457,
+        9999991,
+        2147483647,
+        4294967311,
+        1099511627791,
+        9007199254740881,
+    ];
+    let items: Vec<String> = values
+        .iter()
+        .flat_map(|v| std::iter::repeat_n(v.to_string(), 12))
+        .collect();
+    let source = format!(
+        "const xs = [{}];\nglobalThis.__out = [xs.length, xs.reduce((a, b) => a + b, 0), 4242 * 2, xs[31337 % 7], 7777 > 4242];\n",
+        items.join(", ")
+    );
+    let opts = Options {
+        seed: Some(b"minified-number-seed".to_vec()),
+        vm: false,
+        ..Options::default()
+    };
+    assert!(opts.minify, "minify must be on by default");
+    let out = obfuscate_js(&source, &opts)
+        .expect("obfuscation failed")
+        .code;
+    assert_eq!(out.lines().count(), 1, "the minify step did not run: {out}");
+
+    let bare: Vec<f64> = bare_numbers(&out)
+        .into_iter()
+        .filter(|v| values.iter().any(|&n| n as f64 == *v))
+        .collect();
+    assert!(bare.is_empty(), "undisguised integers {bare:?} in: {out}");
+
+    let original = run_node(
+        &format!("{source}console.log(JSON.stringify(globalThis.__out));"),
+        "minified-numbers-original",
+    );
+    let rewritten = run_node(
+        &format!("{out}\nconsole.log(JSON.stringify(globalThis.__out));"),
+        "minified-numbers-transformed",
+    );
+    assert_eq!(rewritten, original, "runtime values differ after minify");
 }
 
 #[test]
