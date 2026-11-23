@@ -234,8 +234,12 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
 - Symptom: the app sets the title about 1 s after Ctrl+E, between the uncloak
   script's 500 ms resets, so the check races. It fails on every build,
   including the unobfuscated one.
-- Fix: 547db68. The test waits up to 5 s for the decoy title after Ctrl+E.
-  Not yet rerun on the 8137 fixture.
+- Fix: 547db68 and 8ddf4e8. 547db68 waited only for the decoy title, which is
+  still in place right after the ready signal, so the wait returned at once
+  and 1 of 6 runs still failed on the 0.5.5 release candidate at a load
+  average of 576. 8ddf4e8 waits up to 8 s for the app's title, then up to 5 s
+  for the decoy title to come back. Rerun 10 of 10 on the 8137 fixture at a
+  load average of 7 to 9; not yet rerun under heavy load.
 
 ### 11. `verify-vm.mjs` reports 46 of 48 for SystemYA
 
