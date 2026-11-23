@@ -466,3 +466,48 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   outside `{ wisp }` caller and all five browser routes pass. SystemYA's
   `estrogen.toml` still carries the old workaround and needs the new config.
   A path string such as `"/wisp/"` is still renamed; list it in `keep`.
+
+### 36. A plain canary hit is reported again as percent-encoded
+
+- Found by: website2 re-gate on the 0.5.5 release candidate, 2026-11-23.
+- Symptom: with `{"value":"bare"}` and `--canary-ignore-case`, Ruffle's
+  `2ff4ebe4b64161970b9a.wasm` printed the hit twice, once plain and once
+  `(percent-encoded)`. The file has 4 plain `bare` (`::bare_event`) and no
+  `%62%61%72%65`.
+- Cause: a file with any `%XX` escape was percent-decoded whole and scanned
+  again, so every plain match was found a second time in the decoded text.
+- Fix: ships in 0.5.5. A percent-encoded hit counts only when its matched span
+  decoded at least one escape.
+
+### 37. `obfuscate()` and the plugins ignore `ESTROGEN_BINARY`
+
+- Found by: website2 re-gate on the 0.5.5 release candidate, 2026-11-23.
+- Symptom: only the `estrogen` command read `ESTROGEN_BINARY`. A build that
+  set it and ran through the Node API or a plugin silently ran the installed
+  npm binary.
+- Fix: ships in 0.5.5. `resolveBinaryPath` reads `ESTROGEN_BINARY` when no
+  `binaryPath` is given, so the command, `obfuscate()` and every plugin run the
+  same binary; `binaryPath` wins when both are set. NODE-API.md says so, and
+  `npm run test:resolve` covers the order.
+
+### 38. A store name error does not say how to fix it
+
+- Found by: SystemYA re-gate on the 0.5.5 release candidate, 2026-11-23.
+- Symptom: with `wisp` in `[proxy] names` and no `store_tokens` entry for it,
+  the run fails on the store name `stomp-wisp-carrier` with
+  `no fixed store substitution for "wisp"` and names no fix.
+- Fix: ships in 0.5.5. The error now says to add the token to
+  `[proxy.store_tokens]`, or to list the store name in `[proxy] keep` to keep
+  its letters.
+
+### 39. CLI.md documents options the published binary does not have
+
+- Found by: vibeOS integration on npm 0.5.4, 2026-11-23.
+- Symptom: CLI.md on main documents `--report`, `--require-vm`,
+  `--max-function-source`, `--marker`, `--inline-vm`, `--canary-ignore-case`,
+  `--cloak-path`, `--cloak-api` and the `(vm)` suffix on `-v` lines. The 0.5.4
+  binary rejects each flag with `unexpected argument`, and the page gives no
+  version, so a 0.5.4 user cannot tell why.
+- Fix: ships in 0.5.5. Each of those options, the `-v` suffix and the JSON
+  report section say they were added in 0.5.5. The list comes from diffing
+  `--help` between the 0.5.4 and 0.5.5 binaries.
