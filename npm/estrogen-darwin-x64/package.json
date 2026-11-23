@@ -1,6 +1,6 @@
 {
 	"name": "@sysce/estrogen-darwin-x64",
-	"version": "0.1.0",
+	"version": "0.5.4",
 	"description": "The estrogen binary for darwin-x64. estrogen raises the cost of reading a build; it is not secrecy, and a key ships in each file.",
 	"license": "ISC",
 	"author": "David Reed",
