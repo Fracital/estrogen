@@ -395,6 +395,7 @@ impl Obfuscator {
                         let mut fr = FileReport::vendored(&vf.dest, kind, inner.is_protected());
                         fr.protection = inner.protection;
                         fr.stringified = inner.stringified;
+                        fr.plain_names = inner.plain_names;
                         fr
                     }
                     crate::options::VendorMode::Obfuscate => {
@@ -665,6 +666,7 @@ impl Obfuscator {
         let mut vm_replaced = false;
         // The functions a VM chunk turns into strings, for the CLI warning.
         let mut stringified = Vec::new();
+        let mut plain_names = Vec::new();
         // How the file is protected if a pass changes it, for the report.
         let mut protection = Protection::Markup;
         let mut edits = match kind {
@@ -696,7 +698,9 @@ impl Obfuscator {
                             code,
                             stringified: found,
                             shape,
+                            plain_names: names,
                         }) => {
+                            plain_names = names;
                             vm_replaced = true;
                             stringified = found;
                             protection = Protection::Vm(shape);
@@ -817,6 +821,7 @@ impl Obfuscator {
 
         let mut report = FileReport::obfuscated(path, kind).with_protection(protection);
         report.stringified = stringified;
+        report.plain_names = plain_names;
         let mut planned = Planned::write(report, path, self.out_bytes(&source, output));
         // A missing file is fine: another chunk may have named the same map.
         planned.remove = orphan_map;
@@ -1544,6 +1549,47 @@ mod tests {
             );
         }
         assert_eq!(snapshot(&dir), before);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_report_lists_the_names_a_vm_wrapper_keeps_plain() {
+        // A classic script's globals and a module's exports must keep their
+        // names for other scripts to link; the report names them, so a site
+        // learns `var scramjet` ships as `var scramjet;` without a canary.
+        let dir = tmp_dir();
+        fs::write(
+            dir.join("classic.js"),
+            "var scramjet = 1; function boot() { return scramjet; } let ready = boot();",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("lib.mjs"),
+            "export const epoxyInfo = {}; export default 1; export function make() {}",
+        )
+        .unwrap();
+        let report = Obfuscator::new(Options {
+            seed: Some(b"seed".to_vec()),
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        let names = |file: &str| {
+            report
+                .files
+                .iter()
+                .find(|f| f.path.ends_with(file))
+                .map(|f| f.plain_names.clone())
+                .unwrap()
+        };
+        assert_eq!(names("classic.js"), ["scramjet", "boot", "ready"]);
+        assert_eq!(names("lib.mjs"), ["epoxyInfo", "make"]);
+        let json = crate::report::run_json(Some(&report), None, &[]);
+        let files = json["files"].as_array().unwrap();
+        assert!(files
+            .iter()
+            .any(|f| f["plainNames"] == serde_json::json!(["scramjet", "boot", "ready"])));
         fs::remove_dir_all(&dir).ok();
     }
 

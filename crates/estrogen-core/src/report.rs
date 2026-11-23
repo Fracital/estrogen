@@ -103,6 +103,10 @@ pub struct FileReport {
     /// as their `toString` text, or, with `function_source` off, they read as
     /// `[native code]`. Empty for any other file.
     pub stringified: Vec<StringifiedFunction>,
+    /// For a VM chunk, the names its native wrapper keeps in plain text because
+    /// other scripts link to them: a classic script's global declarations and
+    /// a module's export names. Empty for any other file.
+    pub plain_names: Vec<String>,
     /// How it was protected, for an obfuscated file or a vendored file that
     /// was obfuscated on the way in. `None` otherwise.
     pub protection: Option<Protection>,
@@ -116,6 +120,7 @@ impl FileReport {
             kind,
             status: FileStatus::Obfuscated,
             stringified: Vec::new(),
+            plain_names: Vec::new(),
             protection: None,
         }
     }
@@ -133,6 +138,7 @@ impl FileReport {
             kind,
             status: FileStatus::Unchanged,
             stringified: Vec::new(),
+            plain_names: Vec::new(),
             protection: None,
         }
     }
@@ -144,6 +150,7 @@ impl FileReport {
             kind,
             status: FileStatus::Skipped(reason),
             stringified: Vec::new(),
+            plain_names: Vec::new(),
             protection: None,
         }
     }
@@ -157,6 +164,7 @@ impl FileReport {
             kind,
             status: FileStatus::Vendored { obfuscated },
             stringified: Vec::new(),
+            plain_names: Vec::new(),
             protection: None,
         }
     }
@@ -397,6 +405,7 @@ fn file_json(f: &FileReport, path: &dyn Fn(&std::path::Path) -> String) -> serde
         "fallback": fallback,
         "skip": skip,
         "stringified": stringified,
+        "plainNames": f.plain_names,
     })
 }
 

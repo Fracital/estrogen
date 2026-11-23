@@ -380,7 +380,8 @@ are checked. Any other nonzero exit is a failure too.
 					"via": "hi.toString()",
 					"kept": true
 				}
-			]
+			],
+			"plainNames": ["hi"]
 		},
 		{
 			"path": "dist/b.js",
@@ -389,7 +390,8 @@ are checked. Any other nonzero exit is a failure too.
 			"protection": "literals",
 			"fallback": "decorated class",
 			"skip": null,
-			"stringified": []
+			"stringified": [],
+			"plainNames": []
 		}
 	],
 	"error": null,
@@ -423,6 +425,13 @@ not change it.
 - `proxy`: the proxy name rename of a `[proxy]` vendor file.
 - `markup`: the HTML or SVG pass.
 - `minified`: a stylesheet or image SVG that was only minified.
+
+`plainNames` lists, for a VM chunk, the names its native wrapper keeps in plain
+text because other scripts link to them: a classic script's `var`, `function`,
+`let`, `const` and `class` declarations, and a module's export names. A
+classic `var scramjet=1` ships as `var scramjet;` and is listed here. To rename
+such a name, every file that uses it must be renamed with it: list it in
+`[proxy] names` with `scope = "build"` (see [Proxy name rename](PROXY-NAMES.md)).
 
 When a canary or an error stops the run, `summary` and `roots` are `null`,
 `files` is empty, and `error` has `kind` (`canary` or `error`), `message`, and

@@ -102,6 +102,8 @@ pub fn compile_program(
         uses_dynamic_import: c.uses_dynamic_import,
         exports: c.exports,
         classic: c.classic,
+        env_consts: Vec::new(),
+        export_consts: Vec::new(),
     })
 }
 

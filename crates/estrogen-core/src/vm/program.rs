@@ -319,6 +319,14 @@ pub struct Program {
     /// `None` for a module. Not serialized; it drives the native shell the
     /// wrapper writes around the VM call.
     pub classic: Option<ClassicGlobals>,
+    /// The constant index of each free name in a classic script's accessor
+    /// table, in table order (`g`). The wrapper writes the table as an array,
+    /// so a name is never a plain key in the chunk; the runtime keys it here.
+    pub env_consts: Vec<usize>,
+    /// The constant index of each export name, in [`Program::exports`] order
+    /// (`x`). The runtime writes export `i` to slot `i` of the exports object,
+    /// so the wrapper reads `e[i]`, not `e["name"]`.
+    pub export_consts: Vec<usize>,
 }
 
 /// Read access to a free name: the accessor table needs `() => name`.
@@ -355,8 +363,9 @@ pub struct ClassicGlobals {
 impl Program {
     /// The program as its JSON value, the exact shape the runtime consumes.
     pub fn into_json(self) -> Value {
-        // Short keys, and the unused version tag and a zero main index are left
-        // out: `l`=layout, `k`=consts, `f`=functions, `m`=mainIndex.
+        // Short keys, and the unused version tag, a zero main index and empty
+        // name slots are left out: `l`=layout, `k`=consts, `f`=functions,
+        // `m`=mainIndex, `g`=accessor table names, `x`=export names.
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
@@ -366,6 +375,14 @@ impl Program {
         );
         if self.main_index > 0 {
             obj.insert("m".to_string(), Value::from(self.main_index as u64));
+        }
+        for (key, slots) in [("g", &self.env_consts), ("x", &self.export_consts)] {
+            if !slots.is_empty() {
+                obj.insert(
+                    key.to_string(),
+                    Value::Array(slots.iter().map(|&i| Value::from(i as u64)).collect()),
+                );
+            }
         }
         Value::Object(obj)
     }

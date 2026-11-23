@@ -1328,7 +1328,7 @@
 		buildClass,
 		moduleCtx,
 	) {
-		moduleCtx.exports[consts[arg]] = frame.stack.pop();
+		moduleCtx.exports[moduleCtx.exportSlot[consts[arg]]] = frame.stack.pop();
 	};
 
 	HANDLERS[OP_CALL] = function (
@@ -1940,8 +1940,9 @@
 		const moduleCtx = {
 			meta: opts.meta,
 			exports: opts.exports,
+			exportSlot: null,
 			loadImport: opts.import,
-			env: opts.env,
+			env: null,
 		};
 		const stepCap =
 			typeof opts.budget === 'number' &&
@@ -1950,6 +1951,24 @@
 				? opts.budget
 				: 0;
 		const consts = program.k.map(decodeConst);
+		// The wrapper passes the accessor table as an array and reads exports by
+		// slot, so it never spells a name; `g` and `x` give each position's name
+		// as a constant index.
+		if (opts.env) {
+			const env = Object.create(null);
+			const names = program.g || [];
+			for (let i = 0; i < names.length; i++) {
+				env[consts[names[i]]] = opts.env[i];
+			}
+			moduleCtx.env = env;
+		}
+		if (program.x) {
+			const slots = Object.create(null);
+			for (let i = 0; i < program.x.length; i++) {
+				slots[consts[program.x[i]]] = i;
+			}
+			moduleCtx.exportSlot = slots;
+		}
 		// Each function's code ships as base64 of unsigned LEB128 varints. Unpack
 		// it once here to a number array so the dispatch loop reads numbers. The
 		// accumulator is arithmetic, not 32-bit bitwise, so an operand up to 2^53

@@ -494,7 +494,9 @@ Falls back (declines, so the literal and name passes run instead):
   `export { a as b }` list, `export default`, and a declaration-form
   `export function`/`export class` compile through the hybrid
   wrapper: the VM writes each binding's final value to the exports object, which
-  the wrapper re-exports. A `let` export reassigned after an importer reads it
+  the wrapper re-exports. The object is indexed by slot
+  (`export const a=e[0]`), and the encrypted program maps each export name to
+  its slot, so an export name is spelled once, in the `export` statement. A `let` export reassigned after an importer reads it
   reflects only that final value, since the full live-binding loader is not
   ported.
 - A `break`/`continue` inside a `finally` that leaves it (which would abandon the
@@ -691,7 +693,9 @@ wrapper keeps them native, so the engine itself runs GlobalDeclarationInstantiat
   would, so a global `let` from another script wins over a global object
   property, a read in the TDZ throws, a write to a `const` throws, and a sloppy
   write to an undeclared name creates a global. The cost is that each free name
-  the chunk uses is spelled in the wrapper.
+  the chunk uses is spelled in the wrapper, once, inside its own accessors. The
+  table is an array, and the encrypted program maps each entry to its name, so
+  the name is not repeated as a property key.
 - Each `let`, `const` and `class` is a native declaration, `let x=S();`, in the
   order the main initializes them. The main runs in steps: each `S()` runs it up
   to the next binding and returns that binding's value, and a last `S()` runs the

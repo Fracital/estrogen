@@ -74,6 +74,11 @@ pub enum VmOutcome {
         stringified: Vec<StringifiedFunction>,
         /// How the replacement runs.
         shape: ChunkShape,
+        /// The names the native code around the VM spells because other
+        /// scripts link to them: a classic script's global declarations and a
+        /// module's export names, in source order. Renaming one needs every
+        /// file that uses it renamed too (`[proxy] scope = "build"`).
+        plain_names: Vec<String>,
     },
     /// The VM declined the chunk, with the reason. The caller falls back to
     /// the literal pool.
@@ -261,10 +266,35 @@ fn compile_chunk(
         main_is_async: program.functions[program.main_index].is_async,
         classic: program.classic.take(),
     };
+    let mut plain_names: Vec<String> = Vec::new();
+    let declared = module
+        .classic
+        .iter()
+        .flat_map(|c| c.var_scoped.iter().chain(&c.lexicals).map(|(name, _)| name));
+    for name in declared.chain(module.exports.iter().filter(|n| *n != "default")) {
+        if !plain_names.contains(name) {
+            plain_names.push(name.clone());
+        }
+    }
     // Which opcode handlers this chunk needs, computed before the program is
     // consumed into JSON, so the emitted runtime drops the handlers it never
     // dispatches.
     let used = program.used_opcode_names();
+    // The accessor table and the exports object are indexed by position, so
+    // the wrapper never writes a global or export name as a plain key; the
+    // program, which ships encrypted, maps each position to its name.
+    if let Some(classic) = &module.classic {
+        program.env_consts = classic
+            .access
+            .keys()
+            .map(|name| program.consts.add_str(name))
+            .collect();
+    }
+    program.export_consts = module
+        .exports
+        .iter()
+        .map(|name| program.consts.add_str(name))
+        .collect();
     let json = program.into_json_string();
     let code = emit_chunk(
         &json,
@@ -280,6 +310,7 @@ fn compile_chunk(
             code,
             stringified: found.functions,
             shape,
+            plain_names,
         },
         Err(reason) => VmOutcome::Declined(reason),
     })
@@ -559,19 +590,21 @@ fn emit_chunk(
         let mut const_bindings = Vec::new();
         let mut spec_decls = Vec::new();
         let mut spec_exports = Vec::new();
-        let mut default_literal = None;
+        let mut default_slot = None;
+        // Export `i` is in slot `i` (the program's `x` maps each name to its
+        // slot), so the public name appears once, where the module interface
+        // needs it, and not again as a property key.
         for (i, name) in module.exports.iter().enumerate() {
-            let literal = serde_json::to_string(name).expect("export name JSON");
             if name == "default" {
-                default_literal = Some(literal);
+                default_slot = Some(i);
             } else if is_plain_identifier_name(name)
                 && !is_reserved_word(name)
                 && !imports.bindings.iter().any(|b| b == name)
             {
-                const_bindings.push(format!("{name}={exports_name}[{literal}]"));
+                const_bindings.push(format!("{name}={exports_name}[{i}]"));
             } else {
                 let tmp = fresh(&format!("{exports_name}x{i}"), source, &pool_name);
-                spec_decls.push(format!("{tmp}={exports_name}[{literal}]"));
+                spec_decls.push(format!("{tmp}={exports_name}[{i}]"));
                 spec_exports.push(format!("{tmp} as {}", export_name_token(name)));
             }
         }
@@ -585,8 +618,8 @@ fn emit_chunk(
                 spec_exports.join(",")
             ));
         }
-        if let Some(literal) = default_literal {
-            export_tail.push_str(&format!("export default {exports_name}[{literal}];"));
+        if let Some(i) = default_slot {
+            export_tail.push_str(&format!("export default {exports_name}[{i}];"));
         }
     }
     let argument = if opts.is_empty() {
@@ -725,17 +758,10 @@ fn emit_classic_shell(
             out.push_str(&format!("var {name};"));
         }
     }
-    let mut env = format!("const {env_name}={{__proto__:null");
+    // An array in `classic.access` order; the program's `g` names each entry,
+    // so a free name is spelled only inside its own accessors.
+    let mut entries = Vec::with_capacity(classic.access.len());
     for (name, flags) in &classic.access {
-        // `__proto__` as a plain key would set the prototype; a computed key
-        // makes it an ordinary property.
-        let key = if name == "__proto__" {
-            "[\"__proto__\"]".to_string()
-        } else if is_plain_identifier_name(name) {
-            name.clone()
-        } else {
-            serde_json::to_string(name).expect("global name JSON")
-        };
         let slot = |flag: u8, text: String| {
             if flags & flag != 0 {
                 text
@@ -748,15 +774,15 @@ fn emit_classic_shell(
         } else {
             format!("function({param}){{\"use strict\";{name}={param}}}")
         };
-        env.push_str(&format!(
-            ",{key}:[{},{},{},{}]",
+        entries.push(format!(
+            "[{},{},{},{}]",
             slot(GLOBAL_READ, format!("()=>{name}")),
             slot(GLOBAL_WRITE, format!("{param}=>{name}={param}")),
             slot(GLOBAL_TYPEOF, format!("()=>typeof {name}")),
             slot(GLOBAL_STRICT_WRITE, strict_setter),
         ));
     }
-    env.push_str("};");
+    let env = format!("const {env_name}=[{}];", entries.join(","));
     let mut fields = vec![format!("env:{env_name}"), "self:this".to_string()];
     fields.extend(opts.iter().cloned());
     if !classic.lexicals.is_empty() {
