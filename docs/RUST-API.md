@@ -96,7 +96,9 @@ What a successful run returns: one `FileReport` per file seen, each with its
 path, kind, and a `FileStatus` of `Obfuscated`, `Vendored`, `Unchanged` or
 `Skipped`. The methods above total them; `skipped` covers a `.map`, an
 already-processed file, or a file with no pass. `has_unprotected` is true when an
-eligible file was left unchanged, which a `--check` run reports as a failure.
+eligible file was left unchanged. `check_failures` lists what a `--check` run
+fails: those files, plus each file the run would obfuscate, since over finished
+output that file never went through a run.
 
 ## Error
 

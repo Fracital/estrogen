@@ -188,17 +188,19 @@ fn run(cli: &Cli) -> Result<u8, Failed> {
             continue;
         }
         eprintln!("estrogen: {}", gate.message);
-        if gate.gate != "unprotected" {
-            for path in &gate.paths {
-                let why = report
-                    .files
-                    .iter()
-                    .find(|f| &f.path == path)
-                    .and_then(|f| f.protection.as_ref())
+        for path in &gate.paths {
+            let file = report.files.iter().find(|f| &f.path == path);
+            let why = if gate.gate == "unprotected" {
+                match file.map(|f| &f.status) {
+                    Some(FileStatus::Obfuscated) => "  (not obfuscated yet)".to_string(),
+                    _ => "  (no pass would change it)".to_string(),
+                }
+            } else {
+                file.and_then(|f| f.protection.as_ref())
                     .map(protection_note)
-                    .unwrap_or_default();
-                eprintln!("  {}{why}", display_path(path));
-            }
+                    .unwrap_or_default()
+            };
+            eprintln!("  {}{why}", display_path(path));
         }
     }
     Ok(gates.first().map_or(EXIT_OK, |g| g.exit))
@@ -214,18 +216,20 @@ fn gates(
     max_function_source: Option<usize>,
 ) -> Vec<GateFailure> {
     let mut out = Vec::new();
-    if check && report.has_unprotected() {
-        let paths: Vec<_> = report
-            .unprotected()
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        out.push(GateFailure {
-            gate: "unprotected",
-            exit: EXIT_UNPROTECTED,
-            message: format!("{} eligible file(s) are unprotected", paths.len()),
-            paths,
-        });
+    if check {
+        // A file this check would obfuscate fails it as well as one no pass
+        // would change: over a finished output directory both mean the file
+        // is not protected, since estrogen's own output is skipped.
+        let failed = report.check_failures();
+        if !failed.is_empty() {
+            let paths: Vec<_> = failed.iter().map(|f| f.path.clone()).collect();
+            out.push(GateFailure {
+                gate: "unprotected",
+                exit: EXIT_UNPROTECTED,
+                message: format!("--check: {} file(s) are unprotected", paths.len()),
+                paths,
+            });
+        }
     }
     if require_vm {
         let paths: Vec<_> = report.not_vm().iter().map(|f| f.path.clone()).collect();
@@ -324,4 +328,41 @@ fn print_report(report: &Report, verbose: bool) {
 /// A path for display, relative where it reads cleanly, else as given.
 fn display_path(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use estrogen_core::report::FileReport;
+    use estrogen_core::walk::{FileKind, SkipReason};
+    use std::path::PathBuf;
+
+    fn report(files: Vec<FileReport>) -> Report {
+        let mut r = Report::new(vec![PathBuf::from("dist")]);
+        r.files = files;
+        r
+    }
+
+    #[test]
+    fn check_fails_a_raw_script_a_run_would_obfuscate() {
+        let r = report(vec![
+            FileReport::obfuscated("zz.js", FileKind::Js),
+            FileReport::skipped("app.js", FileKind::Js, SkipReason::AlreadyProcessed),
+        ]);
+        let failed = gates(&r, true, false, None);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].exit, EXIT_UNPROTECTED);
+        assert_eq!(failed[0].paths, [PathBuf::from("zz.js")]);
+        // The same report from a real run is a success.
+        assert!(gates(&r, false, false, None).is_empty());
+    }
+
+    #[test]
+    fn check_passes_finished_output() {
+        let r = report(vec![
+            FileReport::skipped("app.js", FileKind::Js, SkipReason::AlreadyProcessed),
+            FileReport::vendored("lib.js", FileKind::Js, true),
+        ]);
+        assert!(gates(&r, true, false, None).is_empty());
+    }
 }

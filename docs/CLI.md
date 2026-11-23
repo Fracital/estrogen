@@ -110,12 +110,16 @@ only.** Production builds use real randomness; a shipped build must never pass
 number of available CPUs.
 
 `--check`
-: Check only. Report what would change and run the canary check without writing
-any file. Exit nonzero if any file would fail. Use it in CI to confirm a
-directory is clean without mutating it. A JS chunk that no pass would change is
-unprotected and fails the check. An HTML or SVG file with no script, cloaked
-text, proxy name or canary, and an empty stylesheet, are skipped as `nothing to
-hide` and pass, so a second `--check` over estrogen's own output passes.
+: Check only. Run the passes and the canary check over a finished output
+directory without writing any file, and exit 2 if any file is unprotected. Use
+it in CI after the protect step. Two kinds of file fail it: one a run would
+still obfuscate, such as a raw script copied in after estrogen ran (`not
+obfuscated yet`), and an eligible JS chunk no pass would change (`no pass would
+change it`). Each is listed on stderr. estrogen's own output is skipped as
+`already obfuscated`, and an HTML or SVG file with no script, cloaked text,
+proxy name or canary, and an empty stylesheet, are skipped as `nothing to hide`,
+so a `--check` over estrogen's output passes. Changed in 0.5.6: through 0.5.5 a
+file the run would obfuscate passed the check.
 
 `--report <file>`
 : Added in 0.5.5. Write a JSON report of the run to `<file>`. Any report already
@@ -338,7 +342,8 @@ allow-list, bad arguments and an I/O error all exit 1. A run where canary
 failures and other failures both occur exits 1, and lists every file.
 
 `2`
-: `--check` found an eligible file no pass would change.
+: `--check` found an unprotected file: one a run would still obfuscate, or an
+eligible file no pass would change.
 
 `3`
 : A canary survived in the output, plain or encoded, or a file could not be

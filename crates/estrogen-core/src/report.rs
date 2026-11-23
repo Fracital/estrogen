@@ -189,6 +189,14 @@ impl FileReport {
     pub fn is_unprotected(&self) -> bool {
         matches!(self.status, FileStatus::Unchanged)
     }
+
+    /// Whether a `--check` over a finished output directory fails this file:
+    /// it is unprotected, or a run would still obfuscate it. estrogen's own
+    /// output comes back skipped as already obfuscated, so a file the check
+    /// would obfuscate is one that never went through a run.
+    pub fn fails_check(&self) -> bool {
+        matches!(self.status, FileStatus::Unchanged | FileStatus::Obfuscated)
+    }
 }
 
 /// Every file's outcome for one run, plus the roots that were walked.
@@ -262,6 +270,12 @@ impl Report {
     /// these and the run exits nonzero when the list is not empty.
     pub fn unprotected(&self) -> Vec<&FileReport> {
         self.files.iter().filter(|f| f.is_unprotected()).collect()
+    }
+
+    /// The files a `--check` fails, in walk order: see
+    /// [`FileReport::fails_check`].
+    pub fn check_failures(&self) -> Vec<&FileReport> {
+        self.files.iter().filter(|f| f.fails_check()).collect()
     }
 
     /// Whether any eligible file went unprotected.
@@ -482,6 +496,18 @@ mod tests {
         let r = report_with(vec![FileReport::obfuscated("a.js", FileKind::Js)]);
         assert!(!r.has_unprotected());
         assert_eq!(r.obfuscated(), 1);
+    }
+
+    #[test]
+    fn a_check_fails_files_a_run_would_still_obfuscate() {
+        let r = report_with(vec![
+            FileReport::obfuscated("a.js", FileKind::Js),
+            FileReport::unchanged("b.js", FileKind::Js),
+            FileReport::skipped("c.js", FileKind::Js, SkipReason::AlreadyProcessed),
+            FileReport::vendored("d.js", FileKind::Js, true),
+        ]);
+        let failed: Vec<_> = r.check_failures().iter().map(|f| f.path.clone()).collect();
+        assert_eq!(failed, [PathBuf::from("a.js"), PathBuf::from("b.js")]);
     }
 
     #[test]

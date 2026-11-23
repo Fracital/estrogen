@@ -122,8 +122,9 @@ works with any bundler.
 ```
 
 `npm run build` builds, then rewrites `dist` in place. `npm run check:protect`
-runs the passes and the canary check without writing anything, and exits nonzero
-if the directory would fail; use it in CI.
+runs the passes and the canary check over the protected `dist` without writing
+anything, and exits 2 if any file in it is unprotected, such as a script copied
+in after estrogen ran; use it in CI.
 
 Point estrogen at a config file for the per-site names and canary list:
 

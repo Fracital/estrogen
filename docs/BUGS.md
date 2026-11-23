@@ -23,6 +23,17 @@ npm), `released`.
   `web/scripts/verify-vm.mjs` read it. The docs now tell proxy sites to set
   `--marker`.
 
+### 45. Top-level names in a VM module stay in plain text
+
+- Found by: website2, 0.5.5 adoption, 2026-11-23.
+- Symptom: in an ES module, an import's local name, a top-level `const` and a
+  top-level function name ship as written in the VM chunk, so a canary
+  matching an identifier (`ultravioletScripts`, `uvConfigPath`) fails the run
+  with exit 3. Inner locals and property names are hidden. In a classic script
+  the same names are globals and must stay.
+- State: open. website2 runs `--canary` only over `dist/client`, so nothing it
+  serves is affected.
+
 ## Release and infrastructure
 
 These are not engine bugs, but they block or weaken a release.
@@ -585,3 +596,20 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   map, so the names it uses still match the renamed runtime. A test runs the
   repro body in node and checks the renamed name, the pooled string and the
   pooled regex.
+
+### 44. `--check` passes a raw script a run would obfuscate
+
+- Found by: Fracital, 0.5.5 adoption, 2026-11-23.
+- Symptom: `echo 'console.log("hello world")' > c/a.js; estrogen --check c`
+  prints `1 obfuscated` and exits 0, and a raw `libs/zz.js` planted in
+  Fracital's finished dist passes too, though `--help` says `--check` exits
+  nonzero if anything is unprotected.
+- Cause: the gate counted only an eligible file no pass would change. A file
+  the check run would obfuscate counted as protected, which is true of a run
+  that writes and false of a check over finished output, where estrogen's own
+  files come back skipped as `already obfuscated`.
+- Fix: on main, ships in the release after 0.5.5. `--check` also fails each
+  file it would obfuscate, exits 2, and lists every failing file on stderr as
+  `not obfuscated yet` or `no pass would change it`. A run then a `--check`
+  over the web, vibeOS, SystemYA, powerMouse and website2 dists still exits 0
+  with every file skipped.

@@ -140,9 +140,11 @@ shipped build.
 : Maximum files processed in parallel. Defaults to the CPU count.
 
 `check?: boolean`
-: Check only. Run the passes and the canary check without writing any file. The
-returned `Report` says what would change. A file that would fail rejects the
-promise.
+: Check only. Run the passes and the canary check over a finished output
+directory without writing any file. The returned `Report` says what would
+change. A file that would fail, or an unprotected file (one a run would still
+obfuscate, or an eligible file no pass would change), rejects the promise with
+exit code 2.
 
 `moduleGlobs?: string[]`
 : Explicit ES-module paths relative to the output root. Use only for chunks

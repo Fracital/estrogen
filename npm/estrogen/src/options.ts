@@ -149,8 +149,10 @@ export interface Options {
 	jobs?: number;
 
 	/**
-	 * Check mode (`--check`). Report what estrogen would do and run the canary check
-	 * without writing changes. Useful in CI to gate a build.
+	 * Check mode (`--check`). Run the passes and the canary check over a finished
+	 * output directory without writing changes, and fail with exit code 2 on any
+	 * unprotected file: one a run would still obfuscate, or an eligible file no
+	 * pass would change. Useful in CI after the protect step.
 	 */
 	check?: boolean;
 
