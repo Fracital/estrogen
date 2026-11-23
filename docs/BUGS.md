@@ -59,31 +59,6 @@ npm), `released`.
   by regex because estrogen reports no class per file.
 - State: open (tooling).
 
-### 12. Files estrogen skips are never scanned for canaries
-
-- Found by: SystemYA integration (repro in its scratchpad `repro-canary/`) and
-  the STomp demo integration, 2026-11-23.
-- Symptom: a `.wasm`, a `.gz` or any other skipped type ships with a canary
-  and the run and `--check` exit 0. In SystemYA this hides 134 of 255 hits (the
-  two epoxy wasm files carry 67 each); the STomp demo's
-  `adblock-snapshot.dat.gz` and test PEM certs leak the same way. Expected:
-  every served file is scanned, `.gz` unpacked, and a hit fails closed.
-- State: open.
-- More from website2: `--check` skips a file marked `already obfuscated`
-  without scanning it, so the CI second guard INTEGRATION.md recommends checks
-  nothing on finished output. Repro: protect `m.js`, append `/*alphacanary*/`,
-  then `estrogen --check --canary c.json` reports 1 skipped, exit 0.
-
-### 13. The canary scan matches only the literal as written
-
-- Found by: SystemYA integration, 2026-11-23.
-- Symptom: a canary percent-encoded in an `href` (`%5F` for each `_`) or
-  base64-encoded ships through the run and `--check` with exit 0. SystemYA's
-  `check-leaks.mjs` matches plain, base64 (3 alignments, standard and
-  URL-safe), URL-encoded and percent-decoded forms; estrogen matches only the
-  first.
-- State: open.
-
 ### 14. A canary hit stops at the first file and prints no summary
 
 - Found by: SystemYA and STomp demo integrations, 2026-11-23.
@@ -143,13 +118,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   `<out>.native` for that. Not a bug in the marker, but the docs do not say it.
 - State: open (docs).
 
-### 22. Canary matching is case-sensitive and the docs do not say so
-
-- Found by: website2 integration, 2026-11-23.
-- Symptom: a list entry `scramjet` misses `Scramjet`, and `ALPHACANARY` passes
-  a check for `alphacanary`. Neither CLI.md nor the JSON format mentions case.
-- State: open.
-
 ### 23. A canary list makes a run about 9 times slower
 
 - Found by: website2 integration, 2026-11-23.
@@ -160,19 +128,11 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Repro: website2 worktree `.claude/worktrees/estrogen-054-0e60b9`, commit
   cec4785, `HU_PROXY_SEED=0123456789abcdef0123456789abcdef0123456789abcdef
 npm run build`.
-- State: open.
-
-### 24. A short canary can match VM output by chance
-
-- Found by: website2 integration, 2026-11-23.
-- Symptom: VM bytecode is base64-like text, so a 4 or 5 letter canary turns
-  up by chance. website2's `/scram/scramjet_bundled.mjs` VM chunk contains
-  `...Uwcc3lQK8VYbvp+rLmicxxYfEYKF0TSEcwispsZ/...`, which matches `wisp`; with
-  10 MB of VM output a 5 letter canary hits about once per build. CLI.md and
-  SHIELD-VM.md promise no canary plaintext in a VM chunk without this caveat.
-  SystemYA requires 8 characters, or 5 with a non-base64 character. Ask: a
-  minimum length, whole-word matching, or a warning.
-- State: open.
+- State: open, not reproduced. On 8.3 MB of proxy engine JS, 0.5.5 and 55c4318
+  take 405 to 560 ms with or without a 255-entry list, so the per-canary
+  substring scan was not the cost. 55c4318 scans once per form anyway. The
+  9 times slowdown may come from website2's Node path or the markup pass's
+  per-canary loop (`pass/markup.rs`); it needs a profile of website2's build.
 
 ### 25. No way to rename a token only inside wasm internals
 
@@ -195,14 +155,24 @@ npm run build`.
   the audits (the JSON report from 15).
 - State: open.
 
-### 27. Inline `<script>` bodies in HTML are not compiled or encrypted
+### 27. Inline `<script>` bodies are protected only when they hold a canary
 
 - Found by: Fracital integration, 2026-11-23.
-- Symptom: `dist/index.html`'s inline registry script ships as written,
-  global names included (`window.__FRX_EC_KEY__`, `window.__FRX_STRINGS__`).
-  CLI.md says estrogen rewrites inline scripts, and its HTML minify text
-  ("leaving <script> intact") reads as a minify-only statement.
-- State: open, needs a repro to tell a pass bug from a docs bug.
+- Symptom: an inline script with no canary ships byte for byte, a
+  `type="module"` one included, and `-v` still reports the page as
+  `obfuscated` because HTML minify changed it. With a canary in the body, the
+  whole body gets the literal pool, never the VM, so the strict VM inventory
+  never counts an inline script. Fracital's `index.html` registry script holds
+  no canary after Fracital's own pass, so `__FRX_EC_KEY__`,
+  `__FRX_STRINGS__` and `__FRX_CFG__` ship plain in `index.html` and the served
+  app shell, with no workaround yet (Fracital commit 7be9e2c).
+- Repro: `<script>window.__APP_KEY__="secretvalue";window.__APP_MAP__={"Fracital":"x"};</script><script type="module">const s="Fracital module";console.log(s)</script>`
+  in `d/index.html`, `estrogen -v d`: both bodies unchanged. With
+  `{"canaries":[{"value":"secretvalue"}]}` the first becomes a literal-pool
+  decoder.
+- State: open. Inline scripts should take the same app path as external ones
+  (VM, then literal pool), and the report should say minified rather than
+  obfuscated when only minify changed a page (see 15).
 
 ### 28. A leading marker comment may survive HTML minify
 
@@ -311,8 +281,7 @@ expected a sequence`.
   disguised numbers shipped as plain literals. Repro: `export function f(){
 return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   `42` and `65536`.
-- Fix: uncommitted on branch `claude/eloquent-heisenberg-9128b8`. The hex form
-  is replaced by a subtraction (`(13754-13499)`); tests
+- Fix: b059a99, already released in 0.5.4 before it was reported. The hex form is replaced by a subtraction (`(13754-13499)`); tests
   `every_number_disguise_is_exact_and_survives_the_minify_reprint` and
   `minified_build_keeps_every_number_disguise` fail on the old code.
 
@@ -322,4 +291,44 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
 - Symptom: `numbers_and_booleans_are_disguised_but_keep_their_values` in
   `tests/node_decode.rs` accepted any `0x` in the output, and the decoder's own
   constants always contain `0x`.
-- Fix: with 20; the test now looks for `^` or `-`.
+- Fix: b059a99 with 20, released in 0.5.4; the test now looks for `^` or `-`.
+
+### 12. Files estrogen skips are never scanned for canaries
+
+- Found by: SystemYA integration (repro in its scratchpad `repro-canary/`) and
+  the STomp demo integration, 2026-11-23.
+- Symptom: a `.wasm`, a `.gz` or any other skipped type ships with a canary
+  and the run and `--check` exit 0. In SystemYA this hides 134 of 255 hits (the
+  two epoxy wasm files carry 67 each); the STomp demo's
+  `adblock-snapshot.dat.gz` and test PEM certs leak the same way. Expected:
+  every served file is scanned, `.gz` unpacked, and a hit fails closed.
+- Fix: 55c4318, ships in 0.5.6. Every served file is scanned, skipped types and already obfuscated files included, with `.gz` unpacked; a served `.map` is left to the run, which deletes it.
+
+### 13. The canary scan matches only the literal as written
+
+- Found by: SystemYA integration, 2026-11-23.
+- Symptom: a canary percent-encoded in an `href` (`%5F` for each `_`) or
+  base64-encoded ships through the run and `--check` with exit 0. SystemYA's
+  `check-leaks.mjs` matches plain, base64 (3 alignments, standard and
+  URL-safe), URL-encoded and percent-decoded forms; estrogen matches only the
+  first.
+- Fix: 55c4318, ships in 0.5.6. Percent-decoded text and base64 at 3 alignments in both alphabets are matched.
+
+### 22. Canary matching is case-sensitive and the docs do not say so
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: a list entry `scramjet` misses `Scramjet`, and `ALPHACANARY` passes
+  a check for `alphacanary`. Neither CLI.md nor the JSON format mentions case.
+- Fix: 55c4318, ships in 0.5.6. `--canary-ignore-case`, `"ignoreCase": true`, `[options] canary_ignore_case` and the Node option `canaryIgnoreCase`; exact case stays the default, and CLI.md says so.
+
+### 24. A short canary can match VM output by chance
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: VM bytecode is base64-like text, so a 4 or 5 letter canary turns
+  up by chance. website2's `/scram/scramjet_bundled.mjs` VM chunk contains
+  `...Uwcc3lQK8VYbvp+rLmicxxYfEYKF0TSEcwispsZ/...`, which matches `wisp`; with
+  10 MB of VM output a 5 letter canary hits about once per build. CLI.md and
+  SHIELD-VM.md promise no canary plaintext in a VM chunk without this caveat.
+  SystemYA requires 8 characters, or 5 with a non-base64 character. Ask: a
+  minimum length, whole-word matching, or a warning.
+- Fix: 55c4318, ships in 0.5.6. A canary under 8 bytes made only of base64 characters is ignored inside a run of 64 or more base64 characters and still fails anywhere else; it gets no base64 form.
