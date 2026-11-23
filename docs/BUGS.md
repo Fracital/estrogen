@@ -613,3 +613,22 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   `not obfuscated yet` or `no pass would change it`. A run then a `--check`
   over the web, vibeOS, SystemYA, powerMouse and website2 dists still exits 0
   with every file skipped.
+
+### 46. estro.help with the VM on returns literal-pool output
+
+- Found by: the user, on the live estro.help, 2026-11-23.
+- Symptom: with the VM toggle on, Obfuscate on the default sample returns
+  1794 bytes of ChaCha20 literal pool, not a VM chunk, and the summary reads
+  `1 file, 1 obfuscated, 0 skipped` either way. `console.log("hello world")`
+  does come out as a VM chunk.
+- Cause: the live site is the older 205102d deploy, whose engine declines the
+  sample and falls back to the literal pool. The current engine compiles the
+  sample. The in-memory API and the wasm binding never said when the VM
+  declined, so the page could not tell a fallback from a VM result, and the
+  site smoke test checked only that some output came back.
+- Fix: on main. `obfuscate_js` returns `vm` and `vm_declined`, the wasm result
+  carries `vm` and `vmDeclined`, and the page summary says `VM` or
+  `literal pool (the VM declined it: <reason>)`; a folder run counts files in
+  the VM and lists each declined file with its reason.
+  `web/scripts/smoke-site-browser.mjs` now fails unless the sample comes out as
+  a VM chunk. The live site still needs a new deploy.

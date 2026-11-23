@@ -425,6 +425,7 @@ function runObfuscate(): void {
 		);
 		const code = result.code as string;
 		const n = result.edits as number;
+		const declined = result.vmDeclined as string | undefined;
 		setOutputs(
 			[
 				{
@@ -438,7 +439,16 @@ function runObfuscate(): void {
 			],
 			'estrogen.zip',
 		);
-		runSummary.textContent = `1 file, ${n > 0 ? 1 : 0} obfuscated, 0 skipped`;
+		// Say which protection the file got: the VM, or the literal pool with the
+		// reason the VM declined, so a fallback never reads as a VM result.
+		const how = result.vm
+			? ', VM'
+			: declined !== undefined
+				? `, literal pool (the VM declined it: ${declined})`
+				: n > 0
+					? ', literal pool'
+					: '';
+		runSummary.textContent = `1 file, ${n > 0 ? 1 : 0} obfuscated${how}, 0 skipped`;
 		selectTab('output');
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -634,6 +644,8 @@ async function runFolder(files: NamedFile[]): Promise<void> {
 	const results: OutputFile[] = [];
 	const skipped: string[] = [];
 	let obfuscated = 0;
+	let inVm = 0;
+	const declinedPaths: string[] = [];
 	let done = 0;
 
 	for (const { path, file } of files) {
@@ -662,6 +674,9 @@ async function runFolder(files: NamedFile[]): Promise<void> {
 					map: mapOf(result),
 				};
 				if (count > 0) obfuscated += 1;
+				if (result.vm) inVm += 1;
+				else if (result.vmDeclined !== undefined && count > 0)
+					declinedPaths.push(`${path}: ${result.vmDeclined}`);
 			} catch (err) {
 				// A file that fails to parse passes through unchanged, noted as a skip.
 				const message = err instanceof Error ? err.message : String(err);
@@ -678,10 +693,18 @@ async function runFolder(files: NamedFile[]): Promise<void> {
 		if (done % 20 === 0) await new Promise((r) => setTimeout(r, 0));
 	}
 
+	const notes: string[] = [];
 	if (skipped.length > 0) {
-		skips.textContent = `Passed through unchanged (parse error):\n${skipped.join('\n')}`;
+		notes.push(`Passed through unchanged (parse error):\n${skipped.join('\n')}`);
 	}
-	const summary = `${files.length} files, ${obfuscated} obfuscated, ${skipped.length} skipped`;
+	if (declinedPaths.length > 0) {
+		notes.push(
+			`Literal pool, the VM declined them:\n${declinedPaths.join('\n')}`,
+		);
+	}
+	if (notes.length > 0) skips.textContent = notes.join('\n\n');
+	const vmPart = vmToggle.checked ? ` (${inVm} in the VM)` : '';
+	const summary = `${files.length} files, ${obfuscated} obfuscated${vmPart}, ${skipped.length} skipped`;
 	progressText.textContent = summary;
 
 	const top = files[0]?.path.split('/')[0];

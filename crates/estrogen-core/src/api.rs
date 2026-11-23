@@ -30,6 +30,12 @@ pub struct Obfuscated {
     /// replacement with no edit list, so it carries no map, and unchanged input
     /// carries none either.
     pub map: Option<String>,
+    /// Whether the result is a VM chunk.
+    pub vm: bool,
+    /// Why the VM declined the source, when `options.vm` was on and the result
+    /// fell back to the edit-and-splice path. `None` for a VM chunk and when
+    /// the VM was off.
+    pub vm_declined: Option<String>,
 }
 
 /// Obfuscate one JavaScript source string in memory.
@@ -48,14 +54,20 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
     let path = Path::new("input.js");
 
     // The VM path: a whole-file replacement, the default for a chunk it covers.
+    let mut vm_declined = None;
     if options.vm {
-        if let Some(replacement) = crate::vm::try_compile_chunk(source, options)? {
-            check_canaries(path, &replacement, options)?;
-            return Ok(Obfuscated {
-                code: replacement,
-                edits: 1,
-                map: None,
-            });
+        match crate::vm::try_compile_chunk_reporting(source, options, None, false)? {
+            crate::vm::VmOutcome::Compiled { code, .. } => {
+                check_canaries(path, &code, options)?;
+                return Ok(Obfuscated {
+                    code,
+                    edits: 1,
+                    map: None,
+                    vm: true,
+                    vm_declined: None,
+                });
+            }
+            crate::vm::VmOutcome::Declined(reason) => vm_declined = Some(reason),
         }
     }
 
@@ -68,6 +80,8 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
             code: source.to_string(),
             edits: 0,
             map: None,
+            vm: false,
+            vm_declined,
         });
     }
 
@@ -87,6 +101,8 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
                     code: minified,
                     edits: count,
                     map: None,
+                    vm: false,
+                    vm_declined,
                 });
             }
         }
@@ -97,6 +113,8 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
         code: rewritten,
         edits: count,
         map: Some(map),
+        vm: false,
+        vm_declined,
     })
 }
 
@@ -161,6 +179,29 @@ mod tests {
             "sumTo not renamed: {}",
             renamed.code
         );
+    }
+
+    #[test]
+    fn a_vm_chunk_says_so_and_a_fallback_names_the_reason() {
+        // The demo's default sample: the VM compiles it.
+        let sample = "function greet(name) {\n\tconst message = 'hello, ' + name + '!';\n\tconsole.log(message);\n\treturn message;\n}\nfunction sumTo(n) {\n\tlet total = 0;\n\tlet i = 1;\n\twhile (i <= n) {\n\t\ttotal = total + i;\n\t\ti = i + 1;\n\t}\n\treturn total;\n}\ngreet('world');\nconsole.log(sumTo(10));\n";
+        let vm = obfuscate_js(sample, &Options::default()).unwrap();
+        assert!(vm.vm);
+        assert_eq!(vm.vm_declined, None);
+
+        // A decorated class is outside the VM subset: the literal pool runs and
+        // the reason comes back.
+        let src = "function d(c) { return c; }\n@d class A { m() { return 'x'; } }\nconsole.log(new A().m());\n";
+        let fell = obfuscate_js(src, &Options::default()).unwrap();
+        assert!(!fell.vm);
+        assert!(fell.edits > 0);
+        let reason = fell.vm_declined.expect("a declined reason");
+        assert!(reason.contains("decorat"), "{reason}");
+
+        // With the VM off there is nothing to decline.
+        let off = obfuscate_js(src, &literal_opts(b"off")).unwrap();
+        assert!(!off.vm);
+        assert_eq!(off.vm_declined, None);
     }
 
     #[test]

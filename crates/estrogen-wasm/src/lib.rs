@@ -15,8 +15,9 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 /// The result handed back to JavaScript, serialized as a plain object
-/// `{ code, edits, map }`.
+/// `{ code, edits, map, vm, vmDeclined }`.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Output {
     /// The obfuscated source, or the original if nothing changed.
     code: String,
@@ -27,6 +28,12 @@ struct Output {
     /// input.
     #[serde(skip_serializing_if = "Option::is_none")]
     map: Option<String>,
+    /// Whether `code` is a VM chunk.
+    vm: bool,
+    /// Why the VM declined the source, when the VM was on and the result fell
+    /// back to the literal pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vm_declined: Option<String>,
 }
 
 /// Obfuscate one JavaScript source string.
@@ -40,8 +47,10 @@ struct Output {
 /// when `Some(true)`, renames a classic script's top-level names too (the
 /// edit-and-splice path only); the default keeps them, since they can be globals.
 ///
-/// Returns a JSON string `{"code":...,"edits":...,"map":...}` for the caller to
-/// parse; `map` is present only on an edit-and-splice result. A parse error, a
+/// Returns a JSON string `{"code":...,"edits":...,"map":...,"vm":...,
+/// "vmDeclined":...}` for the caller to parse; `map` is present only on an
+/// edit-and-splice result, and `vmDeclined` only when the VM was on and fell
+/// back, with the reason. A parse error, a
 /// pass failure, or a canary surviving in the output rejects with the engine's
 /// error string; the demo shows it and keeps the previous output.
 #[wasm_bindgen]
@@ -67,6 +76,8 @@ pub fn obfuscate(
         code: out.code,
         edits: out.edits,
         map: out.map,
+        vm: out.vm,
+        vm_declined: out.vm_declined,
     };
     serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))
 }
