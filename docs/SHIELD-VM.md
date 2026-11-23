@@ -496,7 +496,9 @@ Falls back (declines, so the literal and name passes run instead):
   wrapper: the VM writes each binding's final value to the exports object, which
   the wrapper re-exports. The object is indexed by slot
   (`export const a=e[0]`), and the encrypted program maps each export name to
-  its slot, so an export name is spelled once, in the `export` statement. A `let` export reassigned after an importer reads it
+  its slot, so an export name is spelled once, in the `export` statement. An
+  imported binding is passed as a getter in a list, and the program names each,
+  so a local name is spelled in its `import` statement and its getter only. A `let` export reassigned after an importer reads it
   reflects only that final value, since the full live-binding loader is not
   ported.
 - A `break`/`continue` inside a `finally` that leaves it (which would abandon the

@@ -104,6 +104,7 @@ pub fn compile_program(
         classic: c.classic,
         env_consts: Vec::new(),
         export_consts: Vec::new(),
+        import_consts: Vec::new(),
     })
 }
 

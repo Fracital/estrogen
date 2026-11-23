@@ -327,6 +327,9 @@ pub struct Program {
     /// (`x`). The runtime writes export `i` to slot `i` of the exports object,
     /// so the wrapper reads `e[i]`, not `e["name"]`.
     pub export_consts: Vec<usize>,
+    /// The constant index of each imported binding's local name, in the order
+    /// the wrapper passes their getters (`i`).
+    pub import_consts: Vec<usize>,
 }
 
 /// Read access to a free name: the accessor table needs `() => name`.
@@ -365,7 +368,8 @@ impl Program {
     pub fn into_json(self) -> Value {
         // Short keys, and the unused version tag, a zero main index and empty
         // name slots are left out: `l`=layout, `k`=consts, `f`=functions,
-        // `m`=mainIndex, `g`=accessor table names, `x`=export names.
+        // `m`=mainIndex, `g`=accessor table names, `x`=export names,
+        // `i`=imported binding names.
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
@@ -376,7 +380,11 @@ impl Program {
         if self.main_index > 0 {
             obj.insert("m".to_string(), Value::from(self.main_index as u64));
         }
-        for (key, slots) in [("g", &self.env_consts), ("x", &self.export_consts)] {
+        for (key, slots) in [
+            ("g", &self.env_consts),
+            ("x", &self.export_consts),
+            ("i", &self.import_consts),
+        ] {
             if !slots.is_empty() {
                 obj.insert(
                     key.to_string(),

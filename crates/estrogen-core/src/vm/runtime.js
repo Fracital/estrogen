@@ -1933,7 +1933,7 @@
 		// spread reads own properties only.
 		const opts = { __proto__: null, ...options };
 		detachPrototypes(program);
-		const globals = opts.globals || globalThis;
+		let globals = globalThis;
 		// The native module wrapper supplies these: `meta` is import.meta,
 		// `exports` is the object local exports are written to, and `loadImport`
 		// is the native dynamic import. Absent for a plain chunk.
@@ -1961,6 +1961,34 @@
 				env[consts[names[i]]] = opts.env[i];
 			}
 			moduleCtx.env = env;
+		}
+		// A module's imported bindings: getters from the wrapper, named by `i`,
+		// overlaid read-only on the global object. An ordinary prototype chain
+		// would copy a free global assignment onto the wrapper rather than write
+		// back to globalThis, so the overlay proxies the real global object.
+		if (opts.imports) {
+			const bindings = Object.create(null);
+			const names = program.i || [];
+			for (let i = 0; i < names.length; i++) {
+				Object.defineProperty(bindings, consts[names[i]], {
+					get: opts.imports[i],
+					set: () => {
+						throw new TypeError('Assignment to import binding');
+					},
+				});
+			}
+			globals = new Proxy(globalThis, {
+				get: (target, key) =>
+					Object.hasOwn(bindings, key)
+						? bindings[key]
+						: Reflect.get(target, key, target),
+				set: (target, key, value) =>
+					Object.hasOwn(bindings, key)
+						? ((bindings[key] = value), true)
+						: Reflect.set(target, key, value, target),
+				has: (target, key) =>
+					Object.hasOwn(bindings, key) || Reflect.has(target, key),
+			});
 		}
 		if (program.x) {
 			const slots = Object.create(null);

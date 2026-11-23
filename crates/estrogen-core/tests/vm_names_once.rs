@@ -107,3 +107,47 @@ fn an_export_name_ships_once_and_still_links() {
     fs::remove_file(&lib).ok();
     assert_eq!(protected, native);
 }
+
+#[test]
+fn an_import_binding_is_not_repeated_as_a_property_key() {
+    // The importer reads the binding and a real global through the overlay;
+    // assigning to the import throws.
+    let lib = tmp("dep.mjs");
+    let lib_spec =
+        serde_json::to_string(&format!("./{}", lib.file_name().unwrap().to_string_lossy()))
+            .unwrap();
+    let module = format!(
+        "import {{ wispServer }} from {lib_spec};\
+         globalThis.OUT=[wispServer.port,typeof JSON];\
+         try{{wispServer=2}}catch(e){{globalThis.OUT.push(e.constructor.name)}}\
+         export const done=true;"
+    );
+    let code = try_compile_chunk_with_kind(&module, &options(), None, true)
+        .unwrap()
+        .expect("the VM takes the module");
+    assert!(
+        !code.contains("\"wispServer\""),
+        "an import binding is a plain key in {code}"
+    );
+    assert_eq!(
+        code.matches("wispServer").count(),
+        2,
+        "expected the import statement and its getter only: {code}"
+    );
+    if !node_available() {
+        return;
+    }
+    fs::write(&lib, "export const wispServer={port:4};").unwrap();
+    let main = tmp("app.mjs");
+    let native = run(
+        &main,
+        &format!("{module}console.log(JSON.stringify(globalThis.OUT));"),
+    );
+    assert_eq!(native, r#"[4,"object","TypeError"]"#);
+    let protected = run(
+        &main,
+        &format!("{code};console.log(JSON.stringify(globalThis.OUT));"),
+    );
+    fs::remove_file(&lib).ok();
+    assert_eq!(protected, native);
+}

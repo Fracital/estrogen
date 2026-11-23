@@ -295,6 +295,11 @@ fn compile_chunk(
         .iter()
         .map(|name| program.consts.add_str(name))
         .collect();
+    program.import_consts = imports
+        .bindings
+        .iter()
+        .map(|name| program.consts.add_str(name))
+        .collect();
     let json = program.into_json_string();
     let code = emit_chunk(
         &json,
@@ -549,22 +554,16 @@ fn emit_chunk(
     // context, so a plain chunk keeps the bare `vm(program)()` call.
     let mut opts: Vec<String> = Vec::new();
     if !imports.bindings.is_empty() {
-        let globals_name = fresh(&format!("{vm_name}_g"), source, &pool_name);
-        let bindings_name = fresh(&format!("{globals_name}_i"), source, &pool_name);
-        setup.push_str(&format!("const {bindings_name}=Object.create(null);"));
-        for local in &imports.bindings {
-            let literal = serde_json::to_string(local).expect("identifier JSON");
-            setup.push_str(&format!(
-                "Object.defineProperty({bindings_name},{literal},{{get:()=>{local},set:()=>{{throw new TypeError('Assignment to import binding')}}}});"
-            ));
-        }
-        // An ordinary prototype chain would copy a free global assignment
-        // onto the wrapper rather than write back to globalThis. Proxy the real
-        // global object and overlay only the read-only imported bindings.
-        setup.push_str(&format!(
-            "const {globals_name}=new Proxy(globalThis,{{get:(target,key)=>Object.hasOwn({bindings_name},key)?{bindings_name}[key]:Reflect.get(target,key,target),set:(target,key,value)=>Object.hasOwn({bindings_name},key)?({bindings_name}[key]=value,true):Reflect.set(target,key,value,target),has:(target,key)=>Object.hasOwn({bindings_name},key)||Reflect.has(target,key)}});"
-        ));
-        opts.push(format!("globals:{globals_name}"));
+        // One getter per imported binding, in `imports.bindings` order; the
+        // program's `i` names each, and the runtime overlays them on the global
+        // object as read-only bindings. A local name is spelled only in its
+        // import statement and its getter, not again as a property key.
+        let getters: Vec<String> = imports
+            .bindings
+            .iter()
+            .map(|local| format!("()=>{local}"))
+            .collect();
+        opts.push(format!("imports:[{}]", getters.join(",")));
     }
     if module.needs_meta {
         opts.push("meta:import.meta".to_string());
