@@ -8,6 +8,10 @@
 		"type": "git",
 		"url": "git+https://github.com/Fracital/estrogen.git"
 	},
+	"homepage": "https://github.com/Fracital/estrogen#readme",
+	"bugs": {
+		"url": "https://github.com/Fracital/estrogen/issues"
+	},
 	"os": [
 		"win32"
 	],
@@ -15,7 +19,10 @@
 		"x64"
 	],
 	"files": [
-		"bin"
+		"bin/estrogen.exe"
 	],
-	"preferUnplugged": true
+	"preferUnplugged": true,
+	"scripts": {
+		"prepublishOnly": "node -e \"if (!require('fs').existsSync('bin/estrogen.exe')) { console.error('bin/estrogen.exe is missing. Copy the release binary for win32-x64 into it before publishing.'); process.exit(1); }\""
+	}
 }

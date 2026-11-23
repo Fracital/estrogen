@@ -1,7 +1,8 @@
 # Build, test, and lint estrogen on every push and pull request.
 # Runs the Rust checks on each shipped target using a native runner, so
 # cargo test runs real binaries instead of emulated ones. A separate node
-# job typechecks npm/ when it has a tsconfig.
+# job checks formatting, typechecks and builds npm/estrogen, and runs its
+# node tests that need no browser.
 name: ci
 
 on:
@@ -30,8 +31,10 @@ jobs:
             os: [divide, ci]
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+          # macos-13 was retired in December 2025; macos-15-intel is the
+          # hosted x86_64 macOS label in its place.
           - target: x86_64-apple-darwin
-            os: macos-13
+            os: macos-15-intel
           - target: aarch64-apple-darwin
             os: macos-14
           - target: x86_64-pc-windows-msvc
@@ -64,7 +67,7 @@ jobs:
         run: cargo fmt --check
 
   node:
-    name: format and npm typecheck
+    name: format, npm typecheck and node tests
     runs-on: [divide, ci]
     steps:
       - uses: actions/checkout@v4.2.2
@@ -73,6 +76,14 @@ jobs:
         with:
           node-version: '22'
 
+      # vendor.test.mjs and function-source-warning.test.mjs run the debug
+      # binary at target/debug/estrogen, and skip without it.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2.7.3
+        with:
+          key: node-tests
+
       # Prettier config and format scripts live at the repo root.
       - name: Install root tooling
         run: npm ci
@@ -80,6 +91,9 @@ jobs:
       - name: Prettier check
         run: npm run format:check
 
+      # npm ci fails until the per-target packages exist on the registry: the
+      # lockfile cannot record an optional dependency npm could not fetch, so
+      # npm ci reports it missing. npm install skips the 404 and continues.
       - name: Install the npm package
         working-directory: npm/estrogen
         run: npm ci || npm install
@@ -87,3 +101,18 @@ jobs:
       - name: Typecheck the npm package
         working-directory: npm/estrogen
         run: npm run typecheck
+
+      - name: Build the npm package
+        working-directory: npm/estrogen
+        run: npm run build
+
+      - name: Build the debug binary
+        run: cargo build --bin estrogen
+
+      # The node tests that need no browser. The browser and consumer suites
+      # need Chrome and the fixture sites, so they stay local.
+      - name: Node tests
+        working-directory: npm/estrogen
+        run: >-
+          node --test test/cloak.test.mjs test/cloak-span.test.mjs
+          test/vendor.test.mjs test/function-source-warning.test.mjs
