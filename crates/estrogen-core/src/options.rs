@@ -178,6 +178,15 @@ pub struct ProxyConfig {
     /// the rest of the string around it still is. A JS string that holds one
     /// ships encrypted. Empty by default.
     pub keep: Vec<String>,
+    /// Tokens kept where a JS token is spelled exactly the same: an object
+    /// key, a member name, a binding or reference, a label, a private name,
+    /// or a whole string or template. `keep_keys = ["wisp"]` keeps
+    /// `{ wisp: url }`, `opts.wisp` and `const { wisp } = opts`, so a caller
+    /// outside the build that passes `{ wisp }` still reaches the renamed
+    /// code, while `offlineWithWisp` and `"the wisp server"` are renamed as
+    /// before. A wasm import or export name spelled exactly the same keeps it
+    /// too. Matched with case. Empty by default.
+    pub keep_keys: Vec<String>,
     /// Tokens renamed only where nothing outside a wasm module reads them:
     /// inside wasm-bindgen glue names (`__wbg_get_options_wisp_v2`) in the
     /// module and its JS glue, and anywhere in the module's data, `name`
@@ -214,6 +223,7 @@ struct RawProxyConfig {
     store_tokens: BTreeMap<String, String>,
     store_names: Vec<String>,
     keep: Vec<String>,
+    keep_keys: Vec<String>,
     wasm_names: Vec<String>,
 }
 
@@ -229,6 +239,7 @@ impl Default for RawProxyConfig {
             store_tokens: d.store_tokens,
             store_names: d.store_names,
             keep: d.keep,
+            keep_keys: d.keep_keys,
             wasm_names: d.wasm_names,
         }
     }
@@ -249,6 +260,7 @@ impl From<RawProxyConfig> for ProxyConfig {
             store_tokens: raw.store_tokens,
             store_names: raw.store_names,
             keep: raw.keep,
+            keep_keys: raw.keep_keys,
             wasm_names: raw.wasm_names,
         }
     }
@@ -319,6 +331,7 @@ impl Default for ProxyConfig {
             .map(|v| s(v))
             .collect(),
             keep: Vec::new(),
+            keep_keys: Vec::new(),
             wasm_names: Vec::new(),
         }
     }
@@ -842,7 +855,7 @@ mod tests {
     fn an_empty_names_list_is_kept_and_wasm_names_load() {
         let path = tmp_file(
             "proxy-off.toml",
-            "[proxy]\nnames = []\nwasm_names = [\"wisp\"]\n",
+            "[proxy]\nnames = []\nwasm_names = [\"wisp\"]\nkeep_keys = [\"wisp\"]\n",
         );
         let o = Options::from_config(&path).unwrap();
         assert!(
@@ -850,6 +863,7 @@ mod tests {
             "names = [] must not fall back to the defaults"
         );
         assert_eq!(o.proxy.wasm_names, ["wisp"]);
+        assert_eq!(o.proxy.keep_keys, ["wisp"]);
         fs::remove_file(path).ok();
 
         // Left out, names is Fracital's list and wasm_names is empty.
@@ -857,6 +871,7 @@ mod tests {
         let o = Options::from_config(&path).unwrap();
         assert!(o.proxy.names.iter().any(|n| n == "scramjet"));
         assert!(o.proxy.wasm_names.is_empty());
+        assert!(o.proxy.keep_keys.is_empty());
         fs::remove_file(path).ok();
     }
 

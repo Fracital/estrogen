@@ -63,6 +63,8 @@ pub struct ProxyEngine {
     letter_canaries: Vec<String>,
     scope: ProxyScope,
     keep: Vec<String>,
+    /// Whole tokens that are never renamed, from `keep_keys`.
+    keep_keys: HashSet<String>,
     script_re: Regex,
     comment_re: Regex,
     /// The `wasm_names` alternation, or `None` when the list is empty.
@@ -158,6 +160,12 @@ impl ProxyEngine {
                 .filter(|k| !k.is_empty())
                 .cloned()
                 .collect(),
+            keep_keys: config
+                .keep_keys
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
             script_re: Regex::new(r"(?is)<script\b[^>]*>.*?</script>")
                 .expect("static script regex"),
             comment_re: Regex::new(r"(?s)<!--.*?-->").expect("static comment regex"),
@@ -201,6 +209,13 @@ impl ProxyEngine {
         self.keep.iter().any(|k| s.contains(k.as_str()))
     }
 
+    /// Whether `s` is spelled exactly as a `keep_keys` entry. Such a token
+    /// (an object key, a member or binding name, a whole string) is not
+    /// renamed, though the same letters inside a longer token are.
+    pub fn is_kept_key(&self, s: &str) -> bool {
+        self.keep_keys.contains(s)
+    }
+
     /// Whether the byte range `start..end` overlaps a kept span.
     fn overlaps(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
         spans.iter().any(|&(a, b)| start < b && a < end)
@@ -222,6 +237,9 @@ impl ProxyEngine {
     /// glue name (`__wbg_get_options_wisp_v2`), which only a wasm module's
     /// exports and its JS glue share. The spec renames the relay name there.
     fn renamed_spans(&self, s: &str) -> Vec<(usize, usize)> {
+        if self.is_kept_key(s) {
+            return Vec::new();
+        }
         let kept = self.kept_spans(s);
         let mut spans: Vec<(usize, usize)> = self
             .proxy_re
@@ -276,8 +294,11 @@ impl ProxyEngine {
     }
 
     /// Whether a string carries any proxy name, or a `wasm_names` token in a
-    /// wasm-bindgen glue name.
+    /// wasm-bindgen glue name. A `keep_keys` token carries none.
     pub fn has_proxy_name(&self, s: &str) -> bool {
+        if self.is_kept_key(s) {
+            return false;
+        }
         self.proxy_re.is_match(s)
             || self
                 .wasm_re
@@ -871,6 +892,39 @@ mod tests {
             "an interface name was renamed: {text}"
         );
         assert!(text.contains(&format!("wisp-v2 {wisp} down")), "{text}");
+    }
+
+    #[test]
+    fn a_keep_key_is_kept_only_as_a_whole_token() {
+        let config = ProxyConfig {
+            names: vec!["wisp".to_string()],
+            keep_keys: vec!["wisp".to_string()],
+            ..ProxyConfig::default()
+        };
+        let e = ProxyEngine::new(&config, &[], Some(b"keep-keys")).unwrap();
+        assert!(!e.has_proxy_name("wisp"));
+        assert_eq!(e.map_proxy_text("wisp").unwrap(), "wisp");
+        // The same letters inside a longer token, or in another case, are renamed.
+        for s in ["wispURL", "Wisp", "{ wisp: url }", "__wbg_wisp_close"] {
+            assert!(e.has_proxy_name(s), "{s}");
+            assert_ne!(e.map_proxy_text(s).unwrap(), s);
+        }
+        // A wasm export spelled exactly the key keeps it; a longer one is renamed.
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        let exports = [b"wisp".as_slice(), b"wisp_v2".as_slice()];
+        let mut body = vec![exports.len() as u8];
+        for name in exports {
+            body.push(name.len() as u8);
+            body.extend_from_slice(name);
+            body.extend_from_slice(&[0, 0]);
+        }
+        m.push(7);
+        m.push(body.len() as u8);
+        m.extend_from_slice(&body);
+        let out = e.map_wasm(&m).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\u{4}wisp"), "{text:?}");
+        assert!(!text.contains("wisp_v2"), "{text:?}");
     }
 
     #[test]

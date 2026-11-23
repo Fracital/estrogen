@@ -72,6 +72,16 @@ that holds a kept span ships encrypted. Use it for text a server outside the
 build checks, and for storage keys a browser already holds. The default is `[]`,
 and with it every mapping is the reference script's.
 
+`keep_keys`
+: Whole JS tokens that keep their letters: an object key, a member name, a
+binding or a reference, a label, a private name, or a whole string or template
+quasi spelled exactly as the entry, with case. The same letters inside a longer
+token are still renamed. With `keep_keys = ["wisp"]`, `{ wisp: url }`,
+`opts.wisp`, `const { wisp } = opts` and `"wisp"` stay, and `offlineWithWisp`,
+`OFFLINE_WISP` and `"the wisp server"` are renamed. A wasm import or export name
+spelled exactly as an entry keeps it too. Use it for an option key that a caller
+outside the build passes to a renamed module. The default is `[]`.
+
 `wasm_names`
 : Tokens renamed only where nothing outside a wasm module reads them: inside
 wasm-bindgen glue names (`__wbg_get_epoxyclientoptions_wisp_v2`), in the module
@@ -79,7 +89,8 @@ and in its JS glue alike, and anywhere in the module's data, `name` section and
 other custom sections (its error text and debug names). The module's own import
 and export names are renamed only inside `__wbg_` names. Use it for a name an
 app also passes as an option key, such as `wisp` in `{ wisp: url }`, which
-cannot be one of `names`. Fracital's script does this for `wisp`, which is
+cannot be one of `names`. It leaves the token in every other place, so a longer
+name such as `directWispURL` keeps it; `keep_keys` renames those. Fracital's script does this for `wisp`, which is
 `wasm_names = ["wisp"]`. The default is `[]`.
 
 `store_names` and `store_tokens`
@@ -105,17 +116,22 @@ server outside it checks:
 - IndexedDB and cache names. List them in `store_names` for a fixed substitute,
   or keep them to keep the name they already have.
 - An option name a caller outside the build passes. The renamed module reads the
-  renamed key.
+  renamed key. List the key in `keep_keys`.
 
 ## Example
 
 SystemYA sends every script through the VM and renames STomp, epoxy, libcurl
-and Wisp:
+and Wisp. With `wisp` in `names` alone, the renamed epoxy glue reads
+`opts.<substitute>`, so a page outside the build that calls
+`new Controller({ transport: { module, options: [{ wisp }] } })` never hands the
+relay URL over, and the service worker answers 500. `keep_keys = ["wisp"]` keeps
+that key and renames `wisp` inside every longer name:
 
 ```toml
 [proxy]
 scope = "build"
 names = ["stomp", "epoxy", "libcurl", "wisp"]
+keep_keys = ["wisp"]
 keep = [
 	"wisp-v2",
 	"holywisp.fracit.al",
@@ -150,5 +166,6 @@ wisp = "qhzv"
 ```
 
 On SystemYA's 144 served files this leaves 48 of 48 scripts in the VM, and its
-leak gate finds 1 of 572 canaries: the directory name `/vendor/rt/` in
-`<script src>` and `import` paths, which is a file path and not a name.
+leak gate finds none of its 572 canaries once the runtime folders under
+`/vendor/` take a new name each build. Its STomp smoke test opens a page through
+an outside `{ wisp }` caller and through the browser UI.

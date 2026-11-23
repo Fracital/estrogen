@@ -884,7 +884,7 @@ mod tests {
     use crate::options::Options;
     use crate::pass::ensure_js_reparses;
     use crate::walk::FileKind;
-    use std::path::Path;
+    use std::{fs, path::Path, process::Command};
 
     fn opts() -> Options {
         Options {
@@ -1017,6 +1017,67 @@ mod tests {
         assert!(out.contains(&format!("\"{s}-a\"")), "{out}");
         let out = rename("import { \"stomp-a\" as a } from \"./x.js\"; a;", &e);
         assert!(out.contains(&format!("\"{s}-a\"")), "{out}");
+    }
+
+    #[test]
+    fn rename_js_keeps_a_key_spelled_exactly_as_keep_keys() {
+        let config = crate::options::ProxyConfig {
+            scope: crate::options::ProxyScope::Build,
+            names: vec!["stomp".to_string(), "wisp".to_string()],
+            keep_keys: vec!["wisp".to_string()],
+            ..crate::options::ProxyConfig::default()
+        };
+        let e = ProxyEngine::new(&config, &[], Some(b"m3-pass-seed")).unwrap();
+        let w = e.proxy_replacement("wisp").unwrap();
+        // A library that reads `wisp` from its options, and the app's longer
+        // names that carry the same letters.
+        let src = "export class Client{wisp;constructor(o){this.wisp=o.wisp;const{wisp:a}=o;this.b=o[\"wisp\"]===a&&`wisp`===\"wisp\";}}\n\
+                   export function open({wisp}){return{wisp,url:wisp};}\n\
+                   export const offlineWithWisp=1,OFFLINE_WISP=2,directWispURL=()=>\"the wisp server\",log=e=>`[wisp] ${e}`;\n";
+        let out = rename(src, &e);
+        // Ten exact tokens: the field, two member reads, two destructured
+        // keys, a computed key, a template, a string, a shorthand and a read.
+        assert_eq!(out.matches("wisp").count(), 10, "{out}");
+        for name in [
+            "offlineWithWisp",
+            "OFFLINE_WISP",
+            "directWispURL",
+            "the wisp server",
+            "[wisp]",
+        ] {
+            assert!(!out.contains(name), "{name} survived: {out}");
+        }
+        assert!(out.contains(&format!(
+            "offlineWith{}",
+            e.proxy_replacement("Wisp").unwrap()
+        )));
+        assert!(out.contains(&format!("the {w} server")));
+        // A caller outside the build still passes `{ wisp }` and gets it back.
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("estrogen-keep-keys-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lib.mjs"), &out).unwrap();
+        fs::write(
+            dir.join("main.mjs"),
+            "import{Client,open}from'./lib.mjs';const c=new Client({wisp:'wss://r/'});console.log(JSON.stringify([c.wisp,c.b,open({wisp:'u'}).url]));",
+        )
+        .unwrap();
+        let run = Command::new("node")
+            .arg(dir.join("main.mjs"))
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&dir).ok();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            r#"["wss://r/",true,"u"]"#
+        );
     }
 
     #[test]
