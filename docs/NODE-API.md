@@ -241,8 +241,9 @@ the overlay API (default: none). They map to `--cloak-target`, `--cloaks`,
 `binaryPath?: string`
 : Run this estrogen binary instead of the one from the matching
 `@sysce/estrogen-<os>-<cpu>` package. Use it for a local build, or when the
-install left out optional dependencies. The `estrogen` command reads the
-`ESTROGEN_BINARY` environment variable for the same purpose.
+install left out optional dependencies. Without it, the `ESTROGEN_BINARY`
+environment variable does the same for `obfuscate()`, every plugin and the
+`estrogen` command; `binaryPath` wins when both are set.
 
 `cwd?: string`
 : Working directory for the spawned binary. Default `process.cwd()`.

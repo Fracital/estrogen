@@ -65,16 +65,18 @@ export class MissingBinaryError extends Error {
  * binary that did not come from a per-platform package.
  */
 const OVERRIDE_HINT =
-	'To use a binary built elsewhere, set ESTROGEN_BINARY for the estrogen ' +
-	'command, or pass the binaryPath option to obfuscate() and the plugins.';
+	'To use a binary built elsewhere, set ESTROGEN_BINARY, or pass the ' +
+	'binaryPath option to obfuscate() and the plugins.';
 
 /**
  * Locate the estrogen binary for the running platform.
  *
  * Resolution order:
- * 1. `override`, when given, is returned as is (the `binaryPath` option and the
- *    bin launcher's own override use this).
- * 2. Otherwise the matching `@sysce/estrogen-<os>-<cpu>` package is resolved
+ * 1. `override`, when given, is returned as is (the `binaryPath` option uses
+ *    this).
+ * 2. Otherwise the `ESTROGEN_BINARY` environment variable, when set, so the
+ *    `estrogen` command, {@link obfuscate} and every plugin run the same binary.
+ * 3. Otherwise the matching `@sysce/estrogen-<os>-<cpu>` package is resolved
  *    through `req.resolve` and the binary path inside it is returned.
  *
  * `req` is a `require` function anchored in the launcher package, so resolution
@@ -85,6 +87,8 @@ const OVERRIDE_HINT =
  */
 export function resolveBinaryPath(req: NodeRequire, override?: string): string {
 	if (override !== undefined && override !== '') return override;
+	const fromEnv = process.env.ESTROGEN_BINARY;
+	if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
 
 	const key = targetKey();
 	const pkg = platformPackageName();

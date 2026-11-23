@@ -280,8 +280,9 @@ export interface Options {
 
 	/**
 	 * Path to the estrogen binary. Overrides the per-platform package resolution.
-	 * Set it to run a locally built binary or a stub in tests. Normally leave it
-	 * unset and let the matching `@sysce/estrogen-<os>-<cpu>` package provide it.
+	 * Set it to run a locally built binary or a stub in tests. When unset, the
+	 * `ESTROGEN_BINARY` environment variable is used if set, and otherwise the
+	 * matching `@sysce/estrogen-<os>-<cpu>` package provides it.
 	 */
 	binaryPath?: string;
 

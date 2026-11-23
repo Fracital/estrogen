@@ -180,11 +180,11 @@ impl CanaryScanner {
     }
 
     fn scan_text(&self, bytes: &[u8], gzip: bool, hits: &mut Vec<Hit>) {
-        self.scan_plain(bytes, Form::Plain, gzip, hits);
+        self.scan_plain(bytes, Form::Plain, gzip, None, hits);
         if bytes.contains(&b'%') {
-            let decoded = percent_decode(bytes);
+            let (decoded, escapes) = percent_decode(bytes);
             if decoded.len() != bytes.len() {
-                self.scan_plain(&decoded, Form::PercentDecoded, gzip, hits);
+                self.scan_plain(&decoded, Form::PercentDecoded, gzip, Some(&escapes), hits);
             }
         }
         if let Some(ac) = &self.encoded {
@@ -195,11 +195,25 @@ impl CanaryScanner {
         }
     }
 
-    fn scan_plain(&self, bytes: &[u8], form: Form, gzip: bool, hits: &mut Vec<Hit>) {
+    /// Scan `bytes` with the plain needles. With `escapes`, the prefix count of
+    /// decoded `%XX` escapes from [`percent_decode`], a match counts only when
+    /// its span decoded at least one escape; a span with none is the plain text,
+    /// which the plain scan already reported.
+    fn scan_plain(
+        &self,
+        bytes: &[u8],
+        form: Form,
+        gzip: bool,
+        escapes: Option<&[u32]>,
+        hits: &mut Vec<Hit>,
+    ) {
         let Some(ac) = &self.plain else { return };
         for m in ac.find_overlapping_iter(bytes) {
             let i = m.pattern().as_usize();
             if self.short[i] && in_blob(bytes, m.start(), m.end()) {
+                continue;
+            }
+            if escapes.is_some_and(|e| e[m.end()] == e[m.start()]) {
                 continue;
             }
             push_hit(hits, &self.values[i], form, gzip);
@@ -271,7 +285,9 @@ fn base64_forms(value: &[u8], url_safe: bool) -> Vec<Vec<u8>> {
 }
 
 /// Decode `%XX` escapes; anything else, including a malformed escape, is kept.
-fn percent_decode(bytes: &[u8]) -> Vec<u8> {
+/// Also returns, for each offset into the decoded bytes and one past the end,
+/// how many decoded bytes before it came from an escape.
+fn percent_decode(bytes: &[u8]) -> (Vec<u8>, Vec<u32>) {
     let hex = |b: u8| match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -279,19 +295,25 @@ fn percent_decode(bytes: &[u8]) -> Vec<u8> {
         _ => None,
     };
     let mut out = Vec::with_capacity(bytes.len());
+    let mut escapes = Vec::with_capacity(bytes.len() + 1);
+    let mut count = 0u32;
+    escapes.push(count);
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
                 out.push(h * 16 + l);
+                count += 1;
+                escapes.push(count);
                 i += 3;
                 continue;
             }
         }
         out.push(bytes[i]);
+        escapes.push(count);
         i += 1;
     }
-    out
+    (out, escapes)
 }
 
 fn is_gzip(bytes: &[u8]) -> bool {
@@ -362,6 +384,23 @@ mod tests {
         assert_eq!(
             found(&s, html),
             [("__plant_canary_url__".into(), "percent-encoded", false)]
+        );
+    }
+
+    #[test]
+    fn a_plain_hit_is_not_reported_again_as_percent_encoded() {
+        // Bug 36: a file with a `%XX` escape elsewhere and the canary only in
+        // plain text reported it twice, once as "percent-encoded".
+        let s = scanner(&["bare"], false);
+        let text = b"::bare_event %41%42 ::bare_event";
+        assert_eq!(found(&s, text), [("bare".into(), "plain", false)]);
+        let both = b"::bare_event %62%61re";
+        assert_eq!(
+            found(&s, both),
+            [
+                ("bare".into(), "plain", false),
+                ("bare".into(), "percent-encoded", false)
+            ]
         );
     }
 

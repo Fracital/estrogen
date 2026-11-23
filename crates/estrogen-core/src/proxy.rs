@@ -547,7 +547,10 @@ impl ProxyEngine {
                 .get(&token.to_ascii_lowercase())
                 .ok_or_else(|| Error::Proxy {
                     message: format!(
-                        "no fixed store substitution for {token:?} in store name {s:?}"
+                        "no fixed store substitution for {token:?} in store name {s:?}; \
+                         add {lower:?} to [proxy.store_tokens], or list the store name in \
+                         [proxy] keep to keep its letters",
+                        lower = token.to_ascii_lowercase()
                     ),
                 })?;
             out.push_str(&apply_case(token, letters));
