@@ -46,8 +46,30 @@ pub(crate) fn is_cloak_or_marked(source: &str) -> bool {
     source.to_ascii_lowercase().contains("<script")
 }
 
-/// Optimize one SVG asset, returning the smaller result or `None` to keep the
-/// original.
+/// How many SVGO passes one asset gets at most. One pass is not a fixed point:
+/// on 270 icons from the consumer sites, a second pass still shrank 28 and a
+/// third shrank 1. The loop stops as soon as a pass does not shrink the result.
+const MAX_SVG_PASSES: usize = 8;
+
+/// Optimize one SVG asset to a fixed point, returning the smaller result or
+/// `None` to keep the original.
+///
+/// Runs [`optimize_svg_once`] until a pass no longer shrinks the result, at
+/// most [`MAX_SVG_PASSES`] times, so a second estrogen run over its own output
+/// has nothing left to optimize.
+pub(crate) fn optimize_svg_asset(source: &str) -> Option<String> {
+    let mut best = optimize_svg_once(source)?;
+    for _ in 1..MAX_SVG_PASSES {
+        match optimize_svg_once(&best) {
+            Some(smaller) => best = smaller,
+            None => break,
+        }
+    }
+    Some(best)
+}
+
+/// One SVGO pass over an SVG asset, returning the smaller result or `None` to
+/// keep the input.
 ///
 /// Runs the SVGO default job set over the document and reserializes it. Returns
 /// `Some(out)` only when the optimizer succeeded, the output still has an `<svg`
@@ -56,7 +78,7 @@ pub(crate) fn is_cloak_or_marked(source: &str) -> bool {
 /// result no smaller than the input. A `None` means the caller keeps the
 /// original file unchanged, so a malformed SVG fails closed to its own bytes and
 /// an already-minimal asset is left alone.
-pub(crate) fn optimize_svg_asset(source: &str) -> Option<String> {
+fn optimize_svg_once(source: &str) -> Option<String> {
     // parse returns the closure's value, or an error if the XML will not parse.
     // The closure runs the jobs and serializes, returning an error of its own on
     // a jobs or writer failure. Either error means: keep the original.
@@ -102,6 +124,31 @@ mod tests {
     </g>
 </svg>
 "##;
+
+    // website2's `src/icons/patreon.svg`. One SVGO pass leaves it shorter but
+    // not at a fixed point: before the pass loop, a second estrogen run shrank
+    // it again and reported it as obfuscated.
+    const PATREON: &str = r#"<svg viewBox="0 0 24 24">
+    <path d="M 2 3 L 2 21 L 6 21 L 6 3 L 2 3 z M 15 3 C 11.141 3 8 6.141 8 10 C 8 13.859 11.141 17 15 17 C 18.859 17 22 13.859 22 10 C 22 6.141 18.859 3 15 3 z"/>
+</svg>
+"#;
+
+    #[test]
+    fn one_pass_is_not_a_fixed_point_for_this_icon() {
+        let once = optimize_svg_once(PATREON).expect("first pass shrinks");
+        assert!(
+            optimize_svg_once(&once).is_some(),
+            "the fixture must need a second pass, or it no longer tests the loop"
+        );
+    }
+
+    #[test]
+    fn optimizing_optimized_output_changes_nothing() {
+        for svg in [FAT, PATREON] {
+            let out = optimize_svg_asset(svg).expect("shrinks");
+            assert_eq!(optimize_svg_asset(&out), None, "not idempotent: {out}");
+        }
+    }
 
     #[test]
     fn a_fat_svg_shrinks_and_stays_valid() {

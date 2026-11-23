@@ -9,7 +9,8 @@
 //! - estrogen config (`--config`, TOML): a `[names]` table, a `[[canary]]` array of
 //!   `{ value, reason }`, and an `[options]` table.
 //! - canary list (`--canary`, JSON): `{ "canaries": [ { "value", "reason" } ] }`,
-//!   the same shape as Fracital's `scripts/canary-list.json`. It overrides the
+//!   the same shape as Fracital's `scripts/canary-list.json`, or a bare array.
+//!   An entry is a `{ value, reason }` object or a plain string. It overrides the
 //!   config's canaries.
 //! - names map (`--names`, JSON): a flat `{ "from": "to" }` object. It overrides
 //!   the config's names.
@@ -28,12 +29,45 @@ use crate::error::{Error, Result};
 /// The reason is documentation carried from `canary-list.json`; estrogen checks the
 /// `value`.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(from = "CanaryEntry")]
 pub struct Canary {
     /// The literal that must not appear verbatim in a shipped file.
     pub value: String,
     /// Why it is on the list. Free text, for humans.
     #[serde(default)]
     pub reason: String,
+}
+
+/// One canary as written in a list: a plain string, or `{ value, reason }`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CanaryEntry {
+    Plain(String),
+    Full {
+        value: String,
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+impl From<CanaryEntry> for Canary {
+    fn from(entry: CanaryEntry) -> Self {
+        match entry {
+            CanaryEntry::Plain(value) => Canary {
+                value,
+                reason: String::new(),
+            },
+            CanaryEntry::Full { value, reason } => Canary { value, reason },
+        }
+    }
+}
+
+/// A canary list file: the `{ "canaries": [...] }` object or a bare array.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CanaryFile {
+    Bare(Vec<Canary>),
+    Object(CanaryList),
 }
 
 /// The canary list, as loaded from a JSON file.
@@ -51,10 +85,19 @@ impl CanaryList {
     /// Load a canary list from a JSON file.
     pub fn from_json_file(path: &Path) -> Result<CanaryList> {
         let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        let mut list: CanaryList = serde_json::from_str(&text).map_err(|e| Error::Config {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
+        let mut list = match serde_json::from_str::<CanaryFile>(&text) {
+            Ok(CanaryFile::Object(list)) => list,
+            Ok(CanaryFile::Bare(canaries)) => CanaryList { canaries },
+            Err(e) => {
+                return Err(Error::Config {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "expected {{ \"canaries\": [...] }} or a bare array, each entry a \
+                         string or {{ \"value\", \"reason\" }}: {e}"
+                    ),
+                })
+            }
+        };
         list.canaries.retain(|c| !c.value.is_empty());
         Ok(list)
     }
@@ -590,6 +633,24 @@ mod tests {
     }
 
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[test]
+    fn a_canary_list_loads_in_every_accepted_shape() {
+        for body in [
+            r#"{ "_README": "x", "canaries": [{ "value": "Fracital", "reason": "r" }, "wisp"] }"#,
+            r#"["Fracital", { "value": "wisp" }]"#,
+        ] {
+            let list = CanaryList::from_json_file(&tmp_file("c.json", body)).unwrap();
+            let values: Vec<_> = list.canaries.iter().map(|c| c.value.as_str()).collect();
+            assert_eq!(values, ["Fracital", "wisp"], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_bad_canary_list_names_the_accepted_shapes() {
+        let err = CanaryList::from_json_file(&tmp_file("c.json", "[1]")).unwrap_err();
+        assert!(err.to_string().contains("bare array"), "{err}");
+    }
 
     #[test]
     fn default_options_are_empty_and_write_no_map() {

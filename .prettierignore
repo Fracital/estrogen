@@ -11,3 +11,6 @@ npm/*/bin
 
 # wasm-pack build output
 crates/*/pkg/
+
+# Local Claude Code settings, not part of the project.
+.claude/settings.local.json
