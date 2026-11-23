@@ -11,32 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 14. A canary hit stops at the first file and prints no summary
-
-- Found by: SystemYA and STomp demo integrations, 2026-11-23.
-- Symptom: the run prints one `canary still present in <file>: "<value>"`
-  line and exits, with no `N file(s):` summary, so a gate must run estrogen a
-  second time without canaries and scan on its own to list the other hits
-  (105 more in SystemYA). Expected: every hit (file and canary), the summary,
-  then a nonzero exit.
-- State: open, in part. 83e7499 and e3c5580 list every file that holds a
-  canary (exit 3), write none of the tree, and `--report` records them. Left:
-  only the first hit in each file is reported, and no summary line prints.
-  Session `proxy-rename-vm` has the per-file part.
-- More from website2: two canaries in one stylesheet report only the first;
-  finding `scramitize` after fixing `scramjet` cost a second full build.
-
-### 16. VM global tables and classic stubs keep names in plain text
-
-- Found by: STomp demo integration, 2026-11-23.
-- Symptom: a VM chunk that reads a free global `__fooSecret` emits
-  `__fooSecret:[()=>__fooSecret,,,]` in its env table, and a classic script's
-  top-level `function secretName(){}` leaves a stub with the same name. Other
-  scripts read those globals, so they cannot be renamed one file at a time.
-- State: in progress as part of 4.
-- More from Fracital: a classic `var scramjet=1` in a VM chunk ships as
-  `var scramjet;` with no warning unless `scramjet` is a listed canary.
-
 ### 17. The markup pass leaves titles, meta content and paths plain
 
 - Found by: STomp demo integration, 2026-11-23.
@@ -47,17 +21,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   the rename from 4.
 - State: open. Part of it lands with 4.
 
-### 25. No way to rename a token only inside wasm internals
-
-- Found by: Fracital integration, 2026-11-23.
-- Symptom: `wisp` is in transport wasm error text, enum names, the name
-  section and `__wbg_*` bindgen names, but it is also the option key apps pass
-  (`{ wisp: url }`), so it cannot be a `[proxy]` name. Fracital's
-  `obfuscate-build.mjs` renames it only in wasm data and custom sections and
-  inside `__wbg_*` names, in the wasm and its JS glue. Ask: a wasm-internal
-  token list in `[proxy]`.
-- State: open, related to 4.
-
 ### 28. A leading marker comment may survive HTML minify
 
 - Found by: Fracital integration, 2026-11-23. Not reproduced.
@@ -67,23 +30,23 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   `<!--marker--><!doctype html>` strips correctly.
 - State: open, low confidence.
 
-### 29. No documented way to turn the `[proxy]` pass off
-
-- Found by: Fracital integration, 2026-11-23.
-- Symptom: options.rs gives a config without `[proxy]` Fracital's default
-  names, and it is unclear whether `names = []` means none or the defaults. The
-  0.5.4 validation configs use a dummy token
-  (`__fracital_fixture_nonexistent_proxy_token__`) that itself contains a brand
-  canary. Ask: `[proxy] enabled = false`, or document that an empty list turns
-  it off.
-- State: open.
-
 ### 31. The live injector names estrogen in every page it touches
 
 - Found by: estrogen session fixing 26, 2026-11-23.
 - Symptom: the injector adds `<script data-estrogen-injector src=".../_estrogen/injector.js">`
   to the target page, so a site that sets `--marker` still names estrogen in
   its HTML and in a served path.
+- State: open.
+
+### 32. An inline script on the literal pool keeps its comments and member names
+
+- Found by: session `proxy-rename-vm` on the STomp demo, 2026-11-23.
+- Symptom: without `--inline-vm`, an inline script takes the literal pool,
+  which encrypts strings but keeps comments and member names. In the demo's
+  `public/error.html`, `top.__pmTorClient` and a comment naming it ship
+  plain and fail the `__pmTorClient` canary. `--inline-vm` clears it.
+- Where: `crates/estrogen-core/src/pass/markup.rs`, `obfuscate_inline_js`.
+- Version: 0.5.5 and main at 8d860a2.
 - State: open.
 
 ## Release and infrastructure
@@ -378,3 +341,60 @@ npm run build`.
 - Fix: e3c5580, ships in 0.5.6. A run plans every file before it writes any;
   if one fails, nothing in the walked tree is written and every failing file
   is listed (`Error::Canaries`, exit 3, or `Error::Many`, exit 1).
+
+### 14. A canary hit stops at the first file and prints no summary
+
+- Found by: SystemYA and STomp demo integrations, 2026-11-23.
+- Symptom: the run prints one `canary still present in <file>: "<value>"`
+  line and exits, with no `N file(s):` summary, so a gate must run estrogen a
+  second time without canaries and scan on its own to list the other hits
+  (105 more in SystemYA). Expected: every hit (file and canary), the summary,
+  then a nonzero exit.
+- Fix: f959ecb, ships in 0.5.6. A run lists every canary hit, one line per
+  file and canary after a count (`4 canary hits in 2 files`), and writes
+  none of the tree. A base64 hit with no `+` or `/` is no longer reported a
+  second time as base64url.
+- More from website2: two canaries in one stylesheet report only the first;
+  finding `scramitize` after fixing `scramjet` cost a second full build.
+
+### 16. VM global tables and classic stubs keep names in plain text
+
+- Found by: STomp demo integration, 2026-11-23.
+- Symptom: a VM chunk that reads a free global `__fooSecret` emits
+  `__fooSecret:[()=>__fooSecret,,,]` in its env table, and a classic script's
+  top-level `function secretName(){}` leaves a stub with the same name. Other
+  scripts read those globals, so they cannot be renamed one file at a time.
+- Fix: 10a0431, ships in 0.5.6. The classic accessor table is an array and
+  exports read by slot (`export const epoxyInfo=$e[0]`), so each name is
+  spelled once. The JSON report lists the names a VM chunk keeps plain
+  (classic declarations, export names) as `plainNames`. 8d860a2 passes
+  import bindings as a getter list, so `wispServer` and the like are no
+  longer written as property names.
+- More from Fracital: a classic `var scramjet=1` in a VM chunk ships as
+  `var scramjet;` with no warning unless `scramjet` is a listed canary.
+
+### 25. No way to rename a token only inside wasm internals
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: `wisp` is in transport wasm error text, enum names, the name
+  section and `__wbg_*` bindgen names, but it is also the option key apps pass
+  (`{ wisp: url }`), so it cannot be a `[proxy]` name. Fracital's
+  `obfuscate-build.mjs` renames it only in wasm data and custom sections and
+  inside `__wbg_*` names, in the wasm and its JS glue. Ask: a wasm-internal
+  token list in `[proxy]`.
+- Fix: 71996a4, ships in 0.5.6. `[proxy] wasm_names` renames a token only in
+  `__wbg_` glue names and in a wasm module's data and custom sections.
+  Checked byte for byte against Fracital's script with
+  `wasm_names = ["wisp"]`.
+
+### 29. No documented way to turn the `[proxy]` pass off
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: options.rs gives a config without `[proxy]` Fracital's default
+  names, and it is unclear whether `names = []` means none or the defaults. The
+  0.5.4 validation configs use a dummy token
+  (`__fracital_fixture_nonexistent_proxy_token__`) that itself contains a brand
+  canary. Ask: `[proxy] enabled = false`, or document that an empty list turns
+  it off.
+- Fix: 71996a4, ships in 0.5.6. `[proxy] names = []` turns the rename off.
+  See docs/PROXY-NAMES.md.
