@@ -2339,6 +2339,49 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_literal_pool_body_ships_no_comment_or_member_name() {
+        // Bug 32: the literal pass encrypts strings and member names, but an
+        // inline body was not minified as an external chunk is, so a comment
+        // naming the member shipped. Without `inline_vm`, the canary passes
+        // and the body still runs.
+        let page = "<html><body><script>\n// host page's (pm/main.js __pmTorClient)\nglobalThis.top = { __pmTorClient: 7 };\nglobalThis.r = top.__pmTorClient ?? null;\n</script></body></html>";
+        let dir = tmp_dir();
+        fs::write(dir.join("error.html"), page).unwrap();
+        Obfuscator::new(Options {
+            seed: Some(b"inline-literals".to_vec()),
+            canaries: vec![canary("__pmTorClient"), canary("pm/main.js")],
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        let html = fs::read_to_string(dir.join("error.html")).unwrap();
+        assert!(!html.contains("host page"), "the comment shipped: {html}");
+        let start = html.find("<script>").unwrap() + "<script>".len();
+        let end = html.find("</script>").unwrap();
+        let body = &html[start..end];
+        assert!(!body.contains('\n'), "the body was not collapsed: {body}");
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            let out = std::process::Command::new("node")
+                .arg("-e")
+                .arg(format!("{body};console.log(globalThis.r)"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "7",
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn the_vendor_scope_renames_vendor_markup_and_wasm_as_the_reference_does() {
         // `mapProxyMarkup` and `processProxyWasmFile` run on the `vendor` globs.
         let dir = tmp_dir();

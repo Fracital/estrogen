@@ -270,7 +270,31 @@ fn run_literals(body: &str, as_module: bool, options: &Options, hint: &Path) -> 
     let path = Path::new(&name);
     let ctx = FileContext::new(path, FileKind::Js, body, options);
     let edits = LiteralsPass.collect_edits(&ctx)?;
-    edits.apply(body)
+    Ok(reprint(path, body, edits.apply(body)?, options))
+}
+
+/// Collapse an edited inline body to one line, the minify step an external
+/// chunk takes after the same pass, so the body's comments do not ship. The
+/// literal pass encrypts strings and member names but leaves comments, and a
+/// comment can name what the code hides (`// pm/main.js __pmTorClient`).
+/// Keeps `edited` when minify is off, when the pass changed nothing, when the
+/// reprint does not re-parse, or when it would spell `</script` where the
+/// edited text did not (an escaped `<\/script` printed plain would close the
+/// element early). The caller scans the page for canaries after.
+fn reprint(path: &Path, body: &str, edited: String, options: &Options) -> String {
+    if !options.minify || edited == body {
+        return edited;
+    }
+    let closes = |code: &str| code.to_ascii_lowercase().contains("</script");
+    match crate::minify::minify_js(path, &edited) {
+        Some(line)
+            if crate::pass::ensure_js_reparses(path, &line).is_ok()
+                && (closes(&edited) || !closes(&line)) =>
+        {
+            line
+        }
+        _ => edited,
+    }
 }
 
 /// Obfuscate an inline script body through the proxy transform, with the same
@@ -367,7 +391,7 @@ fn run_proxy(
     let path = Path::new(&name);
     let ctx = FileContext::new(path, FileKind::Js, body, options);
     let edits = collect_proxy_edits(&ctx, engine)?;
-    edits.apply(body)
+    Ok(reprint(path, body, edits.apply(body)?, options))
 }
 
 /// The byte range of the first `<title>`'s inner text, and the range the closing

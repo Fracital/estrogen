@@ -284,7 +284,9 @@ config equivalent is `[options] marker = "..."`.
 back to the literal pool where the VM declines. Off by default. Every inline
 script of a JavaScript type (no `type`, `module`, or a JavaScript MIME type) is
 protected either way, canary or not; by default it takes the literal pool,
-which encrypts its strings and property names. A `<script>` of another type
+which encrypts its strings and property names, and is then collapsed to one
+line like an external chunk, so its comments do not ship (`--no-minify` keeps
+them). A `<script>` of another type
 (JSON, an import map, a template) is left as written and canary scanned. Each
 inline VM chunk carries its own runtime, since an inline script cannot import
 the shared one: on SystemYA's 36 inline scripts, HTML was 16.5 KB gzip
@@ -473,7 +475,7 @@ These steps shrink output; they do not obfuscate. Turn them off with
 [Asset optimization](ASSETS.md).
 
 Every JavaScript chunk estrogen writes is a single line, both the bytecode-VM
-chunks and the literal-and-name chunks. The one place a newline appears is inside
+chunks and the literal-and-name chunks, external or inline. The one place a newline appears is inside
 a backtick template literal, where a one-byte real newline stands in for a `\n`
 escape. Turn the collapse off with `--no-minify` to keep the edit-preserving
 multi-line output and its source map.
