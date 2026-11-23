@@ -38,17 +38,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   its HTML and in a served path.
 - State: open.
 
-### 32. An inline script on the literal pool keeps its comments and member names
-
-- Found by: session `proxy-rename-vm` on the STomp demo, 2026-11-23.
-- Symptom: without `--inline-vm`, an inline script takes the literal pool,
-  which encrypts strings but keeps comments and member names. In the demo's
-  `public/error.html`, `top.__pmTorClient` and a comment naming it ship
-  plain and fail the `__pmTorClient` canary. `--inline-vm` clears it.
-- Where: `crates/estrogen-core/src/pass/markup.rs`, `obfuscate_inline_js`.
-- Version: 0.5.5 and main at 8d860a2.
-- State: open.
-
 ## Release and infrastructure
 
 These are not engine bugs, but they block or weaken a release.
@@ -398,3 +387,19 @@ npm run build`.
   it off.
 - Fix: 71996a4, ships in 0.5.6. `[proxy] names = []` turns the rename off.
   See docs/PROXY-NAMES.md.
+
+### 32. An inline script on the literal pool keeps its comments and member names
+
+- Found by: session `proxy-rename-vm` on the STomp demo, 2026-11-23.
+- Symptom: without `--inline-vm`, an inline script takes the literal pool,
+  which encrypts strings but keeps comments and member names. In the demo's
+  `public/error.html`, `top.__pmTorClient` and a comment naming it ship
+  plain and fail the `__pmTorClient` canary. `--inline-vm` clears it.
+- Where: `crates/estrogen-core/src/pass/markup.rs`, `obfuscate_inline_js`.
+- Version: 0.5.5 and main at 8d860a2.
+- Cause: the literal pass already encrypts member names
+  (`top[$x(0)]`); the comment leaked, because inline bodies skipped the
+  one-line reprint external chunks take.
+- Fix: 0b41a8b, ships in 0.5.6. Inline bodies from the literal pool and the
+  proxy transform take the same minify reprint, kept only when it re-parses
+  and adds no `</script`.
