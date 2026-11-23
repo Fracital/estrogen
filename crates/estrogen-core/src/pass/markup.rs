@@ -123,7 +123,10 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
         } else {
             body.to_string()
         };
-        let obf = if body_has_canary || !body_has_proxy {
+        // In the build scope every body takes the app transform, as every
+        // external script goes through the VM: the proxy transform is only
+        // for the `vendor` globs, which an inline script never matches.
+        let obf = if body_has_canary || !body_has_proxy || engine.build_scope() {
             // In the build scope the body is renamed first, by the same map as
             // every other file, so the protected body agrees with the scripts
             // it calls.

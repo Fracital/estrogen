@@ -976,11 +976,6 @@ impl Obfuscator {
     fn minify_css_file(&self, path: &Path) -> Result<Planned> {
         let kind = FileKind::classify(path);
         let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
-        // The build-scope rename does not rewrite stylesheets, so a proxy name in
-        // one (a class a renamed script sets) fails the build.
-        if self.proxy.build_scope() {
-            self.check_unreached_str(&source)?;
-        }
         // An empty stylesheet has nothing to minify and nothing to hide. It is
         // not an unsupported type, and not a miss for `--check` either.
         if source.trim().is_empty() {
@@ -993,12 +988,25 @@ impl Obfuscator {
         let Some(minified) = crate::pass::css::minify_css_asset(&source) else {
             // A parse error or an empty reprint: leave the stylesheet untouched,
             // reported as a skip like any file estrogen does not rewrite.
+            if self.proxy.build_scope() {
+                self.check_unreached_str(&source)?;
+            }
             return Ok(Planned::report(FileReport::skipped(
                 path,
                 kind,
                 SkipReason::Policy,
             )));
         };
+        // The build-scope rename does not rewrite stylesheets, so a proxy name
+        // in what ships (a class a renamed script sets) fails the build. The
+        // minified text is what ships, so a name in a comment does not count.
+        if self.proxy.build_scope() {
+            self.check_unreached_str(if minified.len() < source.len() {
+                &minified
+            } else {
+                &source
+            })?;
+        }
         // Fail closed: no canary may survive in the minified stylesheet.
         self.scan_canaries(path, minified.as_bytes())?;
         // Write it only when it actually shrank; an already-minimal stylesheet is
@@ -2223,6 +2231,24 @@ mod tests {
     }
 
     #[test]
+    fn build_scope_ignores_a_proxy_name_in_a_stylesheet_comment() {
+        // Minify strips the comment, so the name never ships.
+        let dir = tmp_dir();
+        fs::write(
+            dir.join("app.css"),
+            "/* style adapted from Stomp */\n.panel {\n  color: red;\n}\n",
+        )
+        .unwrap();
+        let report = build_scope(&["stomp"], &[]).obfuscate_dir(&dir).unwrap();
+        assert_eq!(report.obfuscated(), 1);
+        assert!(!fs::read_to_string(dir.join("app.css"))
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("stomp"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn build_scope_fails_closed_on_json_and_on_a_proxy_named_file() {
         let dir = tmp_dir();
         fs::write(dir.join("config.json"), "{\"stompUrl\": \"/x\"}").unwrap();
@@ -2281,6 +2307,34 @@ mod tests {
             "page not marked: {html}"
         );
         assert!(!html.to_ascii_lowercase().contains("stomp"), "{html}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_scope_sends_a_proxy_named_inline_script_to_the_app_transform() {
+        // In the vendor scope a body holding only a proxy name takes the proxy
+        // transform (renamed in place, readable). In the build scope it is
+        // renamed and then protected like any app script: the VM with
+        // `inline_vm`, so its comments and member names do not ship.
+        let page = "<html><body><script>\n// remembers the page\nwindow.__pmOpened = localStorage.getItem('stomp-tab');\n</script></body></html>";
+        let dir = tmp_dir();
+        fs::write(dir.join("index.html"), page).unwrap();
+        let mut options = Options {
+            seed: Some(b"build-scope".to_vec()),
+            inline_vm: true,
+            ..Options::default()
+        };
+        options.proxy.scope = crate::options::ProxyScope::Build;
+        options.proxy.names = vec!["stomp".to_string()];
+        Obfuscator::new(options)
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+        let html = fs::read_to_string(dir.join("index.html")).unwrap();
+        for plain in ["remembers the page", "__pmOpened", "stomp"] {
+            assert!(!html.contains(plain), "{plain} shipped: {html}");
+        }
+        assert!(html.contains("JSON.parse("), "not a VM body: {html}");
         fs::remove_dir_all(&dir).ok();
     }
 
