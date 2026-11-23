@@ -44,11 +44,18 @@ A name renamed in one file is renamed in all of them, or the run fails naming th
 file. In the build scope these fail:
 
 - A file whose own path carries a proxy name. estrogen renames references to a
-  file, not the file, so the renamed reference would 404.
+  file, not the file, so the renamed reference would 404. A site that serves
+  its proxy at a fixed path, such as `/scripts/stomp/`, lists the path in
+  `keep` (`keep = ["scripts/stomp/"]`): the path and every reference to it keep
+  their letters, and the names inside the files are still renamed.
 - A JSON file or another text file that carries a proxy name. The scripts that
-  read it are renamed and it is not.
+  read it are renamed and it is not. A file no renamed script reads a name from,
+  such as a license notice, goes in `keep_files` and ships as it is.
 
 ## Fields
+
+`scope`, `keep`, `keep_keys`, `keep_files` and `wasm_names` were added in 0.5.5,
+along with `names = []` turning the rename off. 0.5.4 has the vendor scope only.
 
 `scope`
 : `"vendor"` or `"build"`. The default is `"vendor"`.
@@ -81,6 +88,15 @@ token are still renamed. With `keep_keys = ["wisp"]`, `{ wisp: url }`,
 `OFFLINE_WISP` and `"the wisp server"` are renamed. A wasm import or export name
 spelled exactly as an entry keeps it too. Use it for an option key that a caller
 outside the build passes to a renamed module. The default is `[]`.
+
+`keep_files`
+: Globs, relative to the dist root, for text files the build scope leaves as
+they are: JSON, plain text or another type the rename does not rewrite, that
+carries a proxy name no renamed script reads. A license notice that credits
+the Wisp authors, or a v86 `fs.json` that lists a guest file named
+`g-wispch.ads`, is one: `keep_files = ["**/LICENSE*", "v86/fs.json"]`. The
+canary scan still runs over these files. A file's own path is not covered; keep
+a proxy-named path with `keep`. The default is `[]`.
 
 `wasm_names`
 : Tokens renamed only where nothing outside a wasm module reads them: inside

@@ -637,7 +637,10 @@ impl Obfuscator {
         // Decide on the path alone first, so a `.map` or an unhandled type is
         // never even read.
         if let Eligibility::Skip(reason) = eligibility(path, None) {
-            if reason == SkipReason::Policy && self.proxy.build_scope() {
+            if reason == SkipReason::Policy
+                && self.proxy.build_scope()
+                && !self.proxy.keeps_file(relative)
+            {
                 self.check_unreached_text(path)?;
             }
             return Ok(Planned::report(FileReport::skipped(
@@ -940,7 +943,7 @@ impl Obfuscator {
             .unwrap_or_default();
         Err(Error::Proxy {
             message: format!(
-                "carries a proxy name{at} in a file type the build-scope rename does not rewrite; move the text into a script or a page, or list it in [proxy] keep"
+                "carries a proxy name{at} in a file type the build-scope rename does not rewrite; move the text into a script or a page, list the text in [proxy] keep, or list the file in [proxy] keep_files if no renamed script reads a name from it"
             ),
         })
     }
@@ -2307,6 +2310,75 @@ mod tests {
             text.contains("stomp-client.js") && text.contains("file"),
             "{text}"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_scope_keep_files_leaves_text_files_and_keep_covers_paths() {
+        // Bug 40: vibeOS ships license notices and a v86 `fs.json` that name
+        // wisp, and serves its proxy at `scripts/stomp/`.
+        let keep_files = |keep: &[&str], canaries: &[&str]| {
+            Obfuscator::new(Options {
+                seed: Some(b"build-scope".to_vec()),
+                canaries: canaries.iter().map(|c| canary(c)).collect(),
+                proxy: crate::options::ProxyConfig {
+                    scope: crate::options::ProxyScope::Build,
+                    names: vec!["stomp".to_string(), "wisp".to_string()],
+                    keep: keep.iter().map(|k| k.to_string()).collect(),
+                    keep_files: vec!["**/LICENSE*".to_string(), "v86/fs.json".to_string()],
+                    ..crate::options::ProxyConfig::default()
+                },
+                ..Options::default()
+            })
+            .unwrap()
+        };
+        let dir = tmp_dir();
+        fs::write(dir.join("LICENSE.txt"), "Copyright the wisp authors.\n").unwrap();
+        fs::create_dir_all(dir.join("v86")).unwrap();
+        fs::write(dir.join("v86/fs.json"), "[\"g-wispch.ads\"]").unwrap();
+        fs::write(dir.join("other.json"), "[\"g-wispch.ads\"]").unwrap();
+        // A text file no glob lists still fails.
+        let err = keep_files(&[], &[]).obfuscate_dir(&dir).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("other.json"), "{text}");
+        assert!(
+            !text.contains("LICENSE.txt") && !text.contains("fs.json\""),
+            "{text}"
+        );
+        fs::remove_file(dir.join("other.json")).unwrap();
+        keep_files(&[], &[]).obfuscate_dir(&dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("LICENSE.txt")).unwrap(),
+            "Copyright the wisp authors.\n"
+        );
+        // The canary scan still runs over a kept file.
+        let err = keep_files(&[], &["g-wispch.ads"])
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        assert!(err.is_canary(), "{err}");
+        fs::remove_dir_all(&dir).ok();
+
+        // A proxy-named path is not a keep_files case: its references would be
+        // renamed. `keep` on the path keeps the path and every reference.
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("scripts/stomp")).unwrap();
+        fs::write(
+            dir.join("scripts/stomp/Controller.js"),
+            "export class StompController {}",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app.js"),
+            "import { StompController } from '/scripts/stomp/Controller.js';\nnew StompController();",
+        )
+        .unwrap();
+        let err = keep_files(&[], &[]).obfuscate_dir(&dir).unwrap_err();
+        assert!(err.to_string().contains("Controller.js"), "{err}");
+        keep_files(&["scripts/stomp/"], &[])
+            .obfuscate_dir(&dir)
+            .unwrap();
+        let app = fs::read_to_string(dir.join("app.js")).unwrap();
+        assert!(app.contains("/scripts/stomp/Controller.js"), "{app}");
         fs::remove_dir_all(&dir).ok();
     }
 

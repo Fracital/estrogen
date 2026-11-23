@@ -194,6 +194,13 @@ pub struct ProxyConfig {
     /// option key, such as `wisp` in `{ wisp: url }`, which cannot be one of
     /// `names`. Regex fragments, like `names`. Empty by default.
     pub wasm_names: Vec<String>,
+    /// Globs, relative to the dist root, for text files the build scope leaves
+    /// as they are: a file type the rename does not rewrite (JSON, plain text,
+    /// a license notice) that carries a proxy name but that no renamed script
+    /// reads a name from. The build-scope check that fails such a file is skipped for
+    /// these; the canary scan still runs. A file's own path is not covered:
+    /// keep a proxy-named path with `keep`. Empty by default.
+    pub keep_files: Vec<String>,
 }
 
 /// Where the `[proxy]` rename applies.
@@ -225,6 +232,7 @@ struct RawProxyConfig {
     keep: Vec<String>,
     keep_keys: Vec<String>,
     wasm_names: Vec<String>,
+    keep_files: Vec<String>,
 }
 
 impl Default for RawProxyConfig {
@@ -241,6 +249,7 @@ impl Default for RawProxyConfig {
             keep: d.keep,
             keep_keys: d.keep_keys,
             wasm_names: d.wasm_names,
+            keep_files: d.keep_files,
         }
     }
 }
@@ -262,6 +271,7 @@ impl From<RawProxyConfig> for ProxyConfig {
             keep: raw.keep,
             keep_keys: raw.keep_keys,
             wasm_names: raw.wasm_names,
+            keep_files: raw.keep_files,
         }
     }
 }
@@ -333,6 +343,7 @@ impl Default for ProxyConfig {
             keep: Vec::new(),
             keep_keys: Vec::new(),
             wasm_names: Vec::new(),
+            keep_files: Vec::new(),
         }
     }
 }

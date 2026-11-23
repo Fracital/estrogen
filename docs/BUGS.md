@@ -511,3 +511,20 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Fix: ships in 0.5.5. Each of those options, the `-v` suffix and the JSON
   report section say they were added in 0.5.5. The list comes from diffing
   `--help` between the 0.5.4 and 0.5.5 binaries.
+
+### 40. The build scope cannot serve a proxy at a path that names it
+
+- Found by: vibeOS integration, 2026-11-23.
+- Symptom: vibeOS serves `/scripts/stomp/*.js`, `/scripts/stomp/epoxy/` and
+  `/scripts/net/libcurl.{js,wasm}` at historic URLs, and ships license notices
+  and a v86 `fs.json` (`g-wispch.ads`) that name wisp. With
+  `names = ["stomp", "epoxy", "libcurl", "wisp"]` the build scope fails on
+  every one of those paths and text files, so vibeOS turned the rename off.
+- Cause: `keep` already covers both checks, but nothing said a path goes in
+  `keep`, and a text file needed every phrase listed.
+- Fix: ships in 0.5.5. `[proxy] keep_files` takes globs for text files no
+  renamed script reads a name from; the build-scope text check skips them and
+  the canary scan still runs. PROXY-NAMES.md says to list a fixed proxy path
+  in `keep` (`keep = ["scripts/stomp/"]`), which keeps the path and every
+  reference to it while the names inside the files are still renamed, and the
+  error for a text file names `keep_files`. A test covers both.

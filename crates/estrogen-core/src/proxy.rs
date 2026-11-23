@@ -58,6 +58,8 @@ pub struct ProxyEngine {
     store_tokens: BTreeMap<String, String>,
     store_names: HashSet<String>,
     vendor: GlobSet,
+    /// The `keep_files` globs: text files the build-scope check leaves alone.
+    keep_files: GlobSet,
     legal_re: Regex,
     key: [u8; 32],
     letter_canaries: Vec<String>,
@@ -117,6 +119,17 @@ impl ProxyEngine {
             .build()
             .map_err(|e| config_err(format!("proxy vendor globs: {e}")))?;
 
+        let mut keep_files = GlobSetBuilder::new();
+        for g in &config.keep_files {
+            keep_files.add(
+                Glob::new(g)
+                    .map_err(|e| config_err(format!("proxy keep_files glob {g:?}: {e}")))?,
+            );
+        }
+        let keep_files = keep_files
+            .build()
+            .map_err(|e| config_err(format!("proxy keep_files globs: {e}")))?;
+
         let key = match seed {
             Some(s) => {
                 let mut h = Sha256::new();
@@ -149,6 +162,7 @@ impl ProxyEngine {
             store_tokens: config.store_tokens.clone(),
             store_names: config.store_names.iter().cloned().collect(),
             vendor,
+            keep_files,
             legal_re: Regex::new("(?i)@license|@preserve|licen[sc]|copyright|^!")
                 .expect("static legal regex"),
             key,
@@ -230,6 +244,13 @@ impl ProxyEngine {
         // Match against the forward-slash form so the globs are portable.
         let s = path.to_string_lossy().replace('\\', "/");
         self.vendor.is_match(&s)
+    }
+
+    /// Whether a file at `path`, relative to the dist root, matches a
+    /// `keep_files` glob, so the build-scope text check leaves it alone.
+    pub fn keeps_file(&self, path: &Path) -> bool {
+        let s = path.to_string_lossy().replace('\\', "/");
+        self.keep_files.is_match(&s)
     }
 
     /// Every byte range of `s` the rename changes, in order: each proxy name
