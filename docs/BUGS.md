@@ -50,7 +50,10 @@ npm), `released`.
   second time without canaries and scan on its own to list the other hits
   (105 more in SystemYA). Expected: every hit (file and canary), the summary,
   then a nonzero exit.
-- State: open. Overlaps 5, which changes the same write path.
+- State: open, in part. 83e7499 lists every file that holds a canary
+  (exit 3) and `--report` records them; no summary line prints yet. The
+  proxy-rename branch (84f765f) computes every file before writing any and
+  finishes it.
 - More from website2: two canaries in one stylesheet report only the first;
   finding `scramitize` after fixing `scramjet` cost a second full build.
 
