@@ -249,6 +249,20 @@ leaving `<pre>`, `<textarea>`, `<script>` and `<style>` content intact. See
 minifies each stylesheet with lightningcss. CSS is not an obfuscation target, so
 this only shrinks it. See [Asset optimization](ASSETS.md).
 
+`--inline-vm`
+: Compile inline `<script>` bodies in HTML and SVG to the bytecode VM, falling
+back to the literal pool where the VM declines. Off by default. Every inline
+script of a JavaScript type (no `type`, `module`, or a JavaScript MIME type) is
+protected either way, canary or not; by default it takes the literal pool,
+which encrypts its strings and property names. A `<script>` of another type
+(JSON, an import map, a template) is left as written and canary scanned. Each
+inline VM chunk carries its own runtime, since an inline script cannot import
+the shared one: on SystemYA's 36 inline scripts, HTML was 16.5 KB gzip
+unprotected, 25 KB with the literal pool and 181 KB with `--inline-vm`. The
+config equivalent is `[options] inline_vm = true`. A page whose
+Content-Security-Policy allows inline scripts by hash needs new hashes after
+either.
+
 `--watch`
 : Watch the given directories and re-run on each change, debounced. Works with
 `estrogen` and `estrogen build`. estrogen re-obfuscates only the fresh chunks a

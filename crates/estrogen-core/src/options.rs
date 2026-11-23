@@ -289,6 +289,7 @@ struct ConfigOptions {
     optimize_svg: Option<bool>,
     minify_html: Option<bool>,
     minify_css: Option<bool>,
+    inline_vm: bool,
     top_level_names: Option<bool>,
     shared_runtime: Option<bool>,
     function_source: Option<bool>,
@@ -472,6 +473,11 @@ pub struct Options {
     /// obfuscation target, so this only shrinks it; it fails closed on a parse
     /// error (the original is kept). The CLI exposes `--no-minify-css`.
     pub minify_css: bool,
+    /// Compile inline `<script>` bodies in HTML and SVG to the bytecode VM, the
+    /// way external chunks are. Off by default: inline scripts take the literal
+    /// pool, because each inline VM chunk carries its own runtime (about 9 KB
+    /// gzip). The CLI exposes `--inline-vm`.
+    pub inline_vm: bool,
     /// Rename top-level identifiers in a classic script too, the way an ES
     /// module's already are. Off by default. A `function` or `var` at the top of
     /// a classic
@@ -535,6 +541,7 @@ impl Default for Options {
             optimize_svg: true,
             minify_html: true,
             minify_css: true,
+            inline_vm: false,
             top_level_names: false,
             shared_runtime: false,
             module_globs: Vec::new(),
@@ -586,6 +593,7 @@ impl Options {
             optimize_svg: file.options.optimize_svg.unwrap_or(true),
             minify_html: file.options.minify_html.unwrap_or(true),
             minify_css: file.options.minify_css.unwrap_or(true),
+            inline_vm: file.options.inline_vm,
             top_level_names: file.options.top_level_names.unwrap_or(false),
             shared_runtime: file.options.shared_runtime.unwrap_or(false),
             module_globs: file.options.module_globs,

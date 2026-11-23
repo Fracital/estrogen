@@ -1874,8 +1874,8 @@ mod tests {
         let dir = tmp_dir();
         let svg = dir.join("cloak.svg");
         // A cloak: lots of whitespace the optimizer would collapse, but it carries
-        // an inline script, so the optimizer leaves it for the markup pass. The
-        // markup pass has no canary to act on here, so the file is unchanged.
+        // an inline script, so the optimizer leaves it for the markup pass, which
+        // protects the script body and keeps the rest of the document as is.
         let src =
             "<svg xmlns=\"http://www.w3.org/2000/svg\">\n    <script>var a = 1;</script>\n</svg>\n";
         fs::write(&svg, src).unwrap();
@@ -1887,9 +1887,12 @@ mod tests {
         .unwrap();
         obf.obfuscate_dir(&dir).unwrap();
 
-        // Untouched: optimization skipped the cloak and the markup pass found no
-        // canary to neutralize.
-        assert_eq!(fs::read_to_string(&svg).unwrap(), src);
+        // Not optimized: the whitespace around the script survives. The script
+        // body itself is protected.
+        let out = fs::read_to_string(&svg).unwrap();
+        assert!(out.contains("\n    <script>"), "{out}");
+        assert!(out.ends_with("</script>\n</svg>\n"), "{out}");
+        assert!(!out.contains("var a = 1"), "{out}");
         fs::remove_dir_all(&dir).ok();
     }
 

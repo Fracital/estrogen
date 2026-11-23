@@ -183,6 +183,11 @@ pub struct Common {
     #[arg(long = "no-minify-css")]
     pub no_minify_css: bool,
 
+    /// Compile inline `<script>` bodies to the bytecode VM too. By default they
+    /// take the literal pool, since each inline VM chunk carries its own runtime
+    #[arg(long = "inline-vm")]
+    pub inline_vm: bool,
+
     /// Watch the directories and re-run on each change until stopped.
     #[arg(long = "watch")]
     pub watch: bool,
@@ -291,6 +296,9 @@ impl Cli {
         }
         if common.no_minify_css {
             options.minify_css = false;
+        }
+        if common.inline_vm {
+            options.inline_vm = true;
         }
 
         if let Some(target) = &common.cloak_target {

@@ -3,8 +3,8 @@
 //! Spec: the `obfuscate-build.mjs` header and `neutralizeTitleMeta`,
 //! `processHtmlFile`, `obfuscateInlineScript`, `obfuscateSvg`, `xmlScriptToJs`,
 //! `decodeXmlEntities`, `wrapCdata`, `insertSvgMarker`. For an HTML shell it
-//! neutralizes a canary `<title>` or description `<meta>` and encrypts the
-//! canary-bearing inline `<script>` the same way as a JS chunk. For an SVG cloak
+//! neutralizes a canary `<title>` or description `<meta>` and protects each
+//! inline JavaScript `<script>` the same way as a JS chunk. For an SVG cloak
 //! served as `image/svg+xml` it does the same, with two XML twists: the inline
 //! `<script>` body is XML, so entities are decoded (`&amp;` to `&`) and any
 //! CDATA section is taken literally before obfuscating, which recovers the exact
@@ -12,12 +12,16 @@
 //! and `&`, is re-emitted inside `<![CDATA[ ... ]]>`, with any `]]>` split across
 //! CDATA sections.
 //!
-//! The inline script is obfuscated by reusing [`crate::pass::literals`]: the
-//! recovered JS text is run through the literal pool pass and the result is
-//! spliced back. Proxy-name renaming in markup (`mapProxyMarkup`) and the proxy
-//! transform for inline scripts are the names pass ([`crate::pass::names`]), not
-//! here, so a script that carries only a proxy name and no canary is left for
-//! that pass.
+//! The reference obfuscates an inline script only when its body carries a
+//! canary. estrogen goes further: every inline script of a JavaScript type is
+//! protected whether or not it holds a canary, with the literal pool
+//! ([`crate::pass::literals`]) by default, or the bytecode VM first when
+//! `inline_vm` is on. Otherwise a page's inline config (`window.__APP_KEY__ = "..."`)
+//! ships plain whenever no canary happens to name it. A body that carries only a
+//! proxy name and no canary takes the proxy transform
+//! ([`crate::pass::names`]), as in the reference. A `<script>` whose `type` is
+//! not JavaScript (JSON, an import map, a template) is left alone; the canary
+//! scan still covers it.
 //!
 //! estrogen edits the source by byte range; it does not rebuild the document. Tag
 //! scanning is case-insensitive through an ASCII-lowercased copy of the source,
@@ -43,11 +47,12 @@ const NEUTRAL_DESC: &str = "A fast, private workspace.";
 
 /// Collect the HTML or SVG markup pass edits for one file.
 ///
-/// Neutralizes a canary `<title>` or description `<meta>`, and obfuscates each
-/// inline `<script>` that leaks a canary or a proxy name. A canary body takes
-/// the app (literal pool) transform; a proxy-only body takes the proxy
-/// transform, matching the reference `obfuscateInlineScript`. The build-wide
-/// `engine` renames proxy names consistently with the JS files.
+/// Neutralizes a canary `<title>` or description `<meta>`, and protects each
+/// inline JavaScript `<script>`. A body with no proxy name, or with a canary,
+/// takes the app transform (literal pool, or VM with `inline_vm`); a proxy-only
+/// body takes the
+/// proxy transform, matching the reference `obfuscateInlineScript`. The
+/// build-wide `engine` renames proxy names consistently with the JS files.
 pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> Result<EditSet> {
     // Already processed: the decoder a first run added must not be re-wrapped.
     if crate::watermark::marked_markup(ctx.source, ctx.kind == FileKind::Svg) {
@@ -87,36 +92,35 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
         }
     }
 
-    // Inline <script>s that leak a canary.
+    // Inline JavaScript <script>s.
     for script in find_scripts(source, &lower) {
         let attrs_src = &source[script.attrs.clone()];
         let attrs_low = &lower[script.attrs.clone()];
         if attr_value(attrs_low, "src").is_some() {
             continue; // external script
         }
+        let script_type = attr_value(attrs_low, "type").map(|r| attrs_src[r].trim());
+        if !is_js_type(script_type) {
+            continue; // JSON, an import map, a template: not run as JS
+        }
         let body = &source[script.body.clone()];
         if body.trim().is_empty() {
             continue;
         }
-        // A canary body takes the app (literal pool) transform; a body that
-        // only carries a proxy name takes the proxy transform, matching the
-        // reference obfuscateInlineScript. A body with neither is left as is.
+        // A body that only carries a proxy name takes the proxy transform,
+        // matching the reference obfuscateInlineScript. Every other body,
+        // canary or not, takes the app transform an external chunk takes.
         let body_has_canary = has_canary(body, ctx.options);
         let body_has_proxy = engine.has_proxy_name(body);
-        if !body_has_canary && !body_has_proxy {
-            continue;
-        }
-        let is_module = attr_value(attrs_low, "type")
-            .map(|r| attrs_src[r].eq_ignore_ascii_case("module"))
-            == Some(true);
+        let is_module = script_type.is_some_and(|t| t.eq_ignore_ascii_case("module"));
 
         let js = if is_svg {
             xml_script_to_js(body)
         } else {
             body.to_string()
         };
-        let obf = if body_has_canary {
-            obfuscate_inline_js(&js, is_module, ctx.options, &ctx.path)?
+        let obf = if body_has_canary || !body_has_proxy {
+            protect_inline_app(&js, is_module, is_svg, ctx.options, &ctx.path)?
         } else {
             obfuscate_inline_proxy(&js, is_module, ctx.options, engine, &ctx.path)?
         };
@@ -153,6 +157,61 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
     }
 
     Ok(edits)
+}
+
+/// Whether a `<script>` `type` is one the browser runs as JavaScript: none, an
+/// empty value, `module`, or a JavaScript MIME type.
+fn is_js_type(script_type: Option<&str>) -> bool {
+    let Some(t) = script_type else { return true };
+    let t = t.to_ascii_lowercase();
+    let essence = t.split(';').next().unwrap_or("").trim();
+    matches!(
+        essence,
+        "" | "module"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "text/jscript"
+            | "text/x-javascript"
+    )
+}
+
+/// Protect an inline script body with the literal pool, or, with `inline_vm`
+/// on, compile it to the bytecode VM first, falling back to the literal pool
+/// when the VM declines. The literal pool is the default because each VM chunk
+/// carries its own runtime and an inline script cannot import the shared one:
+/// on SystemYA's 36 inline scripts the VM made the HTML 181 KB gzip against
+/// 25 KB with the literal pool and 16.5 KB unprotected. In HTML the result must
+/// not contain `</script`, which
+/// would close the element early; a VM result that does falls back to the
+/// literal pool, and a literal pool result that does fails closed. An SVG body
+/// is wrapped in CDATA afterwards, so the check does not apply there.
+fn protect_inline_app(
+    js: &str,
+    is_module: bool,
+    is_svg: bool,
+    options: &Options,
+    hint: &Path,
+) -> Result<String> {
+    let closes = |code: &str| !is_svg && code.to_ascii_lowercase().contains("</script");
+    if options.vm && options.inline_vm {
+        if let Some((code, _)) =
+            crate::vm::try_compile_chunk_reporting(js, options, None, is_module)?
+        {
+            if !closes(&code) {
+                return Ok(code);
+            }
+        }
+    }
+    let code = obfuscate_inline_js(js, is_module, options, hint)?;
+    if closes(&code) {
+        return Err(Error::Engine(
+            "an inline script's protected body contains </script and would close the element",
+        ));
+    }
+    Ok(code)
 }
 
 /// Whether any canary value is a substring of `s`.
@@ -259,11 +318,35 @@ fn find_title_inner(lower: &str) -> Option<(Range<usize>, Range<usize>)> {
 
 /// Every full tag that opens with `open` (for example `<meta`), as byte ranges
 /// from the `<` through the closing `>`.
+/// The index of the `>` that ends the tag whose attributes start at `from`,
+/// skipping any `>` inside a quoted attribute value (`data-rules=".q>s"`), as
+/// the HTML tokenizer does. `None` when the tag never ends.
+fn tag_end(lower: &str, from: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => {
+                // A quote opens a value only right after `=` (spaces allowed).
+                let before = lower[from..i].trim_end();
+                if before.ends_with('=') {
+                    quote = Some(b);
+                }
+            }
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
 fn find_tags(lower: &str, open: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut pos = 0;
     while let Some(s) = lower[pos..].find(open).map(|i| i + pos) {
-        match lower[s..].find('>').map(|i| s + i) {
+        match tag_end(lower, s + open.len()) {
             Some(gt) => {
                 out.push(s..gt + 1);
                 pos = gt + 1;
@@ -287,7 +370,7 @@ fn find_scripts(_source: &str, lower: &str) -> Vec<ScriptSpan> {
     let mut pos = 0;
     while let Some(s) = lower[pos..].find("<script").map(|i| i + pos) {
         let attrs_start = s + "<script".len();
-        let gt = match lower[attrs_start..].find('>').map(|i| attrs_start + i) {
+        let gt = match tag_end(lower, attrs_start) {
             Some(g) => g,
             None => break,
         };
@@ -540,12 +623,155 @@ mod tests {
             }],
             ..Options::default()
         };
-        let clean = r#"<html><head><title>Workspace</title><script>var x = "plain";</script></head></html>"#;
+        // No script and no canary: nothing to change. A JSON block and an
+        // import map are not JavaScript and are left alone too.
+        let clean = r#"<html><head><title>Workspace</title><script type="application/json">{"a":"plain"}</script><script type="importmap">{"imports":{"x":"/x.js"}}</script></head></html>"#;
         let ctx = FileContext::new("index.html", FileKind::Html, clean, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
         let edits = collect_markup_edits(&ctx, &engine).unwrap();
         assert!(edits.is_empty());
         assert_eq!(edits.apply(clean).unwrap(), clean);
+    }
+
+    /// Run one HTML page's inline scripts in node in document order, then print
+    /// `expr`. Each body is run as written, so a VM chunk runs its own runtime.
+    fn run_inline_scripts_in_node(html: &str, expr: &str) -> Option<String> {
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("SKIP: node not found");
+            return None;
+        }
+        let lower = html.to_ascii_lowercase();
+        let mut js = String::new();
+        for script in find_scripts(html, &lower) {
+            js.push_str(&html[script.body.clone()]);
+            js.push_str("\n;\n");
+        }
+        js.push_str(&format!("console.log(JSON.stringify({expr}));\n"));
+        let dir = std::env::temp_dir().join(format!(
+            "estrogen-inline-{}-{}",
+            std::process::id(),
+            expr.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.js");
+        std::fs::write(&file, js).unwrap();
+        let output = Command::new("node").arg(&file).output().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(String::from_utf8(output.stdout).unwrap())
+    }
+
+    #[test]
+    fn an_inline_script_without_a_canary_is_protected_and_still_runs() {
+        // Fracital's case: inline config globals and a value no canary names.
+        let src = r#"<!doctype html><html><head><title>t</title><script>globalThis.__APP_KEY__="secretvalue";globalThis.__APP_MAP__={"Fracital":"x"};</script></head><body><p>hi</p></body></html>"#;
+        let o = Options {
+            seed: Some(b"inline-seed".to_vec()),
+            ..Options::default()
+        };
+        let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
+        let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+        let out = collect_markup_edits(&ctx, &engine)
+            .unwrap()
+            .apply(src)
+            .unwrap();
+        for plain in ["__APP_KEY__", "secretvalue", "__APP_MAP__"] {
+            assert!(!out.contains(plain), "{plain} shipped plain: {out}");
+        }
+        if let Some(stdout) =
+            run_inline_scripts_in_node(&out, "[globalThis.__APP_KEY__, globalThis.__APP_MAP__]")
+        {
+            assert_eq!(stdout.trim(), r#"["secretvalue",{"Fracital":"x"}]"#);
+        }
+    }
+
+    #[test]
+    fn inline_vm_compiles_an_inline_script_to_the_vm_and_it_still_runs() {
+        let src = r#"<html><head><script>globalThis.__APP_KEY__ = ["secret", "value"].join("");</script></head></html>"#;
+        let build = |inline_vm: bool| {
+            let o = Options {
+                seed: Some(b"inline-seed".to_vec()),
+                inline_vm,
+                ..Options::default()
+            };
+            let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
+            let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+            collect_markup_edits(&ctx, &engine)
+                .unwrap()
+                .apply(src)
+                .unwrap()
+        };
+        let pool = build(false);
+        let vm = build(true);
+        assert!(vm.len() > pool.len() * 2, "the VM runtime should dominate");
+        for out in [&pool, &vm] {
+            assert!(
+                !out.contains("__APP_KEY__") && !out.contains("secret"),
+                "{out}"
+            );
+            if let Some(stdout) = run_inline_scripts_in_node(out, "globalThis.__APP_KEY__") {
+                assert_eq!(stdout.trim(), r#""secretvalue""#);
+            }
+        }
+    }
+
+    #[test]
+    fn an_inline_module_script_is_protected() {
+        let src = r#"<html><head><script type="module">const s = "Fracital module"; globalThis.__S__ = s;</script></head></html>"#;
+        let out = run(FileKind::Html, src);
+        assert!(!out.contains("Fracital module"), "{out}");
+        assert!(out.contains(r#"<script type="module">"#));
+    }
+
+    #[test]
+    fn an_inline_script_with_the_vm_off_takes_the_literal_pool() {
+        let src = r#"<html><head><script>globalThis.__K__ = "secretvalue";</script></head></html>"#;
+        let o = Options {
+            seed: Some(b"inline-seed".to_vec()),
+            vm: false,
+            ..Options::default()
+        };
+        let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
+        let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+        let out = collect_markup_edits(&ctx, &engine)
+            .unwrap()
+            .apply(src)
+            .unwrap();
+        assert!(!out.contains("secretvalue"), "{out}");
+        if let Some(stdout) = run_inline_scripts_in_node(&out, "globalThis.__K__") {
+            assert_eq!(stdout.trim(), r#""secretvalue""#);
+        }
+    }
+
+    #[test]
+    fn a_greater_than_sign_in_a_quoted_attribute_does_not_end_the_tag() {
+        // Astro's data-rules attribute holds CSS with child selectors.
+        let src = r#"<script data-rules="[&quot;.q>s{x:y}&quot;]" data-x='a>b'>globalThis.__R__ = 1;</script>"#;
+        let lower = src.to_ascii_lowercase();
+        let scripts = find_scripts(src, &lower);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(&src[scripts[0].body.clone()], "globalThis.__R__ = 1;");
+        let tags = find_tags(&lower, "<script");
+        assert_eq!(
+            &src[tags[0].clone()],
+            &src[..src.find("globalThis").unwrap()]
+        );
+    }
+
+    #[test]
+    fn only_javascript_script_types_are_treated_as_javascript() {
+        assert!(is_js_type(None));
+        assert!(is_js_type(Some("")));
+        assert!(is_js_type(Some("module")));
+        assert!(is_js_type(Some("text/javascript; charset=utf-8")));
+        assert!(!is_js_type(Some("application/json")));
+        assert!(!is_js_type(Some("importmap")));
+        assert!(!is_js_type(Some("application/ld+json")));
+        assert!(!is_js_type(Some("text/template")));
     }
 
     #[test]

@@ -171,6 +171,13 @@ export interface Options {
 	 */
 	minifyCss?: boolean;
 
+	/**
+	 * Compile inline `<script>` bodies to the bytecode VM (`--inline-vm`). Off by
+	 * default: inline scripts take the literal pool, because each inline VM chunk
+	 * carries its own runtime.
+	 */
+	inlineVm?: boolean;
+
 	/** Inject a selected frontend in a closed shadow overlay after obfuscation. Off by default. */
 	injector?: LiveInjectorOptions;
 
@@ -283,6 +290,7 @@ export function buildArgs(options: Options): string[] {
 	if (options.optimizeSvg === false) args.push('--no-optimize-svg');
 	if (options.minifyHtml === false) args.push('--no-minify-html');
 	if (options.minifyCss === false) args.push('--no-minify-css');
+	if (options.inlineVm) args.push('--inline-vm');
 	if (options.moduleGlobs)
 		for (const pattern of options.moduleGlobs)
 			args.push('--module-glob', pattern);

@@ -202,6 +202,10 @@ copy. Default `false`.
 `minifyCss?: boolean`
 : Minify `.css` stylesheets. Default `true`. `false` passes `--no-minify-css`.
 
+`inlineVm?: boolean`
+: Compile inline `<script>` bodies to the bytecode VM. Default `false`. `true`
+passes `--inline-vm`.
+
 `injector?: LiveInjectorOptions`
 : Enable the live injector. `cloaks` (a path, a file URL, or a list of them) is
 required; `target` defaults to `'index.html'`, `shortcut` to `'Ctrl+E'`, and
