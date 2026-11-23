@@ -45,6 +45,23 @@ const NEUTRAL_TITLE: &str = "Workspace";
 /// Neutral shell text used when a description `<meta>` carried a canary.
 const NEUTRAL_DESC: &str = "A fast, private workspace.";
 
+/// The neutral text for a `<meta>` whose `name` or `property` is `key`, when
+/// its `content` carries a canary: a description takes [`NEUTRAL_DESC`], a
+/// site or page name takes [`NEUTRAL_TITLE`]. These are the tags a share card,
+/// a bookmark or an installed app shows. `None` for any other `<meta>`, whose
+/// content is left to the canary scan.
+fn neutral_meta(key: &str) -> Option<&'static str> {
+    match key.to_ascii_lowercase().as_str() {
+        "description" | "og:description" | "twitter:description" => Some(NEUTRAL_DESC),
+        "og:title"
+        | "og:site_name"
+        | "twitter:title"
+        | "application-name"
+        | "apple-mobile-web-app-title" => Some(NEUTRAL_TITLE),
+        _ => None,
+    }
+}
+
 /// Collect the HTML or SVG markup pass edits for one file.
 ///
 /// Neutralizes a canary `<title>` or description `<meta>`, and protects each
@@ -77,20 +94,31 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
         }
     }
 
-    // Description <meta>: replace a canary content value with neutral text.
+    // Description and name <meta>s (`description`, Open Graph, Twitter, the
+    // installed-app name): replace a canary content value with neutral text.
     for tag in find_tags(&lower, "<meta") {
         let tag_src = &source[tag.clone()];
         let tag_low = &lower[tag.clone()];
-        if attr_value(tag_low, "name").map(|r| tag_src[r].eq_ignore_ascii_case("description"))
-            != Some(true)
-        {
+        let neutral = attr_value(tag_low, "name")
+            .or_else(|| attr_value(tag_low, "property"))
+            .and_then(|r| neutral_meta(tag_src[r].trim()));
+        let Some(neutral) = neutral else {
             continue;
-        }
+        };
         if let Some(val) = attr_value(tag_low, "content") {
             if has_canary(&tag_src[val.clone()], ctx.options) {
                 let start = tag.start + val.start;
                 let end = tag.start + val.end;
-                edits.push(Edit::replace(start, end, NEUTRAL_DESC));
+                // The HTML minifier drops the quotes around a one-word value;
+                // the neutral text has spaces, so quote it there.
+                let quoted =
+                    val.start > 0 && matches!(tag_low.as_bytes()[val.start - 1], b'"' | b'\'');
+                let text = if quoted {
+                    neutral.to_string()
+                } else {
+                    format!("\"{neutral}\"")
+                };
+                edits.push(Edit::replace(start, end, text));
                 changed = true;
             }
         }
@@ -522,8 +550,11 @@ fn attr_value(attrs_lower: &str, name: &str) -> Option<Range<usize>> {
             }
             return Some(start..j);
         }
+        // An unquoted value ends at whitespace or at the `>` that closes the
+        // tag (HTML's attribute value (unquoted) state), so a minified
+        // `content=x>` does not take the `>` with it.
         let start = j;
-        while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
+        while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
             j += 1;
         }
         return Some(start..j);
@@ -658,6 +689,56 @@ mod tests {
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
         let edits = collect_markup_edits(&ctx, &engine).unwrap();
         edits.apply(src).unwrap()
+    }
+
+    #[test]
+    fn share_card_and_app_name_metas_are_neutralized() {
+        let o = Options {
+            canaries: vec![Canary {
+                value: "powerMouse".to_string(),
+                reason: String::new(),
+            }],
+            ..Options::default()
+        };
+        let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+        let src = r##"<html><head><meta property="og:site_name" content="powerMouse"><meta property="og:description" content="powerMouse proxy"><meta name="twitter:title" content="powerMouse"><meta name="application-name" content="powerMouse"><meta name="theme-color" content="#000"></head></html>"##;
+        let ctx = FileContext::new(Path::new("i.html"), FileKind::Html, src, &o);
+        let out = collect_markup_edits(&ctx, &engine)
+            .unwrap()
+            .apply(src)
+            .unwrap();
+        assert!(!out.contains("powerMouse"), "{out}");
+        assert!(out.contains(r#"property="og:description" content="A fast, private workspace.""#));
+        assert!(out.contains(r#"name="application-name" content="Workspace""#));
+        assert!(
+            out.contains(r##"content="#000""##),
+            "an unrelated meta changed"
+        );
+    }
+
+    #[test]
+    fn an_unquoted_meta_value_keeps_its_tag_closed() {
+        // The HTML minifier writes `content=powerMouse>`: the value must not
+        // take the `>`, and the neutral text must be quoted.
+        let o = Options {
+            canaries: vec![Canary {
+                value: "powerMouse".to_string(),
+                reason: String::new(),
+            }],
+            ..Options::default()
+        };
+        let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+        let src = "<meta name=description content=powerMouse><meta property=og:title content=powerMouse><p>x";
+        let ctx = FileContext::new(Path::new("i.html"), FileKind::Html, src, &o);
+        let out = collect_markup_edits(&ctx, &engine)
+            .unwrap()
+            .apply(src)
+            .unwrap();
+        assert_eq!(
+            out.trim_start_matches("<!-- generated by https://estro.help -->"),
+            "<meta name=description content=\"A fast, private workspace.\"><meta property=og:title content=\"Workspace\"><p>x"
+        );
+        assert_eq!(attr_value("<a href=x>", "href"), Some(8..9));
     }
 
     #[test]

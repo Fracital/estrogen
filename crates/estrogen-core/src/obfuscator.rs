@@ -985,37 +985,41 @@ impl Obfuscator {
                 SkipReason::NothingToHide,
             )));
         }
-        let Some(minified) = crate::pass::css::minify_css_asset(&source) else {
-            // A parse error or an empty reprint: leave the stylesheet untouched,
-            // reported as a skip like any file estrogen does not rewrite.
-            if self.proxy.build_scope() {
-                self.check_unreached_str(&source)?;
-            }
-            return Ok(Planned::report(FileReport::skipped(
-                path,
-                kind,
-                SkipReason::Policy,
-            )));
+        // The text that ships: the minified stylesheet when it parsed and
+        // shrank, else the original (a parse error or an already-minimal file).
+        let minified = crate::pass::css::minify_css_asset(&source);
+        let shrank = minified.as_ref().is_some_and(|m| m.len() < source.len());
+        let base = if shrank {
+            minified.as_deref().unwrap_or(&source)
+        } else {
+            &source
         };
-        // The build-scope rename does not rewrite stylesheets, so a proxy name
-        // in what ships (a class a renamed script sets) fails the build. The
-        // minified text is what ships, so a name in a comment does not count.
-        if self.proxy.build_scope() {
-            self.check_unreached_str(if minified.len() < source.len() {
-                &minified
+        // The build-scope rename covers stylesheets the way it covers `<style>`
+        // in a page (`map_markup`): every proxy name, a custom property or a
+        // class a renamed script sets, takes the same same-length name. A
+        // `url()` naming a proxy-named file is caught by that file's own path
+        // check, since estrogen does not rename files.
+        let renamed = if self.proxy.build_scope() {
+            let mapped = self.proxy.map_proxy_text(base)?;
+            (mapped != base).then_some(mapped)
+        } else {
+            None
+        };
+        let shipped = renamed.as_deref().unwrap_or(base);
+        // Fail closed: no canary may survive in what ships.
+        self.scan_canaries(path, shipped.as_bytes())?;
+        // Write it only when it changed: shrank or renamed. An already-minimal
+        // stylesheet with nothing to rename is a deliberate no-op, not a miss.
+        if shrank || renamed.is_some() {
+            let protection = if renamed.is_some() {
+                Protection::Proxy
             } else {
-                &source
-            })?;
-        }
-        // Fail closed: no canary may survive in the minified stylesheet.
-        self.scan_canaries(path, minified.as_bytes())?;
-        // Write it only when it actually shrank; an already-minimal stylesheet is
-        // a deliberate no-op, not a miss.
-        if minified.len() < source.len() {
+                Protection::Minified
+            };
             Ok(Planned::write(
-                FileReport::obfuscated(path, kind).with_protection(Protection::Minified),
+                FileReport::obfuscated(path, kind).with_protection(protection),
                 path,
-                self.out_bytes(&source, &minified),
+                self.out_bytes(&source, shipped),
             ))
         } else {
             Ok(Planned::report(FileReport::skipped(
@@ -2205,28 +2209,33 @@ mod tests {
     }
 
     #[test]
-    fn build_scope_fails_closed_on_a_stylesheet_it_cannot_rename() {
+    fn build_scope_renames_a_stylesheet_with_the_scripts() {
         let dir = tmp_dir();
-        fs::write(dir.join("app.css"), ".stomp-panel { color: red }").unwrap();
+        fs::write(
+            dir.join("app.css"),
+            ".stomp-panel{color:red}:root{--stomp-accent:blue}",
+        )
+        .unwrap();
         fs::write(
             dir.join("app.js"),
             "document.body.className = 'stomp-panel';",
         )
         .unwrap();
-        let err = build_scope(&["stomp"], &[])
-            .obfuscate_dir(&dir)
-            .unwrap_err();
-        let text = err.to_string();
-        assert!(
-            text.contains("app.css"),
-            "the stylesheet is not named: {text}"
-        );
-        assert!(text.contains("stomp-panel"), "{text}");
-        // Nothing was written, the script included.
-        assert_eq!(
-            fs::read_to_string(dir.join("app.js")).unwrap(),
-            "document.body.className = 'stomp-panel';"
-        );
+        let obf = build_scope(&["stomp"], &[]);
+        let report = obf.obfuscate_dir(&dir).unwrap();
+        let css = fs::read_to_string(dir.join("app.css")).unwrap();
+        // The class and the custom property take the name the script's
+        // string takes, so the renamed script still matches the stylesheet.
+        let renamed = obf.proxy.proxy_replacement("stomp").unwrap();
+        assert!(css.contains(&format!(".{renamed}-panel")), "{css}");
+        assert!(css.contains(&format!("--{renamed}-accent")), "{css}");
+        assert!(!css.to_ascii_lowercase().contains("stomp"), "{css}");
+        let fr = report
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("app.css"))
+            .unwrap();
+        assert_eq!(fr.protection, Some(Protection::Proxy));
         fs::remove_dir_all(&dir).ok();
     }
 

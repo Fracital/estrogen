@@ -42,6 +42,14 @@ estrogen's literal pool and the CSS step are the only things that rewrite script
 and style bodies, and the cloak pass needs the inline script body intact to find
 and encrypt it.
 
+The neutral text is `Workspace` for a `<title>` and for the `content` of a
+`<meta>` named `og:title`, `og:site_name`, `twitter:title`, `application-name`
+or `apple-mobile-web-app-title`, and `A fast, private workspace.` for
+`description`, `og:description` and `twitter:description`. A canary anywhere
+else in a page (body text, an `alt` or `title` attribute, a `src` or `href`
+path) is the site's own content or a file name, which estrogen does not rewrite,
+so the run fails on it.
+
 ### CSS
 
 estrogen minifies every `.css` stylesheet with

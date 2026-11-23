@@ -30,6 +30,10 @@ the runtime defines (a page global such as `StompController`, an export such as
 - Every page and SVG gets the markup rename outside its scripts, after the
   markup pass, and each inline script is renamed before the literal pool hides
   it.
+- Every `.css` stylesheet gets the same rename over the text that ships (the
+  minified text when it shrank), so a class or a custom property a renamed
+  script sets, such as `.stomp-panel` or `--stomp-accent`, still matches. A
+  `url()` naming a proxy-named file fails with that file, below.
 - Every `.wasm` module gets its import and export names, its `name` section and
   its data renamed at the same length, so it still links against its renamed
   JS glue.
@@ -41,8 +45,8 @@ file. In the build scope these fail:
 
 - A file whose own path carries a proxy name. estrogen renames references to a
   file, not the file, so the renamed reference would 404.
-- A stylesheet, a JSON file or another text file that carries a proxy name. The
-  scripts that read it are renamed and it is not.
+- A JSON file or another text file that carries a proxy name. The scripts that
+  read it are renamed and it is not.
 
 ## Fields
 
