@@ -1,0 +1,119 @@
+{
+  "suite": "library",
+  "date": "2026-11-23T03:14:54.139Z",
+  "node": "v24.19.0",
+  "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+  "bin": "/home/dev/src/estrogen/target/release/estrogen",
+  "binSha256": "188347ad3d1c4920fb0569072562d4f272d7438d5c9b879caf3bfd09aeeb4d9f",
+  "javascriptObfuscator": "5.10.1",
+  "libraryVersion": "3.10.1",
+  "runs": 3,
+  "iterations": 10,
+  "warmup": 3,
+  "builds": {
+    "literals": 36.261019,
+    "vm": 74.545905,
+    "jso-default": 2752.884145,
+    "jso-medium": 6169.847719,
+    "jso-high": 10377.807539999998
+  },
+  "results": [
+    {
+      "name": "prettier",
+      "variants": {
+        "native": {
+          "bytes": 624910,
+          "gzip": 173208,
+          "brotli": 145536,
+          "loadMs": 13.736356,
+          "firstMs": 39.126442,
+          "runMs": 12.369431999999989,
+          "heapUsed": 16855488,
+          "checksum": -1535618432
+        },
+        "literals": {
+          "bytes": 911185,
+          "gzip": 334131,
+          "brotli": 299651,
+          "loadMs": 33.107596,
+          "firstMs": 70.38804,
+          "runMs": 28.364625999999987,
+          "heapUsed": 25506128,
+          "checksum": -1535618432
+        },
+        "vm": {
+          "bytes": 502135,
+          "gzip": 323292,
+          "brotli": 313729,
+          "loadMs": 66.942238,
+          "firstMs": 358.832968,
+          "runMs": 275.5462120000002,
+          "heapUsed": 70117496,
+          "checksum": -1535618432
+        },
+        "jso-default": {
+          "bytes": 1131868,
+          "gzip": 302956,
+          "brotli": 249584,
+          "loadMs": 20.739014,
+          "firstMs": 51.742858999999996,
+          "runMs": 15.65203200000002,
+          "heapUsed": 24508000,
+          "checksum": -1535618432
+        },
+        "jso-medium": {
+          "bytes": 3760286,
+          "gzip": 1351615,
+          "brotli": 1142172,
+          "loadMs": 147.217146,
+          "firstMs": 293.80468699999994,
+          "runMs": 123.8346150000001,
+          "heapUsed": 86107296,
+          "checksum": -1535618432
+        },
+        "jso-high": {
+          "bytes": 8915292,
+          "gzip": 3341530,
+          "brotli": 2829385,
+          "loadMs": 521.9179379999999,
+          "firstMs": 744.221336,
+          "runMs": 393.0444590000002,
+          "heapUsed": 65934704,
+          "checksum": -1535618432
+        }
+      }
+    }
+  ],
+  "summary": {
+    "literals": {
+      "runSlowdown": 2.293122756162127,
+      "firstRunSlowdown": 1.7989890315096888,
+      "loadSlowdown": 2.4102167998557986,
+      "gzipGrowth": 1.9290737148399613
+    },
+    "vm": {
+      "runSlowdown": 22.276383588187436,
+      "firstRunSlowdown": 9.17111164874128,
+      "loadSlowdown": 4.873362193000822,
+      "gzipGrowth": 1.8664957738672578
+    },
+    "jso-default": {
+      "runSlowdown": 1.2653800109819135,
+      "firstRunSlowdown": 1.322452447886777,
+      "loadSlowdown": 1.5097900782420024,
+      "gzipGrowth": 1.7490878019491016
+    },
+    "jso-medium": {
+      "runSlowdown": 10.011342072942412,
+      "firstRunSlowdown": 7.509108213826341,
+      "loadSlowdown": 10.717336242595929,
+      "gzipGrowth": 7.803421320031406
+    },
+    "jso-high": {
+      "runSlowdown": 31.775465437701634,
+      "firstRunSlowdown": 19.0209305512625,
+      "loadSlowdown": 37.995370679094215,
+      "gzipGrowth": 19.292007297584405
+    }
+  }
+}

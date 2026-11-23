@@ -1,13 +1,33 @@
 {
 	"name": "estrogen-tooling",
 	"private": true,
-	"description": "Repo tooling for estrogen: formatting. Not published.",
+	"description": "Repo tooling for estrogen: formatting, browser tests and benchmarks. Not published.",
 	"scripts": {
 		"format": "prettier --write .",
-		"format:check": "prettier --check ."
+		"format:check": "prettier --check .",
+		"test:vm-wisp": "node npm/estrogen/test/vm-wisp-browser.mjs",
+		"test:vm-tostring": "node npm/estrogen/test/vm-tostring-browser.mjs",
+		"test:stomp-browser": "node npm/estrogen/test/stomp-proxy-browser.mjs",
+		"test:stomp-legacy-games": "node npm/estrogen/test/stomp-legacy-games-browser.mjs",
+		"test:systemya-browser": "node npm/estrogen/test/consumer-systemya-browser.mjs",
+		"test:fracital-browser": "node npm/estrogen/test/consumer-fracital-browser.mjs",
+		"test:fracital-proxy": "node npm/estrogen/test/consumer-fracital-proxy-browser.mjs",
+		"test:fracital-routes": "node npm/estrogen/test/consumer-fracital-routes.mjs",
+		"test:website2-ruffle": "node npm/estrogen/test/website2-ruffle-browser.mjs",
+		"test:website2-proxy": "node npm/estrogen/test/website2-proxy-browser.mjs",
+		"test:vm-reflect": "node npm/estrogen/test/vm-patched-reflect.test.mjs",
+		"verify:proxy-assets": "node npm/estrogen/test/verify-proxy-assets.mjs",
+		"test:proxy-assets": "node --test npm/estrogen/test/verify-proxy-assets.test.mjs",
+		"verify:website2-vendors": "node npm/estrogen/test/website2-vendor-inventory.mjs",
+		"test:website2-sdk-vm": "node npm/estrogen/test/website2-sdk-bootstrap-browser.mjs",
+		"test:website2-vendors": "node --test npm/estrogen/test/website2-vendor-inventory.test.mjs",
+		"bench": "node bench/run.mjs",
+		"bench:charts": "node bench/charts.mjs --workloads=bench/results/workloads.json --library=bench/results/library.json",
+		"bench:profile": "node bench/profile.mjs"
 	},
 	"devDependencies": {
 		"@ianvs/prettier-plugin-sort-imports": "^4.4.0",
+		"javascript-obfuscator": "5.10.1",
 		"prettier": "^3.6.0"
 	}
 }

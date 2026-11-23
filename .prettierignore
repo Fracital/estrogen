@@ -4,6 +4,8 @@ dist
 Cargo.lock
 package-lock.json
 docs/assets
+# bench/run.mjs output, rewritten by each run
+bench/results
 npm/*/bin
 /web/
 

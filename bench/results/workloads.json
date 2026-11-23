@@ -1,0 +1,704 @@
+{
+  "suite": "workloads",
+  "date": "2026-11-23T03:19:09.564Z",
+  "node": "v24.19.0",
+  "cpu": "AMD Ryzen 9 7950X 16-Core Processor",
+  "bin": "/home/dev/src/estrogen/target/release/estrogen",
+  "binSha256": "188347ad3d1c4920fb0569072562d4f272d7438d5c9b879caf3bfd09aeeb4d9f",
+  "javascriptObfuscator": "5.10.1",
+  "libraryVersion": null,
+  "runs": 5,
+  "iterations": 10,
+  "warmup": 3,
+  "builds": {
+    "literals": 9.104792999999997,
+    "vm": 12.05341,
+    "jso-default": 329.824674,
+    "jso-medium": 746.4879940000001,
+    "jso-high": 1435.69355
+  },
+  "results": [
+    {
+      "name": "async",
+      "variants": {
+        "native": {
+          "bytes": 655,
+          "gzip": 380,
+          "brotli": 331,
+          "loadMs": 0.29777500000000146,
+          "firstMs": 8.071938000000003,
+          "runMs": 3.3192870000000028,
+          "heapUsed": 6709472,
+          "checksum": 147112
+        },
+        "literals": {
+          "bytes": 2291,
+          "gzip": 1272,
+          "brotli": 1149,
+          "loadMs": 0.3855990000000027,
+          "firstMs": 11.671869000000001,
+          "runMs": 5.658073000000002,
+          "heapUsed": 5834968,
+          "checksum": 147112
+        },
+        "vm": {
+          "bytes": 29476,
+          "gzip": 10173,
+          "brotli": 8952,
+          "loadMs": 2.679234000000001,
+          "firstMs": 35.906707,
+          "runMs": 21.815669,
+          "heapUsed": 6831944,
+          "checksum": 147112
+        },
+        "jso-default": {
+          "bytes": 1819,
+          "gzip": 818,
+          "brotli": 745,
+          "loadMs": 0.35818699999999914,
+          "firstMs": 7.975919000000001,
+          "runMs": 3.9906140000000008,
+          "heapUsed": 7016432,
+          "checksum": 147112
+        },
+        "jso-medium": {
+          "bytes": 15148,
+          "gzip": 6036,
+          "brotli": 5323,
+          "loadMs": 3.8061149999999984,
+          "firstMs": 14.140099999999997,
+          "runMs": 3.888728999999998,
+          "heapUsed": 8519288,
+          "checksum": 147112
+        },
+        "jso-high": {
+          "bytes": 65228,
+          "gzip": 25530,
+          "brotli": 22058,
+          "loadMs": 26.580001000000003,
+          "firstMs": 13.624097999999996,
+          "runMs": 6.875316999999988,
+          "heapUsed": 13563000,
+          "checksum": 147112
+        }
+      }
+    },
+    {
+      "name": "closures",
+      "variants": {
+        "native": {
+          "bytes": 830,
+          "gzip": 471,
+          "brotli": 430,
+          "loadMs": 0.31467699999999965,
+          "firstMs": 6.239902000000001,
+          "runMs": 3.5636735000000037,
+          "heapUsed": 5124016,
+          "checksum": 810485
+        },
+        "literals": {
+          "bytes": 2334,
+          "gzip": 1324,
+          "brotli": 1219,
+          "loadMs": 0.375159,
+          "firstMs": 7.422988,
+          "runMs": 4.576381000000001,
+          "heapUsed": 4688392,
+          "checksum": 810485
+        },
+        "vm": {
+          "bytes": 28723,
+          "gzip": 10096,
+          "brotli": 8882,
+          "loadMs": 2.5129149999999996,
+          "firstMs": 118.58691099999999,
+          "runMs": 110.64926899999998,
+          "heapUsed": 24088680,
+          "checksum": 810485
+        },
+        "jso-default": {
+          "bytes": 1970,
+          "gzip": 871,
+          "brotli": 807,
+          "loadMs": 0.395467,
+          "firstMs": 7.111276999999998,
+          "runMs": 3.912408499999998,
+          "heapUsed": 5211928,
+          "checksum": 810485
+        },
+        "jso-medium": {
+          "bytes": 18326,
+          "gzip": 7316,
+          "brotli": 6402,
+          "loadMs": 6.626784000000001,
+          "firstMs": 8.64717,
+          "runMs": 5.7287490000000005,
+          "heapUsed": 7175872,
+          "checksum": 810485
+        },
+        "jso-high": {
+          "bytes": 70211,
+          "gzip": 27523,
+          "brotli": 23684,
+          "loadMs": 40.560884,
+          "firstMs": 9.181226000000002,
+          "runMs": 7.0516204999999985,
+          "heapUsed": 9890040,
+          "checksum": 810485
+        }
+      }
+    },
+    {
+      "name": "exceptions",
+      "variants": {
+        "native": {
+          "bytes": 838,
+          "gzip": 475,
+          "brotli": 397,
+          "loadMs": 0.26839000000000013,
+          "firstMs": 5.1279900000000005,
+          "runMs": 4.003913999999995,
+          "heapUsed": 4975624,
+          "checksum": 93000
+        },
+        "literals": {
+          "bytes": 2434,
+          "gzip": 1381,
+          "brotli": 1255,
+          "loadMs": 0.34920100000000076,
+          "firstMs": 6.325391999999999,
+          "runMs": 4.576907499999994,
+          "heapUsed": 5560664,
+          "checksum": 93000
+        },
+        "vm": {
+          "bytes": 30248,
+          "gzip": 10534,
+          "brotli": 9264,
+          "loadMs": 2.6912769999999995,
+          "firstMs": 32.09481100000001,
+          "runMs": 22.682345499999983,
+          "heapUsed": 6444640,
+          "checksum": 93000
+        },
+        "jso-default": {
+          "bytes": 1932,
+          "gzip": 868,
+          "brotli": 793,
+          "loadMs": 0.3681359999999998,
+          "firstMs": 5.849474999999998,
+          "runMs": 4.18938,
+          "heapUsed": 5154720,
+          "checksum": 93000
+        },
+        "jso-medium": {
+          "bytes": 15126,
+          "gzip": 6084,
+          "brotli": 5340,
+          "loadMs": 3.1711919999999996,
+          "firstMs": 12.443347,
+          "runMs": 6.630139999999997,
+          "heapUsed": 6907360,
+          "checksum": 93000
+        },
+        "jso-high": {
+          "bytes": 76168,
+          "gzip": 29493,
+          "brotli": 25564,
+          "loadMs": 36.98177200000001,
+          "firstMs": 17.061296,
+          "runMs": 10.446945499999998,
+          "heapUsed": 10034560,
+          "checksum": 93000
+        }
+      }
+    },
+    {
+      "name": "iterators",
+      "variants": {
+        "native": {
+          "bytes": 925,
+          "gzip": 487,
+          "brotli": 441,
+          "loadMs": 0.3122220000000002,
+          "firstMs": 5.202538999999998,
+          "runMs": 2.2799349999999983,
+          "heapUsed": 5464408,
+          "checksum": 432865
+        },
+        "literals": {
+          "bytes": 2416,
+          "gzip": 1373,
+          "brotli": 1274,
+          "loadMs": 0.4248919999999998,
+          "firstMs": 8.384490000000003,
+          "runMs": 3.5288340000000034,
+          "heapUsed": 4872712,
+          "checksum": 432865
+        },
+        "vm": {
+          "bytes": 31187,
+          "gzip": 10756,
+          "brotli": 9463,
+          "loadMs": 3.0527109999999986,
+          "firstMs": 58.24857800000001,
+          "runMs": 32.73858649999997,
+          "heapUsed": 7293728,
+          "checksum": 432865
+        },
+        "jso-default": {
+          "bytes": 2143,
+          "gzip": 943,
+          "brotli": 888,
+          "loadMs": 0.41662600000000083,
+          "firstMs": 6.584555000000002,
+          "runMs": 2.689849500000001,
+          "heapUsed": 5405360,
+          "checksum": 432865
+        },
+        "jso-medium": {
+          "bytes": 25677,
+          "gzip": 9857,
+          "brotli": 8555,
+          "loadMs": 4.389302999999998,
+          "firstMs": 13.109038000000002,
+          "runMs": 5.59510499999999,
+          "heapUsed": 5898816,
+          "checksum": 432865
+        },
+        "jso-high": {
+          "bytes": 79589,
+          "gzip": 30806,
+          "brotli": 26647,
+          "loadMs": 36.356757,
+          "firstMs": 12.997761000000004,
+          "runMs": 8.060316,
+          "heapUsed": 9266128,
+          "checksum": 432865
+        }
+      }
+    },
+    {
+      "name": "json",
+      "variants": {
+        "native": {
+          "bytes": 886,
+          "gzip": 465,
+          "brotli": 400,
+          "loadMs": 0.32471499999999764,
+          "firstMs": 6.138833999999999,
+          "runMs": 3.357573999999996,
+          "heapUsed": 7158088,
+          "checksum": 923752
+        },
+        "literals": {
+          "bytes": 2729,
+          "gzip": 1521,
+          "brotli": 1405,
+          "loadMs": 0.3774039999999985,
+          "firstMs": 6.591557999999999,
+          "runMs": 3.710080999999999,
+          "heapUsed": 6501600,
+          "checksum": 923752
+        },
+        "vm": {
+          "bytes": 29979,
+          "gzip": 10448,
+          "brotli": 9156,
+          "loadMs": 2.700204000000003,
+          "firstMs": 19.150651,
+          "runMs": 8.610146000000007,
+          "heapUsed": 16253080,
+          "checksum": 923752
+        },
+        "jso-default": {
+          "bytes": 2070,
+          "gzip": 888,
+          "brotli": 809,
+          "loadMs": 0.33924299999999974,
+          "firstMs": 8.677857,
+          "runMs": 3.240881999999999,
+          "heapUsed": 8951112,
+          "checksum": 923752
+        },
+        "jso-medium": {
+          "bytes": 16990,
+          "gzip": 6742,
+          "brotli": 5868,
+          "loadMs": 4.729036000000001,
+          "firstMs": 10.485105999999998,
+          "runMs": 5.803719000000008,
+          "heapUsed": 15256824,
+          "checksum": 923752
+        },
+        "jso-high": {
+          "bytes": 79795,
+          "gzip": 31421,
+          "brotli": 26912,
+          "loadMs": 41.781951,
+          "firstMs": 7.171560000000007,
+          "runMs": 4.299134500000001,
+          "heapUsed": 11417048,
+          "checksum": 923752
+        }
+      }
+    },
+    {
+      "name": "nbody",
+      "variants": {
+        "native": {
+          "bytes": 1544,
+          "gzip": 582,
+          "brotli": 508,
+          "loadMs": 0.30492900000000134,
+          "firstMs": 7.4394290000000005,
+          "runMs": 2.952153499999998,
+          "heapUsed": 5059512,
+          "checksum": -7944946
+        },
+        "literals": {
+          "bytes": 3291,
+          "gzip": 1574,
+          "brotli": 1438,
+          "loadMs": 0.39773199999999775,
+          "firstMs": 61.53255,
+          "runMs": 51.557393500000046,
+          "heapUsed": 5091768,
+          "checksum": -7944946
+        },
+        "vm": {
+          "bytes": 30275,
+          "gzip": 10763,
+          "brotli": 9442,
+          "loadMs": 3.4239599999999975,
+          "firstMs": 568.5587400000001,
+          "runMs": 572.4575549999997,
+          "heapUsed": 7762120,
+          "checksum": -7944946
+        },
+        "jso-default": {
+          "bytes": 3367,
+          "gzip": 1171,
+          "brotli": 1068,
+          "loadMs": 0.43661499999999975,
+          "firstMs": 10.525832000000001,
+          "runMs": 4.1106055000000055,
+          "heapUsed": 4971696,
+          "checksum": -7944946
+        },
+        "jso-medium": {
+          "bytes": 35075,
+          "gzip": 12529,
+          "brotli": 10503,
+          "loadMs": 4.242888000000001,
+          "firstMs": 194.186021,
+          "runMs": 179.68363850000014,
+          "heapUsed": 17581552,
+          "checksum": -7944946
+        },
+        "jso-high": {
+          "bytes": 111912,
+          "gzip": 42399,
+          "brotli": 36101,
+          "loadMs": 36.826029,
+          "firstMs": 203.94429,
+          "runMs": 206.83532549999995,
+          "heapUsed": 16427952,
+          "checksum": -7944946
+        }
+      }
+    },
+    {
+      "name": "scheduler",
+      "variants": {
+        "native": {
+          "bytes": 2196,
+          "gzip": 842,
+          "brotli": 706,
+          "loadMs": 0.28483199999999975,
+          "firstMs": 5.304549999999999,
+          "runMs": 2.4410504999999976,
+          "heapUsed": 5221792,
+          "checksum": 552543
+        },
+        "literals": {
+          "bytes": 4157,
+          "gzip": 2013,
+          "brotli": 1837,
+          "loadMs": 0.9162499999999998,
+          "firstMs": 52.586994000000004,
+          "runMs": 43.76507449999998,
+          "heapUsed": 5565192,
+          "checksum": 552543
+        },
+        "vm": {
+          "bytes": 30992,
+          "gzip": 11061,
+          "brotli": 9689,
+          "loadMs": 3.673676000000002,
+          "firstMs": 397.481429,
+          "runMs": 355.8907529999999,
+          "heapUsed": 8422024,
+          "checksum": 552543
+        },
+        "jso-default": {
+          "bytes": 4152,
+          "gzip": 1475,
+          "brotli": 1340,
+          "loadMs": 0.4462330000000012,
+          "firstMs": 11.219908999999998,
+          "runMs": 5.620990500000001,
+          "heapUsed": 5388192,
+          "checksum": 552543
+        },
+        "jso-medium": {
+          "bytes": 21623,
+          "gzip": 8233,
+          "brotli": 7102,
+          "loadMs": 3.8541229999999977,
+          "firstMs": 164.991728,
+          "runMs": 145.65488900000003,
+          "heapUsed": 11221384,
+          "checksum": 552543
+        },
+        "jso-high": {
+          "bytes": 94363,
+          "gzip": 36198,
+          "brotli": 31436,
+          "loadMs": 41.035585999999995,
+          "firstMs": 373.264292,
+          "runMs": 354.4670105,
+          "heapUsed": 9383632,
+          "checksum": 552543
+        }
+      }
+    },
+    {
+      "name": "sha256",
+      "variants": {
+        "native": {
+          "bytes": 2724,
+          "gzip": 1276,
+          "brotli": 1096,
+          "loadMs": 0.27240600000000015,
+          "firstMs": 6.438738000000001,
+          "runMs": 2.656589499999999,
+          "heapUsed": 4624256,
+          "checksum": 1301340791
+        },
+        "literals": {
+          "bytes": 4458,
+          "gzip": 2463,
+          "brotli": 2234,
+          "loadMs": 0.3482529999999997,
+          "firstMs": 10.152547,
+          "runMs": 2.8441410000000005,
+          "heapUsed": 5104304,
+          "checksum": 1301340791
+        },
+        "vm": {
+          "bytes": 32012,
+          "gzip": 11950,
+          "brotli": 10422,
+          "loadMs": 3.9510400000000008,
+          "firstMs": 315.125262,
+          "runMs": 305.7244979999998,
+          "heapUsed": 6202408,
+          "checksum": 1301340791
+        },
+        "jso-default": {
+          "bytes": 4321,
+          "gzip": 1728,
+          "brotli": 1556,
+          "loadMs": 0.37695599999999985,
+          "firstMs": 7.553677,
+          "runMs": 2.756767,
+          "heapUsed": 5268360,
+          "checksum": 1301340791
+        },
+        "jso-medium": {
+          "bytes": 43415,
+          "gzip": 16105,
+          "brotli": 13910,
+          "loadMs": 11.338464,
+          "firstMs": 150.812782,
+          "runMs": 129.10399900000004,
+          "heapUsed": 8857968,
+          "checksum": 1301340791
+        },
+        "jso-high": {
+          "bytes": 135874,
+          "gzip": 51515,
+          "brotli": 43520,
+          "loadMs": 25.697726999999997,
+          "firstMs": 173.332525,
+          "runMs": 123.39700400000004,
+          "heapUsed": 9871632,
+          "checksum": 1301340791
+        }
+      }
+    },
+    {
+      "name": "strings",
+      "variants": {
+        "native": {
+          "bytes": 1032,
+          "gzip": 599,
+          "brotli": 494,
+          "loadMs": 0.26038400000000017,
+          "firstMs": 5.665480000000002,
+          "runMs": 3.3820095000000023,
+          "heapUsed": 5042768,
+          "checksum": 391990961
+        },
+        "literals": {
+          "bytes": 3570,
+          "gzip": 2052,
+          "brotli": 1877,
+          "loadMs": 0.8187499999999996,
+          "firstMs": 8.564497,
+          "runMs": 5.4523274999999956,
+          "heapUsed": 5200624,
+          "checksum": 391990961
+        },
+        "vm": {
+          "bytes": 30347,
+          "gzip": 10703,
+          "brotli": 9428,
+          "loadMs": 2.6208399999999994,
+          "firstMs": 37.131796,
+          "runMs": 24.51027099999999,
+          "heapUsed": 5969384,
+          "checksum": 391990961
+        },
+        "jso-default": {
+          "bytes": 2770,
+          "gzip": 1136,
+          "brotli": 1042,
+          "loadMs": 0.381551,
+          "firstMs": 6.431748000000001,
+          "runMs": 3.6532634999999978,
+          "heapUsed": 4936976,
+          "checksum": 391990961
+        },
+        "jso-medium": {
+          "bytes": 18665,
+          "gzip": 7295,
+          "brotli": 6378,
+          "loadMs": 4.911865000000001,
+          "firstMs": 14.333305,
+          "runMs": 7.521338,
+          "heapUsed": 6408440,
+          "checksum": 391990961
+        },
+        "jso-high": {
+          "bytes": 93345,
+          "gzip": 36139,
+          "brotli": 31295,
+          "loadMs": 27.263483,
+          "firstMs": 24.449118000000006,
+          "runMs": 16.828685500000006,
+          "heapUsed": 10194472,
+          "checksum": 391990961
+        }
+      }
+    },
+    {
+      "name": "trees",
+      "variants": {
+        "native": {
+          "bytes": 519,
+          "gzip": 286,
+          "brotli": 249,
+          "loadMs": 0.23429599999999873,
+          "firstMs": 3.114224,
+          "runMs": 1.7063605000000024,
+          "heapUsed": 7933416,
+          "checksum": 263351
+        },
+        "literals": {
+          "bytes": 2004,
+          "gzip": 1059,
+          "brotli": 962,
+          "loadMs": 0.32020600000000066,
+          "firstMs": 7.111493999999999,
+          "runMs": 2.9822879999999987,
+          "heapUsed": 6855368,
+          "checksum": 263351
+        },
+        "vm": {
+          "bytes": 27542,
+          "gzip": 9523,
+          "brotli": 8419,
+          "loadMs": 2.175134,
+          "firstMs": 83.41593,
+          "runMs": 68.4957765,
+          "heapUsed": 27350448,
+          "checksum": 263351
+        },
+        "jso-default": {
+          "bytes": 1435,
+          "gzip": 630,
+          "brotli": 580,
+          "loadMs": 0.3138240000000003,
+          "firstMs": 3.3413970000000024,
+          "runMs": 1.7693825000000025,
+          "heapUsed": 7667064,
+          "checksum": 263351
+        },
+        "jso-medium": {
+          "bytes": 16291,
+          "gzip": 6482,
+          "brotli": 5626,
+          "loadMs": 5.8978519999999985,
+          "firstMs": 28.633186,
+          "runMs": 12.894713000000003,
+          "heapUsed": 18581336,
+          "checksum": 263351
+        },
+        "jso-high": {
+          "bytes": 73124,
+          "gzip": 28579,
+          "brotli": 24462,
+          "loadMs": 32.753114999999994,
+          "firstMs": 28.432992999999996,
+          "runMs": 19.13042499999999,
+          "heapUsed": 15223328,
+          "checksum": 263351
+        }
+      }
+    }
+  ],
+  "summary": {
+    "literals": {
+      "runSlowdown": 2.2943609714677438,
+      "firstRunSlowdown": 2.0962896312017887,
+      "loadSlowdown": 1.536286875169484,
+      "gzipGrowth": 2.8849587801667207
+    },
+    "vm": {
+      "runSlowdown": 22.936208892989008,
+      "firstRunSlowdown": 15.698953127457962,
+      "loadSlowdown": 10.140579715555353,
+      "gzipGrowth": 19.64215786656375
+    },
+    "jso-default": {
+      "runSlowdown": 1.1934342660798838,
+      "firstRunSlowdown": 1.2567433513618471,
+      "loadSlowdown": 1.3322344520928824,
+      "gzipGrowth": 1.874765160769857
+    },
+    "jso-medium": {
+      "runSlowdown": 5.746089147195955,
+      "firstRunSlowdown": 5.069629470378588,
+      "loadSlowdown": 17.315651371653967,
+      "gzipGrowth": 15.249501890393429
+    },
+    "jso-high": {
+      "runSlowdown": 8.139397861913682,
+      "firstRunSlowdown": 5.879246941992208,
+      "loadSlowdown": 119.02547956846011,
+      "gzipGrowth": 61.658921906295774
+    }
+  }
+}
