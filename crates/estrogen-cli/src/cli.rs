@@ -89,6 +89,11 @@ pub struct Common {
     #[arg(long = "canary", value_name = "FILE")]
     pub canary: Option<PathBuf>,
 
+    /// Match canaries without regard to ASCII case (`scramjet` also matches
+    /// `Scramjet`). The default is exact case
+    #[arg(long = "canary-ignore-case")]
+    pub canary_ignore_case: bool,
+
     /// Proxy and store name map (JSON). Overrides the config's names.
     #[arg(long = "names", value_name = "FILE")]
     pub names: Option<PathBuf>,
@@ -227,7 +232,12 @@ impl Cli {
             options.manifest = Some(path.clone());
         }
         if let Some(path) = &common.canary {
-            options.canaries = CanaryList::from_json_file(path)?.canaries;
+            let list = CanaryList::from_json_file(path)?;
+            options.canaries = list.canaries;
+            options.canary_ignore_case |= list.ignore_case;
+        }
+        if common.canary_ignore_case {
+            options.canary_ignore_case = true;
         }
         if let Some(path) = &common.names {
             options.names = load_name_map(path)?;

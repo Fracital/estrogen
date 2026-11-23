@@ -120,6 +120,10 @@ the file.
 `canary?: string`
 : Path to the canary list (JSON). Overrides the canary path from `config`.
 
+`canaryIgnoreCase?: boolean`
+: Match canaries without regard to ASCII case (`--canary-ignore-case`). The
+default is exact case.
+
 `names?: string`
 : Path to the name map. Overrides the names path from `config`.
 

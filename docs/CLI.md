@@ -52,16 +52,36 @@ page for the file shape.
 
 `--canary <file>`
 : Path to the canary list (a JSON file of literals that must not survive in the
-output verbatim). After the rewrite, estrogen checks every processed file against
-this list and fails if any listed literal is still present. Overrides the
-canary path from `--config`. The file holds a `canaries` array of `value` and
-`reason` pairs; other top-level keys are ignored:
+output). Overrides the canary path from `--config`. The file holds a `canaries`
+array, or is a bare array; each entry is a string or a `value` and `reason`
+pair, and other top-level keys are ignored. `"ignoreCase": true` in the object
+form turns on `--canary-ignore-case`:
 
 ```json
 {
-	"canaries": [{ "value": "proxyRouteCookie", "reason": "proxy route name" }]
+	"canaries": [
+		{ "value": "proxyRouteCookie", "reason": "proxy route name" },
+		"scramjet"
+	]
 }
 ```
+
+After the rewrite, estrogen scans every file in the directory, including the
+ones it did not rewrite: a skipped type such as `.wasm`, a file already marked as
+obfuscated, and the unpacked contents of a gzip file. Each canary is matched
+as written, percent-decoded (`%5F` for `_`), and in base64 at each of the 3
+byte alignments in the standard and URL-safe alphabets. All canaries are
+matched in one pass per form, so a long list costs about one scan of each
+file. A canary under 8 bytes made only of base64 characters (`wisp`) is not
+matched in base64, and a plain match of one inside a run of 64 or more base64
+characters (VM bytecode, an inline image) is taken as chance, not a leak;
+`wispURL` or `"wisp"` elsewhere still fails. A served `.map` is not scanned,
+since the run deletes it.
+
+`--canary-ignore-case`
+: Match canaries without regard to ASCII case, so `scramjet` also matches
+`Scramjet`. The default is exact case. Base64 forms are always matched exactly.
+The config equivalent is `[options] canary_ignore_case = true`.
 
 `--names <file>`
 : Path to the name map (the proxy and store names to rename, and the allow-list

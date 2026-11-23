@@ -106,6 +106,12 @@ export interface Options {
 	canary?: string;
 
 	/**
+	 * Match canaries without regard to ASCII case (`--canary-ignore-case`), so
+	 * `scramjet` also matches `Scramjet`. The default is exact case.
+	 */
+	canaryIgnoreCase?: boolean;
+
+	/**
 	 * Names file (`--names <file>`). The proxy and store names to rename for this
 	 * site.
 	 */
@@ -267,6 +273,7 @@ export function buildArgs(options: Options): string[] {
 	const args: string[] = [];
 	if (options.config !== undefined) args.push('--config', options.config);
 	if (options.canary !== undefined) args.push('--canary', options.canary);
+	if (options.canaryIgnoreCase) args.push('--canary-ignore-case');
 	if (options.names !== undefined) args.push('--names', options.names);
 	if (options.sourcemap !== undefined)
 		args.push('--sourcemap', options.sourcemap);

@@ -53,6 +53,28 @@ pub enum Error {
         literal: String,
     },
 
+    /// A canary survived in the output in an encoded form (percent-encoded,
+    /// base64, or inside a gzip file). The build must not ship.
+    #[error("canary still present in {path} ({form}): {literal:?}")]
+    CanaryEncoded {
+        /// The file the canary was found in.
+        path: PathBuf,
+        /// The canary as listed.
+        literal: String,
+        /// The form it was found in, such as `base64` or `plain in gzip`.
+        form: String,
+    },
+
+    /// A file could not be read for the canary scan (a broken or oversized gzip
+    /// file). It is not passed unchecked.
+    #[error("canary scan failed for {path}: {message}")]
+    CanaryScan {
+        /// The file that could not be scanned.
+        path: PathBuf,
+        /// Why.
+        message: String,
+    },
+
     /// Two edits from the passes cover the same bytes. The passes must produce
     /// non-overlapping byte ranges, so this is a bug in a pass, not bad input.
     #[error("overlapping edits at bytes {a_start}..{a_end} and {b_start}..{b_end}")]

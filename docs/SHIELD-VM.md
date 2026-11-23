@@ -157,7 +157,10 @@ entry call.
 No string constant and no bytecode ship in the clear: they are inside the
 encrypted pool. Every local binding name is gone, because locals compile to slot
 indices. So a VM chunk carries no plaintext from the canary list, which the
-obfuscator's output scan checks the same way it checks every other chunk.
+obfuscator's output scan checks the same way it checks every other chunk. The
+encrypted pool is base64-like text, so a short canary can appear in it by
+chance; the scan does not count a canary under 8 bytes found inside a long
+base64 run (see `--canary` in CLI.md).
 
 ### Compressing a large program
 

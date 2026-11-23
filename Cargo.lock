@@ -719,7 +719,9 @@ dependencies = [
 name = "estrogen-core"
 version = "0.5.5"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
+ "flate2",
  "getrandom 0.2.17",
  "globset",
  "hmac",

@@ -79,6 +79,10 @@ pub struct CanaryList {
     /// The canaries. An entry with an empty `value` is dropped on load.
     #[serde(default)]
     pub canaries: Vec<Canary>,
+    /// `"ignoreCase": true` matches every canary without regard to ASCII
+    /// case. A bare array cannot set it.
+    #[serde(default, rename = "ignoreCase")]
+    pub ignore_case: bool,
 }
 
 impl CanaryList {
@@ -87,7 +91,10 @@ impl CanaryList {
         let text = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
         let mut list = match serde_json::from_str::<CanaryFile>(&text) {
             Ok(CanaryFile::Object(list)) => list,
-            Ok(CanaryFile::Bare(canaries)) => CanaryList { canaries },
+            Ok(CanaryFile::Bare(canaries)) => CanaryList {
+                canaries,
+                ignore_case: false,
+            },
             Err(e) => {
                 return Err(Error::Config {
                     path: path.to_path_buf(),
@@ -286,6 +293,7 @@ struct ConfigOptions {
     shared_runtime: Option<bool>,
     function_source: Option<bool>,
     function_source_warning: Option<bool>,
+    canary_ignore_case: bool,
     /// JS files known to load as ESM even without import/export syntax.
     module_globs: Vec<String>,
     /// JS files that skip the VM and take the literal-pool path.
@@ -405,6 +413,10 @@ pub struct Options {
     pub names: NameMap,
     /// Literals that must not survive verbatim in the output.
     pub canaries: Vec<Canary>,
+    /// Match canaries without regard to ASCII case. Off by default: `scramjet`
+    /// does not match `Scramjet` unless this is set. Base64 forms are always
+    /// matched exactly.
+    pub canary_ignore_case: bool,
     /// Where to write private source maps, or `None` to write none. The default
     /// is `None`: estrogen ships no map next to the served build.
     pub sourcemap_dir: Option<PathBuf>,
@@ -510,6 +522,7 @@ impl Default for Options {
         Options {
             names: NameMap::new(),
             canaries: Vec::new(),
+            canary_ignore_case: false,
             sourcemap_dir: None,
             seed: None,
             jobs: default_jobs(),
@@ -560,6 +573,7 @@ impl Options {
         let mut opts = Options {
             names: file.names,
             canaries: file.canary,
+            canary_ignore_case: file.options.canary_ignore_case,
             sourcemap_dir: file.options.sourcemap,
             seed: None,
             jobs: file.options.jobs.unwrap_or_else(default_jobs),

@@ -55,6 +55,7 @@
 #![warn(missing_docs)]
 
 pub mod api;
+pub mod canary;
 mod chacha;
 pub mod edit;
 pub mod error;

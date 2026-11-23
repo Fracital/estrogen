@@ -19,6 +19,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
 use rayon::ThreadPoolBuilder;
 
+use crate::canary::CanaryScanner;
 use crate::edit::Edit;
 use crate::edit::EditSet;
 use crate::error::{Error, Result};
@@ -37,6 +38,7 @@ use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind,
 pub struct Obfuscator {
     options: Options,
     proxy: ProxyEngine,
+    canaries: CanaryScanner,
     module_matcher: GlobSet,
     no_vm_matcher: GlobSet,
 }
@@ -74,9 +76,11 @@ impl Obfuscator {
             path: PathBuf::from("--no-vm-glob"),
             message: error.to_string(),
         })?;
+        let canaries = CanaryScanner::new(&options.canaries, options.canary_ignore_case);
         Ok(Obfuscator {
             options,
             proxy,
+            canaries,
             module_matcher,
             no_vm_matcher,
         })
@@ -223,7 +227,11 @@ impl Obfuscator {
             files
                 .par_iter()
                 .filter(|p| !exclude.contains(*p))
-                .map(|p| self.obfuscate_file_in(p, root, shared, None))
+                .map(|p| {
+                    let report = self.obfuscate_file_in(p, root, shared, None)?;
+                    self.scan_skipped(&report)?;
+                    Ok(report)
+                })
                 .collect()
         });
         results.into_iter().collect()
@@ -385,18 +393,47 @@ impl Obfuscator {
         Ok((FileReport::vendored(&vf.dest, kind, false), counts))
     }
 
-    /// Fail closed if any canary appears verbatim in `bytes`.
+    /// Fail closed if any canary appears in `bytes`, in any form the scanner
+    /// matches (see [`crate::canary`]).
     fn scan_canaries(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        for canary in &self.options.canaries {
-            let needle = canary.value.as_bytes();
-            if !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle) {
-                return Err(Error::Canary {
+        let hits = self
+            .canaries
+            .scan(bytes)
+            .map_err(|message| Error::CanaryScan {
+                path: path.to_path_buf(),
+                message,
+            })?;
+        match hits.into_iter().next() {
+            None => Ok(()),
+            Some(hit) if hit.form == crate::canary::Form::Plain && !hit.gzip => {
+                Err(Error::Canary {
                     path: path.to_path_buf(),
-                    literal: canary.value.clone(),
-                });
+                    literal: hit.value,
+                })
             }
+            Some(hit) => Err(Error::CanaryEncoded {
+                path: path.to_path_buf(),
+                form: hit.describe(),
+                literal: hit.value,
+            }),
         }
-        Ok(())
+    }
+
+    /// Scan a file estrogen did not rewrite (a skipped type, an already
+    /// obfuscated chunk, a binary) for canaries. It still ships, so it fails
+    /// closed like any other. A served `.map` is left to `prune_served_maps`.
+    fn scan_skipped(&self, report: &FileReport) -> Result<()> {
+        if self.canaries.is_empty()
+            || !matches!(report.status, crate::report::FileStatus::Skipped(_))
+            || matches!(
+                report.status,
+                crate::report::FileStatus::Skipped(SkipReason::SourceMap)
+            )
+        {
+            return Ok(());
+        }
+        let bytes = fs::read(&report.path).map_err(|e| Error::io(&report.path, e))?;
+        self.scan_canaries(&report.path, &bytes)
     }
 
     /// The canary values, for the stamp mint.
@@ -554,14 +591,7 @@ impl Obfuscator {
                 // Fail closed: no canary may survive in the optimized asset. The
                 // non-empty-edits path below scans `rewritten`; this path has no
                 // edits, so it scans the optimized text directly.
-                for canary in &self.options.canaries {
-                    if !canary.value.is_empty() && opt.contains(&canary.value) {
-                        return Err(Error::Canary {
-                            path: path.to_path_buf(),
-                            literal: canary.value.clone(),
-                        });
-                    }
-                }
+                self.scan_canaries(path, opt.as_bytes())?;
                 if !self.options.check {
                     write_preserving_bom(path, &source, &opt)?;
                 }
@@ -569,14 +599,7 @@ impl Obfuscator {
             }
             // Fail closed here too: a file no pass touched still ships, so no
             // canary may be in it.
-            for canary in &self.options.canaries {
-                if !canary.value.is_empty() && source.contains(&canary.value) {
-                    return Err(Error::Canary {
-                        path: path.to_path_buf(),
-                        literal: canary.value.clone(),
-                    });
-                }
-            }
+            self.scan_canaries(path, source.as_bytes())?;
             // An HTML or SVG file with no script, text, proxy name or canary
             // has nothing to hide, like a plain icon. A JS chunk no pass changed
             // stays unchanged, which is what `--check` flags.
@@ -594,14 +617,7 @@ impl Obfuscator {
         }
         // Fail closed: no canary literal may survive verbatim in the output. This
         // is the check-plaintext-leaks guarantee enforced at write time.
-        for canary in &self.options.canaries {
-            if !canary.value.is_empty() && rewritten.contains(&canary.value) {
-                return Err(Error::Canary {
-                    path: path.to_path_buf(),
-                    literal: canary.value.clone(),
-                });
-            }
-        }
+        self.scan_canaries(path, rewritten.as_bytes())?;
         // Final step: collapse the edited chunk to one line. The VM path already
         // ships one line; this handles the literal and proxy edit-and-splice
         // output. It fails closed, so `minified` is the reprinted single line
@@ -708,14 +724,7 @@ impl Obfuscator {
             return Ok(FileReport::skipped(path, kind, SkipReason::Policy));
         };
         // Fail closed: no canary may survive in the minified stylesheet.
-        for canary in &self.options.canaries {
-            if !canary.value.is_empty() && minified.contains(&canary.value) {
-                return Err(Error::Canary {
-                    path: path.to_path_buf(),
-                    literal: canary.value.clone(),
-                });
-            }
-        }
+        self.scan_canaries(path, minified.as_bytes())?;
         // Write it only when it actually shrank; an already-minimal stylesheet is
         // a deliberate no-op, not a miss.
         if minified.len() < source.len() {
@@ -765,10 +774,8 @@ impl Obfuscator {
         // cannot add a literal, but it can reshape one (a `\n` string becomes a
         // backtick template), so scan the final bytes rather than trust the
         // earlier scan of the edited form.
-        for canary in &self.options.canaries {
-            if !canary.value.is_empty() && line.contains(&canary.value) {
-                return None;
-            }
+        if self.scan_canaries(path, line.as_bytes()).is_err() {
+            return None;
         }
         Some(line)
     }

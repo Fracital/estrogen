@@ -33,6 +33,8 @@ sha2.workspace = true
 regex.workspace = true
 hmac.workspace = true
 globset.workspace = true
+aho-corasick.workspace = true
+flate2.workspace = true
 
 # Asset optimizers for the svg, html and css passes. They pull heavy native
 # dependencies, so they are built only for native targets, not for the wasm32
