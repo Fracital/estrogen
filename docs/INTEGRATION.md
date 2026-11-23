@@ -9,10 +9,19 @@ the bundler itself. Wire it as the last step of the build, before you publish or
 deploy the output. Keep your canary check in the pipeline; estrogen runs the canary
 check itself and fails closed, but a separate check in CI is a second guard.
 
-estrogen runs exactly once per build. It is not idempotent: a second run encrypts
-the decoder the first run added. For watch builds, `estrogen --watch` re-runs on
-change and skips the chunks it already marked, so it does not re-wrap its own
-output; do not instead loop a plain `estrogen` over the same directory.
+estrogen runs once per build, over fresh bundler output. For watch builds,
+`estrogen --watch` re-runs on change and protects only the chunks the bundler
+just wrote.
+
+A second run over protected output does not redo it. Every file estrogen wrote
+starts with its header (or the `--marker` text), and a run skips those files as
+`already obfuscated`, VM chunks included. Adding a canary, changing an option or
+moving a file onto the VM therefore needs a fresh, unprotected build. When the
+bundler is slow to rerun, keep a copy of its output (STomp's demo keeps
+`<out>.native`) and run estrogen over a new copy of that each time. A canary
+still fails a second run: skipped files are scanned too. With `--marker ""`
+there is no header, so a second run cannot tell output from source and must not
+happen.
 
 ## esbuild
 

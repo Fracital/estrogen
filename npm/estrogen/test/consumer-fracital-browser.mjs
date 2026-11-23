@@ -126,6 +126,14 @@ try {
 		undefined,
 		{ timeout: 25000 },
 	);
+	// The app sets its own title about 1 s after Ctrl+E and the uncloak script
+	// puts the decoy title back every 500 ms, so a single read races them. Wait
+	// for the reset to land; it fails if the uncloak never restores the title.
+	await page
+		.waitForFunction((title) => document.title === title, before.title, {
+			timeout: 5000,
+		})
+		.catch(() => {});
 	const after = await page.evaluate(() => {
 		const appHost = document.getElementById('__frx_host__');
 		const shadow = window.__testClosedRoots?.get(appHost);
