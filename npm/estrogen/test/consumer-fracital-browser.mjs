@@ -126,11 +126,22 @@ try {
 		undefined,
 		{ timeout: 25000 },
 	);
-	// The app sets its own title about 1 s after Ctrl+E and the uncloak script
-	// puts the decoy title back every 500 ms, so a single read races them. Wait
-	// for the reset to land; it fails if the uncloak never restores the title.
+	// The app sets its own title some time after Ctrl+E (0.2 to 3 s after the
+	// ready signal on a loaded host) and the uncloak script puts the decoy
+	// title back every 500 ms, so a single read races them. Waiting only for
+	// the decoy title returned at once while the app had not yet set its own
+	// (bug 10). Wait for the app's title first; if it never shows, the app set
+	// it before the ready signal and the uncloak already restored it. Then
+	// wait for the decoy title, which fails the test if it never comes back.
+	await page
+		.waitForFunction((title) => document.title !== title, before.title, {
+			polling: 50,
+			timeout: 8000,
+		})
+		.catch(() => {});
 	await page
 		.waitForFunction((title) => document.title === title, before.title, {
+			polling: 50,
 			timeout: 5000,
 		})
 		.catch(() => {});
