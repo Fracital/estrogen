@@ -182,6 +182,7 @@ expected a sequence`.
 
 ### 8. `npm run format:check` fails on a local `.claude/settings.local.json`
 
+- Found by: estrogen and disguised-numbers sessions, 2026-11-23.
 - Fix: 1bcaf4c, added to `.prettierignore`.
 
 ### 9. cargo-xwin leaves `.intentionally-empty-file.o` in the checkout
@@ -199,3 +200,25 @@ expected a sequence`.
 - Fix: `prepack` now runs `npm run build` before writing the README, and
   `prepublishOnly` is gone. The 0.5.5 tarball was rebuilt and checked before
   publishing.
+
+### 20. Minify undid the hex number disguise
+
+- Found by: disguised-numbers session, 2026-11-23.
+- Symptom: `obf_number` in `crates/estrogen-core/src/pass/literals.rs` picked
+  hex (`0x2a`), xor or sum per integer. The default minify step reprints with
+  oxc_codegen, which prints each number in its shortest form, so a third of the
+  disguised numbers shipped as plain literals. Repro: `export function f(){
+return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
+  `42` and `65536`.
+- Fix: uncommitted on branch `claude/eloquent-heisenberg-9128b8`. The hex form
+  is replaced by a subtraction (`(13754-13499)`); tests
+  `every_number_disguise_is_exact_and_survives_the_minify_reprint` and
+  `minified_build_keeps_every_number_disguise` fail on the old code.
+
+### 21. A number disguise test passed whether or not numbers were disguised
+
+- Found by: disguised-numbers session, 2026-11-23.
+- Symptom: `numbers_and_booleans_are_disguised_but_keep_their_values` in
+  `tests/node_decode.rs` accepted any `0x` in the output, and the decoder's own
+  constants always contain `0x`.
+- Fix: with 20; the test now looks for `^` or `-`.
