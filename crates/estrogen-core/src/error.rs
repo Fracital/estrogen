@@ -128,9 +128,18 @@ pub enum Error {
 
     /// Canaries survived in more than one file. Each entry is a
     /// [`Error::Canary`], [`Error::CanaryEncoded`] or [`Error::CanaryScan`],
-    /// in walk order, so one run lists every leaking file.
-    #[error("{} files still hold a canary:\n{}", .0.len(), list_errors(.0))]
+    /// in walk order, so one run lists every leaking file. The run computes
+    /// every file's output before it writes any, so none of the tree was
+    /// written.
+    #[error("{} files still hold a canary, so no file was written:\n{}", .0.len(), list_errors(.0))]
     Canaries(Vec<Error>),
+
+    /// More than one file failed and not every failure is a canary. The run
+    /// computes every file's output before it writes any, so none of the tree
+    /// was written. Each error is on its own line, after a count; canary
+    /// failures among them are still [`Error::Canary`] and the rest.
+    #[error("{} files failed, so no file was written:\n{}", .0.len(), list_errors(.0))]
+    Many(Vec<Error>),
 }
 
 fn list_errors(errors: &[Error]) -> String {
@@ -151,7 +160,7 @@ impl Error {
                 | Error::CanaryEncoded { .. }
                 | Error::CanaryScan { .. }
                 | Error::Canaries(_)
-        )
+        ) || matches!(self, Error::Many(all) if all.iter().all(Error::is_canary))
     }
 
     /// Build an [`Error::Io`] from a path and a std::io error.

@@ -135,15 +135,25 @@ pub fn load_name_map(path: &Path) -> Result<NameMap> {
 /// Every field defaults to Fracital's values, so a config that omits `[proxy]`
 /// obfuscates a Fracital build as the reference script does. Another site
 /// overrides the fields it needs.
+///
+/// [`ProxyConfig::scope`] says where the rename applies. The default,
+/// [`ProxyScope::Vendor`], is the reference: only the files the `vendor` globs
+/// select are renamed. [`ProxyScope::Build`] applies the same per-build map to
+/// every file the run touches, so app chunks sent through the VM agree with
+/// the runtime they call.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(from = "RawProxyConfig")]
 pub struct ProxyConfig {
+    /// Where the rename applies: `"vendor"` (the default) or `"build"`.
+    pub scope: ProxyScope,
     /// Proxy token patterns, joined into one case-insensitive alternation. Each
     /// entry is a regex fragment (for example `bare[-_]?mux`).
     pub names: Vec<String>,
     /// Globs that select the files which take the proxy path instead of full
     /// literal encryption. A JS file whose path relative to the dist root
     /// matches any glob is a proxy vendor file. A `[[vendor]]` file never is.
+    /// Left out, it is `["**/vendor/**", "**/sw.js"]` in the vendor scope and
+    /// empty in the build scope, where every script goes through the VM.
     pub vendor: Vec<String>,
     /// App-shared globals that must stay real at runtime. Each maps a name to the
     /// pieces it is rebuilt from, so the published global keeps its exact name
@@ -159,12 +169,83 @@ pub struct ProxyConfig {
     /// The persistent store names that keep their name across builds. A proxy
     /// name opened as a store but not on this list fails the build.
     pub store_names: Vec<String>,
+    /// Text that keeps its letters wherever it appears, though it carries a
+    /// proxy name: a relay host, or a protocol name a server outside the build
+    /// checks (`"wisp-v2"`). A proxy name inside a kept span is not renamed;
+    /// the rest of the string around it still is. A JS string that holds one
+    /// ships encrypted. Empty by default.
+    pub keep: Vec<String>,
+}
+
+/// Where the `[proxy]` rename applies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyScope {
+    /// Only the files the `vendor` globs select: their JS, their HTML markup and
+    /// their wasm. This is the reference `isProxyVendor` split.
+    #[default]
+    Vendor,
+    /// Every file in the run: proxy-path files, VM chunks, literal-pool chunks,
+    /// HTML and SVG markup and inline scripts, and every wasm module. A served
+    /// file the rename cannot reach (a stylesheet, JSON, or a file whose own
+    /// name carries a proxy name) fails the build.
+    Build,
+}
+
+/// The `[proxy]` table as written, so `vendor` can default by scope.
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawProxyConfig {
+    scope: ProxyScope,
+    names: Vec<String>,
+    vendor: Option<Vec<String>>,
+    shared_names: BTreeMap<String, Vec<String>>,
+    shared_strings: Vec<String>,
+    store_tokens: BTreeMap<String, String>,
+    store_names: Vec<String>,
+    keep: Vec<String>,
+}
+
+impl Default for RawProxyConfig {
+    fn default() -> Self {
+        let d = ProxyConfig::default();
+        RawProxyConfig {
+            scope: d.scope,
+            names: d.names,
+            vendor: None,
+            shared_names: d.shared_names,
+            shared_strings: d.shared_strings,
+            store_tokens: d.store_tokens,
+            store_names: d.store_names,
+            keep: d.keep,
+        }
+    }
+}
+
+impl From<RawProxyConfig> for ProxyConfig {
+    fn from(raw: RawProxyConfig) -> Self {
+        let vendor = raw.vendor.unwrap_or_else(|| match raw.scope {
+            ProxyScope::Vendor => ProxyConfig::default().vendor,
+            ProxyScope::Build => Vec::new(),
+        });
+        ProxyConfig {
+            scope: raw.scope,
+            names: raw.names,
+            vendor,
+            shared_names: raw.shared_names,
+            shared_strings: raw.shared_strings,
+            store_tokens: raw.store_tokens,
+            store_names: raw.store_names,
+            keep: raw.keep,
+        }
+    }
 }
 
 impl Default for ProxyConfig {
     fn default() -> Self {
         let s = |v: &str| v.to_string();
         ProxyConfig {
+            scope: ProxyScope::Vendor,
             names: [
                 "scramjet",
                 "stomp",
@@ -224,6 +305,7 @@ impl Default for ProxyConfig {
             .iter()
             .map(|v| s(v))
             .collect(),
+            keep: Vec::new(),
         }
     }
 }
@@ -695,6 +777,52 @@ mod tests {
     fn a_bad_canary_list_names_the_accepted_shapes() {
         let err = CanaryList::from_json_file(&tmp_file("c.json", "[1]")).unwrap_err();
         assert!(err.to_string().contains("bare array"), "{err}");
+    }
+
+    #[test]
+    fn proxy_scope_defaults_to_vendor_with_the_reference_globs() {
+        let path = tmp_file("scope-default.toml", "[proxy]\nnames = [\"stomp\"]\n");
+        let o = Options::from_config(&path).unwrap();
+        assert_eq!(o.proxy.scope, ProxyScope::Vendor);
+        assert_eq!(o.proxy.vendor, ["**/vendor/**", "**/sw.js"]);
+        assert!(o.proxy.keep.is_empty());
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn build_scope_sends_every_script_to_the_vm_unless_vendor_is_set() {
+        let path = tmp_file(
+            "scope-build.toml",
+            "[proxy]\nscope = \"build\"\nnames = [\"stomp\"]\nkeep = [\"wisp-v2\"]\n",
+        );
+        let o = Options::from_config(&path).unwrap();
+        assert_eq!(o.proxy.scope, ProxyScope::Build);
+        assert!(
+            o.proxy.vendor.is_empty(),
+            "build scope keeps no file out of the VM"
+        );
+        assert_eq!(o.proxy.keep, ["wisp-v2"]);
+        // The other fields keep their defaults.
+        assert_eq!(o.proxy.store_tokens.get("stomp").unwrap(), "gdosx");
+        fs::remove_file(path).ok();
+
+        let path = tmp_file(
+            "scope-build-vendor.toml",
+            "[proxy]\nscope = \"build\"\nvendor = [\"sw.js\"]\n",
+        );
+        let o = Options::from_config(&path).unwrap();
+        assert_eq!(o.proxy.vendor, ["sw.js"]);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn an_unknown_proxy_scope_is_a_config_error() {
+        let path = tmp_file("scope-bad.toml", "[proxy]\nscope = \"everything\"\n");
+        assert!(matches!(
+            Options::from_config(&path),
+            Err(Error::Config { .. })
+        ));
+        fs::remove_file(path).ok();
     }
 
     #[test]

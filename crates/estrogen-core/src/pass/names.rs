@@ -9,6 +9,11 @@
 //! cost. The two app-shared globals stay real, rebuilt from encrypted pieces at
 //! their published sites.
 //!
+//! [`rename_js`] is the same walk with nothing encrypted, for a file that does
+//! not take the proxy path when `scope = "build"`: the names are renamed by the
+//! same map, the app-shared globals stay real, and the strings it keeps go to
+//! the VM or the literal pool, which encrypt them.
+//!
 //! The walk keeps a parent stack like [`crate::pass::literals`]. Plain proxy
 //! names rename in place at any position (the substitution is deterministic, so
 //! a binding and its references stay in agreement without scope analysis); only
@@ -22,6 +27,7 @@ use oxc_ast::ast::{
 use oxc_ast::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
+use std::path::Path;
 
 use crate::edit::{Edit, EditSet};
 use crate::error::{Error, Result};
@@ -49,41 +55,63 @@ pub fn collect_proxy_edits(ctx: &FileContext, engine: &ProxyEngine) -> Result<Ed
             source: ctx.source,
             engine,
             name,
-            pool,
+            pool: Some(pool),
             edits: EditSet::new(),
             stack: Vec::new(),
             error: None,
         };
-
-        // Comments carrying a proxy name: legal ones keep their text with names
-        // renamed, the rest are removed (a newline for a multi-line comment so
-        // ASI behavior is unchanged).
-        for comment in &program.comments {
-            let raw = &ctx.source[comment.span.start as usize..comment.span.end as usize];
-            if !engine.has_proxy_name(raw) {
-                continue;
-            }
-            let text = if engine.is_legal(raw) {
-                engine.map_proxy_text(raw)?
-            } else if raw.contains('\n') {
-                "\n".to_string()
-            } else {
-                " ".to_string()
-            };
-            visitor.edits.push(Edit::replace(
-                comment.span.start as usize,
-                comment.span.end as usize,
-                text,
-            ));
-        }
-
+        visitor.comments(program)?;
         visitor.visit_program(program);
         if let Some(err) = visitor.error {
             return Err(err);
         }
         let mut edits = dedupe(visitor.edits);
-        super::assemble_js(&mut edits, ctx.source, program, visitor.pool);
+        let pool = visitor.pool.expect("the proxy transform has a pool");
+        super::assemble_js(&mut edits, ctx.source, program, pool);
         Ok(edits)
+    })
+}
+
+/// Rename the proxy names in a JS file that does not take the proxy path, for
+/// `scope = "build"`. Returns the renamed source, or `None` when nothing in it
+/// carries a proxy name.
+///
+/// This is [`collect_proxy_edits`] with nothing encrypted and no marker: the
+/// result is still plain source, which the VM compiles (or the literal pass
+/// rewrites) next, and those encrypt every string, so a string the proxy
+/// transform would encrypt (a legal notice, an app-shared value, a `keep` span)
+/// keeps its text here. An app-shared global stays real. Identifiers, strings,
+/// templates, regular expressions, labels, private names, import and export
+/// names, and embedded wasm get the same substitute as in every other file of
+/// the run, so a global, an export or a message type one file defines and
+/// another reads still agrees.
+pub fn rename_js(path: &Path, source: &str, engine: &ProxyEngine) -> Result<Option<String>> {
+    if crate::watermark::marked_js(source)
+        || !(engine.has_proxy_name(source) || source.contains("AGFzbQ"))
+    {
+        return Ok(None);
+    }
+    with_parsed_js(path, source, |program| {
+        let mut visitor = ProxyVisitor {
+            source,
+            engine,
+            name: String::new(),
+            pool: None,
+            edits: EditSet::new(),
+            stack: Vec::new(),
+            error: None,
+        };
+        visitor.comments(program)?;
+        visitor.visit_program(program);
+        if let Some(err) = visitor.error {
+            return Err(err);
+        }
+        let edits = dedupe(visitor.edits);
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        let renamed = edits.apply(source)?;
+        Ok((renamed != source).then_some(renamed))
     })
 }
 
@@ -104,13 +132,45 @@ struct ProxyVisitor<'a, 'e> {
     source: &'a str,
     engine: &'e ProxyEngine,
     name: String,
-    pool: PoolBuilder,
+    /// The string pool of the proxy transform; `None` for [`rename_js`], which
+    /// encrypts nothing.
+    pool: Option<PoolBuilder>,
     edits: EditSet,
     stack: Vec<AstKind<'a>>,
     error: Option<Error>,
 }
 
 impl<'a, 'e> ProxyVisitor<'a, 'e> {
+    /// Whether this walk only renames ([`rename_js`]).
+    fn rename_only(&self) -> bool {
+        self.pool.is_none()
+    }
+
+    /// Comments carrying a proxy name: legal ones keep their text with names
+    /// renamed, the rest are removed (a newline for a multi-line comment so
+    /// ASI behavior is unchanged).
+    fn comments(&mut self, program: &oxc_ast::ast::Program<'a>) -> Result<()> {
+        for comment in &program.comments {
+            let raw = &self.source[comment.span.start as usize..comment.span.end as usize];
+            if !self.engine.has_proxy_name(raw) {
+                continue;
+            }
+            let text = if self.engine.is_legal(raw) {
+                self.engine.map_proxy_text(raw)?
+            } else if raw.contains('\n') {
+                "\n".to_string()
+            } else {
+                " ".to_string()
+            };
+            self.edits.push(Edit::replace(
+                comment.span.start as usize,
+                comment.span.end as usize,
+                text,
+            ));
+        }
+        Ok(())
+    }
+
     fn fail(&mut self, message: String) {
         if self.error.is_none() {
             self.error = Some(Error::Proxy { message });
@@ -122,7 +182,11 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
         if self.error.is_some() {
             return None;
         }
-        match self.pool.push(text) {
+        let Some(pool) = self.pool.as_mut() else {
+            self.fail("the rename pass has no string pool".to_string());
+            return None;
+        };
+        match pool.push(text) {
             Ok(idx) => Some(format!("{}({idx})", self.name)),
             Err(err) => {
                 self.error = Some(err);
@@ -170,6 +234,11 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
             return;
         }
         let pieces = self.engine.shared_pieces(nm).map(|p| p.to_vec());
+        // The rename pass leaves an app-shared global real; the VM or the
+        // literal pool that runs next hides it.
+        if pieces.is_some() && self.rename_only() {
+            return;
+        }
         let is_export_specifier = matches!(self.parent(), Some(AstKind::ExportSpecifier(_)));
         // Plain proxy name, or a shared name re-exported: rename in place. The
         // substitution is same-length and deterministic, so every reference
@@ -282,6 +351,9 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
             };
             return;
         }
+        if self.rename_only() {
+            return;
+        }
         // A shared global in a binding position. The only supported shape is a
         // bare `var $shared;` declaration with no initializer, whose dead local
         // is renamed; anything else fails loudly.
@@ -309,6 +381,16 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
             Some(p) => p,
             None => return,
         };
+        // An import or export name written as a string. The reference leaves
+        // it, since only the proxy set is renamed there and it names a binding
+        // of the app; in the build scope every file is renamed, so both sides
+        // of the link get the same substitute.
+        if self.engine.build_scope() && is_specifier_name(parent, lit.span) {
+            if let Some(value) = lit.value.as_str() {
+                self.rename_string_in_place(lit.span, value);
+            }
+            return;
+        }
         if skip_literal(parent, lit.span, lit.value.as_str()) {
             return;
         }
@@ -349,6 +431,7 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
         if self.engine.is_legal(value)
             || self.engine.is_app_shared(value)
             || self.engine.contains_shared_name(value)
+            || self.engine.has_kept(value)
         {
             // Keep the text (legal/app-shared) or rename only the non-shared
             // tokens (shared-protected), then encrypt.
@@ -368,15 +451,18 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
         }
 
         // Plain proxy string: rename in place, stays plain (not encrypted).
+        self.rename_string_in_place(lit.span, value);
+    }
+
+    /// Replace a string literal with its renamed value, as a plain literal.
+    fn rename_string_in_place(&mut self, span: oxc_span::Span, value: &str) {
         match self.engine.map_proxy_text(value) {
-            Ok(renamed) => {
+            Ok(renamed) if renamed != value => {
                 let text = json_string(&renamed);
-                self.edits.push(Edit::replace(
-                    lit.span.start as usize,
-                    lit.span.end as usize,
-                    text,
-                ));
+                self.edits
+                    .push(Edit::replace(span.start as usize, span.end as usize, text));
             }
+            Ok(_) => {}
             Err(e) => self.error = Some(e),
         }
     }
@@ -390,6 +476,17 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
         computed_key: bool,
         _wasm: bool,
     ) {
+        // The rename pass keeps the value as a plain literal: the VM or the
+        // literal pool encrypts it next.
+        if self.rename_only() {
+            let raw = &self.source[span.start as usize..span.end as usize];
+            let text = json_string(text);
+            if text != raw {
+                self.edits
+                    .push(Edit::replace(span.start as usize, span.end as usize, text));
+            }
+            return;
+        }
         let call = match self.enc(text) {
             Some(c) => c,
             None => return,
@@ -485,7 +582,33 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
             self.engine.is_legal(q)
                 || self.engine.is_app_shared(q)
                 || self.engine.contains_shared_name(q)
+                || self.engine.has_kept(q)
         });
+
+        // The rename pass keeps a legal or app-shared quasi as it is and renames
+        // the rest around any app-shared name or kept span, in place. The VM or
+        // the literal pool encrypts the template next.
+        if needs_enc && self.rename_only() {
+            for (q, value) in tpl.quasis.iter().zip(&cooked) {
+                if self.engine.is_legal(value) || self.engine.is_app_shared(value) {
+                    continue;
+                }
+                let text = &self.source[q.span.start as usize..q.span.end as usize];
+                match self.engine.map_shared_protected(text) {
+                    Ok(renamed) if renamed != text => self.edits.push(Edit::replace(
+                        q.span.start as usize,
+                        q.span.end as usize,
+                        renamed,
+                    )),
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.error = Some(e);
+                        return;
+                    }
+                }
+            }
+            return;
+        }
 
         if needs_enc {
             if tagged {
@@ -650,7 +773,12 @@ fn unlisted_store_open<'a>(call: &CallExpression<'a>, engine: &ProxyEngine) -> O
         Some(Expression::StringLiteral(s)) => s.value.as_str()?,
         _ => return None,
     };
-    if !engine.has_proxy_name(name) || engine.is_store_name(name) {
+    // A name whose every proxy token sits in a `keep` span keeps its letters
+    // in every build, which is what the allow-list is for.
+    if !engine.has_proxy_name(name)
+        || engine.is_store_name(name)
+        || engine.map_proxy_text(name).ok().as_deref() == Some(name)
+    {
         return None;
     }
     let opens_on = |want: &str| -> bool {
@@ -720,6 +848,16 @@ fn skip_literal(parent: AstKind, span: oxc_span::Span, value: Option<&str>) -> b
         AstKind::MethodDefinition(m) => {
             m.key.span() == span && !m.computed && value == Some("constructor")
         }
+        _ => false,
+    }
+}
+
+/// Whether a string literal is an import or export name (`import { "a b" as c }`,
+/// `export { c as "a b" }`, `export * as "a b" from`), not a module specifier.
+fn is_specifier_name(parent: AstKind, span: oxc_span::Span) -> bool {
+    match parent {
+        AstKind::ImportSpecifier(_) | AstKind::ExportSpecifier(_) => true,
+        AstKind::ExportAllDeclaration(d) => d.exported.as_ref().map(|e| e.span()) == Some(span),
         _ => false,
     }
 }
@@ -814,6 +952,89 @@ mod tests {
     fn regex_literal_with_a_proxy_name_is_renamed() {
         let out = run("const r = /scramjet/g; void r;").unwrap();
         assert!(!out.contains("/scramjet/"), "regex name survived: {out}");
+    }
+
+    fn build_engine(keep: &[&str]) -> ProxyEngine {
+        let config = crate::options::ProxyConfig {
+            scope: crate::options::ProxyScope::Build,
+            keep: keep.iter().map(|k| k.to_string()).collect(),
+            ..crate::options::ProxyConfig::default()
+        };
+        ProxyEngine::new(&config, &[], Some(b"m3-pass-seed")).unwrap()
+    }
+
+    fn rename(src: &str, engine: &ProxyEngine) -> String {
+        let out = rename_js(Path::new("app.js"), src, engine)
+            .unwrap()
+            .unwrap_or_else(|| src.to_string());
+        ensure_js_reparses(Path::new("app.js"), &out).unwrap();
+        out
+    }
+
+    #[test]
+    fn rename_js_renames_every_position_and_encrypts_nothing() {
+        let e = build_engine(&[]);
+        let s = e.proxy_replacement("stomp").unwrap();
+        let src = "import { StompController as C } from \"./a.js\";\nexport const stompInfo = { stompKey: \"stomp-x\", re: /stomp/g, t: `a ${C} stomp` };\nlabel_stomp: for (;;) break label_stomp;\nclass K { #stomp = 1; }\n";
+        let out = rename(src, &e);
+        assert!(
+            !out.to_ascii_lowercase().contains("stomp"),
+            "a name survived: {out}"
+        );
+        assert!(out.contains(&format!(
+            "{}Controller",
+            e.proxy_replacement("Stomp").unwrap()
+        )));
+        assert!(out.contains(&format!("{s}Info")));
+        assert!(out.contains(&format!("\"{s}-x\"")));
+        assert!(out.contains(&format!("/{s}/g")));
+        assert!(out.contains(&format!("#{s}")));
+        // The module specifier is a file path and keeps its text.
+        assert!(out.contains("\"./a.js\""));
+        // Plain source: no marker and no pool, so the VM still compiles it.
+        assert!(!out.contains(crate::format::MARKER));
+        assert!(!out.contains("=(function(){"));
+    }
+
+    #[test]
+    fn rename_js_keeps_shared_globals_kept_spans_and_store_names() {
+        let e = build_engine(&["wss://relay.example/stomp"]);
+        let src = "globalThis.$scramjet = 1; const u = \"wss://relay.example/stomp\"; indexedDB.open(\"stompCookies\", 1);";
+        let out = rename(src, &e);
+        // An app-shared global stays real; the VM encrypts it next.
+        assert!(out.contains("$scramjet"));
+        // A kept span keeps its letters, as a plain literal.
+        assert!(out.contains("\"wss://relay.example/stomp\""));
+        // A listed store takes its fixed substitution.
+        assert!(out.contains("\"gdosxCookies\""));
+    }
+
+    #[test]
+    fn rename_js_renames_string_export_names_on_both_sides() {
+        let e = build_engine(&[]);
+        let s = e.proxy_replacement("stomp").unwrap();
+        let out = rename("const a = 1; export { a as \"stomp-a\" };", &e);
+        assert!(out.contains(&format!("\"{s}-a\"")), "{out}");
+        let out = rename("import { \"stomp-a\" as a } from \"./x.js\"; a;", &e);
+        assert!(out.contains(&format!("\"{s}-a\"")), "{out}");
+    }
+
+    #[test]
+    fn rename_js_still_refuses_an_unlisted_store() {
+        let e = build_engine(&[]);
+        let err = rename_js(Path::new("app.js"), "caches.open(\"stompThings\");", &e).unwrap_err();
+        assert!(matches!(err, Error::Proxy { .. }));
+        // A store whose name is kept is allowed: it keeps its name every build.
+        let e = build_engine(&["stompThings"]);
+        assert!(rename_js(Path::new("app.js"), "caches.open(\"stompThings\");", &e).is_ok());
+    }
+
+    #[test]
+    fn rename_js_leaves_a_file_without_proxy_names() {
+        let e = build_engine(&[]);
+        assert!(rename_js(Path::new("app.js"), "const a = 'b';", &e)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

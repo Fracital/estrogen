@@ -1,0 +1,138 @@
+# Proxy name rename
+
+The `[proxy]` table renames the names of a web proxy runtime (Scramjet, STomp,
+epoxy, libcurl and the rest) in a built site. Each name gets a same-length
+substitute drawn from a per-build key, so a build reads `Gdosx` where the source
+said `Stomp`, and the next build reads different letters. A string that cannot
+be renamed ships encrypted instead. The engine follows Fracital's
+`scripts/obfuscate-build.mjs` (`mapProxyText`, `mapProxyMarkup`,
+`mapWasmBytes`, `mapStoreName`) and is tested against it.
+
+## Where the rename applies
+
+`scope` picks the files.
+
+| `scope`              | Renamed                                                                                                                                                                             |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"vendor"` (default) | The files the `vendor` globs select: their JS (renamed in place, not compiled to the VM), the markup of their pages, and their `.wasm` files. This is the reference script's split. |
+| `"build"`            | Every file in the run, with the same map.                                                                                                                                           |
+
+In the vendor scope an app chunk is not renamed. When an app chunk reads a name
+the runtime defines (a page global such as `StompController`, an export such as
+`epoxyInfo`), the two disagree and the page breaks. The build scope fixes that:
+
+- A script that does not take the proxy path is renamed first and then compiled
+  to the VM (or to the literal pool). Its identifiers, strings, templates,
+  regular expressions, import and export names, and embedded wasm all take the
+  same substitute, so the VM's constant pool, the native global shell of a
+  classic script, and the `import` and `export` statements around a VM module
+  agree with every other file.
+- Every page and SVG gets the markup rename outside its scripts, after the
+  markup pass, and each inline script is renamed before the literal pool hides
+  it.
+- Every `.wasm` module gets its import and export names, its `name` section and
+  its data renamed at the same length, so it still links against its renamed
+  JS glue.
+- `vendor` defaults to no globs, so every script goes through the VM. List globs
+  to keep a hot-path file on the proxy path instead.
+
+A name renamed in one file is renamed in all of them, or the run fails naming the
+file. In the build scope these fail:
+
+- A file whose own path carries a proxy name. estrogen renames references to a
+  file, not the file, so the renamed reference would 404.
+- A stylesheet, a JSON file or another text file that carries a proxy name. The
+  scripts that read it are renamed and it is not.
+
+## Fields
+
+`scope`
+: `"vendor"` or `"build"`. The default is `"vendor"`.
+
+`names`
+: Regular expression fragments for the proxy names, joined into one
+case-insensitive alternation. The default is Fracital's list, from `scramjet` to
+`__uv`.
+
+`vendor`
+: Globs, relative to the dist root, for the JS files that take the proxy path.
+The default is `["**/vendor/**", "**/sw.js"]` in the vendor scope and `[]` in
+the build scope.
+
+`keep`
+: Text that keeps its letters wherever it appears. A proxy name inside a kept
+span is not renamed; the rest of the string around it still is. A JS string
+that holds a kept span ships encrypted. Use it for text a server outside the
+build checks, and for storage keys a browser already holds. The default is `[]`,
+and with it every mapping is the reference script's.
+
+`store_names` and `store_tokens`
+: The IndexedDB and Cache Storage names that take a fixed substitute
+(`stompCookies` becomes `gdosxCookies` in every build), so a browser keeps what
+it stored across deploys. A store opened under a proxy name that is neither
+listed nor kept fails the build.
+
+`shared_names` and `shared_strings`
+: App-shared globals and string values that stay real. The default names
+Scramjet's `$scramjet` and `$scramjetController`.
+
+## Text the rename must not change
+
+The substitute changes every build. That is right for names the build defines
+and reads itself, and wrong for anything that outlives a build or that a
+server outside it checks:
+
+- A relay host or a protocol name. `wisp-v2` is the WebTransport protocol a Wisp
+  relay accepts; renamed, the relay refuses the session.
+- `localStorage` and `sessionStorage` keys. Renamed, every deploy loses the
+  saved settings. Keep the key prefix (`stomp-demo:`).
+- IndexedDB and cache names. List them in `store_names` for a fixed substitute,
+  or keep them to keep the name they already have.
+- An option name a caller outside the build passes. The renamed module reads the
+  renamed key.
+
+## Example
+
+SystemYA sends every script through the VM and renames STomp, epoxy, libcurl
+and Wisp:
+
+```toml
+[proxy]
+scope = "build"
+names = ["stomp", "epoxy", "libcurl", "wisp"]
+keep = [
+	"wisp-v2",
+	"holywisp.fracit.al",
+	"stomp-demo:",
+	"stomp-filters:",
+	"stomp:debug-transport",
+]
+store_names = [
+	"stompCookies",
+	"stompStorage",
+	"stompConfig",
+	"stompServiceWorkers",
+	"stompClientOrigins",
+	"stompClientHints",
+	"stompMediaLoads",
+	"stompDeviceIds",
+	"stompPermissions",
+	"stompDeviceGrants",
+	"stompPasskeys",
+	"stomp-wisp-carrier",
+	"stomp-http-cache",
+	"stomp-rewrite-cache",
+	"stomp-adblock",
+	"stomp-document-bundles",
+	"stomp-demo-themes",
+	"stomp-ech",
+]
+
+[proxy.store_tokens]
+stomp = "gdosx"
+wisp = "qhzv"
+```
+
+On SystemYA's 144 served files this leaves 48 of 48 scripts in the VM, and its
+leak gate finds 1 of 572 canaries: the directory name `/vendor/rt/` in
+`<script src>` and `import` paths, which is a file path and not a name.

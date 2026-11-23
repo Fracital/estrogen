@@ -418,7 +418,9 @@ fn collect_leaks(
         crate::Error::CanaryScan { path: p, message } => {
             out.push(json!({ "path": path(p), "canary": null, "form": null, "message": message }));
         }
-        crate::Error::Canaries(all) => all.iter().for_each(|e| collect_leaks(e, path, out)),
+        crate::Error::Canaries(all) | crate::Error::Many(all) => {
+            all.iter().for_each(|e| collect_leaks(e, path, out))
+        }
         _ => {}
     }
 }
@@ -530,6 +532,23 @@ mod tests {
         assert_eq!(json["error"]["canaries"][0]["form"], "plain");
         assert_eq!(json["error"]["canaries"][1]["form"], "base64");
         assert!(json["files"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_json_report_lists_canary_leaks_among_other_failures() {
+        let err = crate::Error::Many(vec![
+            crate::Error::Canary {
+                path: PathBuf::from("dist/a.js"),
+                literal: "secret".to_string(),
+            },
+            crate::Error::Proxy {
+                message: "dist/b.css: carries a proxy name".to_string(),
+            },
+        ]);
+        let json = run_json(None, Some(&err), &[]);
+        assert_eq!(json["error"]["kind"], "error");
+        assert_eq!(json["error"]["canaries"][0]["path"], "dist/a.js");
+        assert_eq!(json["error"]["canaries"].as_array().unwrap().len(), 1);
     }
 
     #[test]

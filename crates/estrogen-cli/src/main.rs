@@ -56,7 +56,11 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(code) => ExitCode::from(code),
         Err(Failed { code, message }) => {
-            eprintln!("estrogen: {message}");
+            // One line per failure, each prefixed, so a run that failed in
+            // several files names every one of them.
+            for line in message.lines() {
+                eprintln!("estrogen: {line}");
+            }
             ExitCode::from(code)
         }
     }

@@ -6,10 +6,10 @@
 //! writes the result back in place. Files are independent, so a directory is
 //! processed in parallel with rayon, sized by [`Options::jobs`].
 //!
-//! It fails closed. The first file that cannot be handled aborts the run with an
-//! [`Error`], and no partial output is written for that file. In `--check` mode
-//! ([`Options::check`]) nothing is written at all; the report says what would
-//! happen.
+//! It fails closed. Every file's output is computed before any is written, and a
+//! file that cannot be handled fails the run with an [`Error`] that names it,
+//! leaving the walked tree as it was. In `--check` mode ([`Options::check`])
+//! nothing is written at all; the report says what would happen.
 
 use std::collections::HashSet;
 use std::fs;
@@ -113,7 +113,9 @@ impl Obfuscator {
     /// Obfuscate every eligible file under `dir`, in place.
     ///
     /// Returns a [`Report`] of every file seen. In `--check` mode no file is
-    /// written. The run aborts on the first file that cannot be handled.
+    /// written. Every file's output is computed and canary checked before any
+    /// is written, so a file that cannot be handled fails the run with the
+    /// tree untouched.
     pub fn obfuscate_dir(&self, dir: &Path) -> Result<Report> {
         self.validate_private_map_dir(dir)?;
         let files = self.files_without_injector_output(dir);
@@ -225,8 +227,12 @@ impl Obfuscator {
     }
 
     /// Obfuscate each file in `files` in parallel, skipping any path in
-    /// `exclude`, and collect the per-file reports. The first file that cannot
-    /// be handled aborts with its error.
+    /// `exclude`, and collect the per-file reports.
+    ///
+    /// Every file is planned before any is written: the passes, the VM, the
+    /// rename and the canary scan run over the whole set first, and the files
+    /// are written only when all of them succeeded. A failure leaves the tree
+    /// exactly as it was, and names every file that failed. In `--check` mode nothing is written either way.
     fn process_files(
         &self,
         files: &[PathBuf],
@@ -242,32 +248,43 @@ impl Obfuscator {
                 message: format!("could not start the worker pool: {e}"),
             })?;
 
-        let results: Vec<Result<FileReport>> = pool.install(|| {
+        let results: Vec<Result<Planned>> = pool.install(|| {
             files
                 .par_iter()
                 .filter(|p| !exclude.contains(*p))
                 .map(|p| {
-                    let report = self.obfuscate_file_in(p, root, shared, None)?;
-                    self.scan_skipped(&report)?;
-                    Ok(report)
+                    let planned = self.plan_file(p, root, shared, None)?;
+                    self.scan_skipped(&planned.report)?;
+                    Ok(planned)
                 })
                 .collect()
         });
-        // A canary in one file does not hide one in another: when every
-        // failure is a canary, report them all so one run lists each leak.
-        let (ok, failed): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
-        let mut errors: Vec<Error> = failed.into_iter().filter_map(Result::err).collect();
-        if errors.is_empty() {
-            return Ok(ok.into_iter().filter_map(Result::ok).collect());
+        // Every file is planned before any is written. A failure in one file
+        // does not hide one in another, so the run lists each, and writes
+        // nothing when any failed.
+        let mut planned = Vec::with_capacity(results.len());
+        let mut errors = Vec::new();
+        for result in results {
+            match result {
+                Ok(p) => planned.push(p),
+                Err(e) => errors.push(e),
+            }
+        }
+        if errors.len() == 1 {
+            return Err(errors.remove(0));
         }
         if errors.len() > 1 && errors.iter().all(Error::is_canary) {
             return Err(Error::Canaries(errors));
         }
-        let first = errors
-            .iter()
-            .position(|e| !e.is_canary())
-            .unwrap_or_default();
-        Err(errors.swap_remove(first))
+        if !errors.is_empty() {
+            return Err(Error::Many(errors));
+        }
+        if !self.options.check {
+            for p in &planned {
+                p.commit()?;
+            }
+        }
+        Ok(planned.into_iter().map(|p| p.report).collect())
     }
 
     /// Vendor the configured `[[vendor]]` inputs into `dist`, then obfuscate the
@@ -435,9 +452,10 @@ impl Obfuscator {
         crate::watermark::apply_marker(text, self.options.marker.as_deref())
     }
 
-    /// Write a processed file, keeping its BOM and applying the site marker.
-    fn write_out(&self, path: &Path, original: &str, rewritten: &str) -> Result<()> {
-        write_preserving_bom(path, original, &self.marked(rewritten))
+    /// The bytes to write for a processed file: its BOM kept and the site
+    /// marker applied. The run writes them only once every file has planned.
+    fn out_bytes(&self, original: &str, rewritten: &str) -> Vec<u8> {
+        with_bom(original, &self.marked(rewritten))
     }
 
     /// Fail closed if any canary appears in `bytes`, in any form the scanner
@@ -509,14 +527,9 @@ impl Obfuscator {
         self.obfuscate_file_in(path, root, None, None)
     }
 
-    /// Obfuscate one file, rooting the emitted source map's relative path at
-    /// `root`. The public [`obfuscate_file`](Self::obfuscate_file) roots it at the
-    /// file's own directory; the directory walk roots it at the walked dir.
-    ///
-    /// `module` overrides `module_globs` for the chunk's script kind: `Some(true)`
-    /// compiles it as an ES module, `Some(false)` decides from its own syntax,
-    /// and `None` asks `module_globs`. A vendored file passes its input's
-    /// `module` setting, and so never matches the `[proxy]` vendor globs.
+    /// Plan one file and write it at once. The directory walk plans every file
+    /// first instead ([`Self::plan_file`]) and writes only when all of them
+    /// pass; this is for a single file and for a vendored input.
     fn obfuscate_file_in(
         &self,
         path: &Path,
@@ -524,6 +537,47 @@ impl Obfuscator {
         shared: Option<&str>,
         module: Option<bool>,
     ) -> Result<FileReport> {
+        let planned = self.plan_file(path, root, shared, module)?;
+        if !self.options.check {
+            planned.commit()?;
+        }
+        Ok(planned.report)
+    }
+
+    /// Work out what one file becomes, without writing anything, rooting the
+    /// emitted source map's relative path at `root`.
+    ///
+    /// `module` overrides `module_globs` for the chunk's script kind: `Some(true)`
+    /// compiles it as an ES module, `Some(false)` decides from its own syntax,
+    /// and `None` asks `module_globs`. A vendored file passes its input's
+    /// `module` setting, and so never matches the `[proxy]` vendor globs.
+    ///
+    /// An error names the file.
+    fn plan_file(
+        &self,
+        path: &Path,
+        root: &Path,
+        shared: Option<&str>,
+        module: Option<bool>,
+    ) -> Result<Planned> {
+        self.plan_file_unnamed(path, root, shared, module)
+            .map_err(|e| name_the_file(path, e))
+    }
+
+    fn plan_file_unnamed(
+        &self,
+        path: &Path,
+        root: &Path,
+        shared: Option<&str>,
+        module: Option<bool>,
+    ) -> Result<Planned> {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        // In the build scope a file's own name is never renamed, so a name in
+        // it would no longer match a renamed reference to it.
+        if self.proxy.build_scope() {
+            self.check_file_name(relative)?;
+        }
+
         // CSS is not an obfuscation target, so it never reaches the eligibility
         // gate; it is minified here as a size-only asset step when enabled. The
         // asset steps are compiled out for wasm32 (see [`Self::css_intercept`]).
@@ -531,10 +585,23 @@ impl Obfuscator {
             return result;
         }
 
+        // A wasm module the rename covers gets its names and data mapped at the
+        // same length (the spec's `processProxyWasmFile`).
+        if FileKind::classify(path) == FileKind::Wasm {
+            return self.plan_wasm(path, relative);
+        }
+
         // Decide on the path alone first, so a `.map` or an unhandled type is
         // never even read.
         if let Eligibility::Skip(reason) = eligibility(path, None) {
-            return Ok(FileReport::skipped(path, FileKind::classify(path), reason));
+            if reason == SkipReason::Policy && self.proxy.build_scope() {
+                self.check_unreached_text(path)?;
+            }
+            return Ok(Planned::report(FileReport::skipped(
+                path,
+                FileKind::classify(path),
+                reason,
+            )));
         }
 
         let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
@@ -542,7 +609,11 @@ impl Obfuscator {
         let kind = match eligibility(path, Some(&source)) {
             Eligibility::Process(kind) => kind,
             Eligibility::Skip(reason) => {
-                return Ok(FileReport::skipped(path, FileKind::classify(path), reason));
+                return Ok(Planned::report(FileReport::skipped(
+                    path,
+                    FileKind::classify(path),
+                    reason,
+                )));
             }
         };
 
@@ -551,14 +622,30 @@ impl Obfuscator {
         // SVGO default job set; an HTML shell is minified. Both fail closed, and
         // both are compiled out for wasm32. See [`Self::optimize_markup`].
         let optimized: Option<String> = self.optimize_markup(kind, &source);
-        // The text every pass works against: the minified SVG or HTML when one
-        // was produced, else the original source. For JS this is always the
-        // original.
-        let base: &str = optimized.as_deref().unwrap_or(&source);
 
         // One transform per file: a proxy vendor JS file is renamed, any other
-        // JS chunk gets full literal encryption, and HTML/SVG run the markup
-        // pass. This mirrors the reference's `isProxyVendor ? proxy : app` split.
+        // JS chunk goes to the VM (or full literal encryption), and HTML/SVG run
+        // the markup pass. This mirrors the reference's `isProxyVendor ? proxy :
+        // app` split. The proxy globs match the dist-relative path, so a
+        // checkout under a `vendor` folder does not send every file down the
+        // proxy path. A vendored file (`module` is Some) never takes it: its
+        // `[[vendor]]` table already says how it is handled.
+        let proxy_path = kind == FileKind::Js && module.is_none() && self.proxy.is_vendor(relative);
+        // In the build scope a JS file that does not take the proxy path is
+        // renamed by the same map before the VM or the literal pass sees it, so
+        // its globals, exports, imports and strings agree with every other file.
+        let renamed: Option<String> =
+            if kind == FileKind::Js && self.proxy.build_scope() && !proxy_path {
+                crate::pass::names::rename_js(path, &source, &self.proxy)?
+            } else {
+                None
+            };
+        // The text every pass works against: the renamed JS, the minified SVG or
+        // HTML, or else the original source.
+        let base: &str = renamed
+            .as_deref()
+            .or(optimized.as_deref())
+            .unwrap_or(&source);
         let ctx = FileContext::new(path, kind, base, &self.options);
         // A VM chunk is a whole-file replacement, not a set of in-place edits, so
         // the sourceMappingURL strip and the private source map do not apply to
@@ -570,16 +657,11 @@ impl Obfuscator {
         let mut protection = Protection::Markup;
         let mut edits = match kind {
             FileKind::Js => {
-                let relative = path.strip_prefix(root).unwrap_or(path);
-                // The proxy globs match the dist-relative path, so a checkout
-                // under a `vendor` folder does not send every file down the
-                // proxy path. A vendored file (`module` is Some) never takes it:
-                // its `[[vendor]]` table already says how it is handled. A file
-                // the globs select that carries no proxy name has nothing for
-                // the proxy pass to rename, so it takes the app path instead of
-                // shipping unchanged (a site's own `sw.js` under the default
+                // A file the globs select that carries no proxy name has nothing
+                // for the proxy pass to rename, so it takes the app path instead
+                // of shipping unchanged (a site's own `sw.js` under the default
                 // `**/sw.js`).
-                let proxy_edits = if module.is_none() && self.proxy.is_vendor(relative) {
+                let proxy_edits = if proxy_path {
                     Some(collect_proxy_edits(&ctx, &self.proxy)?)
                 } else {
                     None
@@ -592,7 +674,7 @@ impl Obfuscator {
                     LiteralsPass.collect_edits(&ctx)?
                 } else {
                     match self.try_vm(
-                        &source,
+                        base,
                         shared
                             .and_then(|f| shared_runtime_specifier(path, root, f))
                             .as_deref(),
@@ -607,7 +689,7 @@ impl Obfuscator {
                             stringified = found;
                             protection = Protection::Vm(shape);
                             let mut set = EditSet::new();
-                            set.push(Edit::replace(0, source.len(), code));
+                            set.push(Edit::replace(0, base.len(), code));
                             set
                         }
                         outcome => {
@@ -622,7 +704,9 @@ impl Obfuscator {
                     }
                 }
             }
-            FileKind::Html | FileKind::Svg => collect_markup_edits(&ctx, &self.proxy)?,
+            FileKind::Html | FileKind::Svg => {
+                collect_markup_edits(&ctx, &self.proxy, self.proxy.renames(relative))?
+            }
             FileKind::Wasm | FileKind::Other => EditSet::new(),
         };
 
@@ -641,7 +725,7 @@ impl Obfuscator {
             None
         };
         if kind == FileKind::Js && !vm_replaced {
-            if let Some(edit) = sourcemap_strip_edit(&source) {
+            if let Some(edit) = sourcemap_strip_edit(base) {
                 // The comment is deleted, so drop any earlier edit inside it (a
                 // proxy-name rename of a map filename such as scramjet.js.map),
                 // which would otherwise overlap the strip and fail the apply.
@@ -650,7 +734,20 @@ impl Obfuscator {
             }
         }
 
-        if edits.is_empty() {
+        // The markup outside the scripts takes the rename when the file is
+        // covered: every page and SVG in the build scope, the `vendor` globs in
+        // the vendor scope (the spec's `mapProxyMarkup`). It runs on the markup
+        // pass's output, as in the spec.
+        let markup_rename =
+            matches!(kind, FileKind::Html | FileKind::Svg) && self.proxy.renames(relative);
+        let markup_renamed = if markup_rename {
+            let applied = edits.apply(base)?;
+            crate::pass::markup::rename_markup(&applied, kind == FileKind::Svg, &self.proxy)?
+        } else {
+            None
+        };
+
+        if edits.is_empty() && renamed.is_none() && markup_renamed.is_none() {
             // No pass rewrote the file. If SVG optimization shrank it, the
             // optimized bytes are still a change to write; otherwise the file is
             // left exactly as it was.
@@ -659,10 +756,11 @@ impl Obfuscator {
                 // non-empty-edits path below scans `rewritten`; this path has no
                 // edits, so it scans the optimized text directly.
                 self.scan_canaries(path, opt.as_bytes())?;
-                if !self.options.check {
-                    self.write_out(path, &source, &opt)?;
-                }
-                return Ok(FileReport::obfuscated(path, kind).with_protection(Protection::Minified));
+                return Ok(Planned::write(
+                    FileReport::obfuscated(path, kind).with_protection(Protection::Minified),
+                    path,
+                    self.out_bytes(&source, &opt),
+                ));
             }
             // Fail closed here too: a file no pass touched still ships, so no
             // canary may be in it.
@@ -671,12 +769,20 @@ impl Obfuscator {
             // has nothing to hide, like a plain icon. A JS chunk no pass changed
             // stays unchanged, which is what `--check` flags.
             if matches!(kind, FileKind::Html | FileKind::Svg) {
-                return Ok(FileReport::skipped(path, kind, SkipReason::NothingToHide));
+                return Ok(Planned::report(FileReport::skipped(
+                    path,
+                    kind,
+                    SkipReason::NothingToHide,
+                )));
             }
-            return Ok(FileReport::unchanged(path, kind));
+            return Ok(Planned::report(FileReport::unchanged(path, kind)));
         }
 
-        let rewritten = edits.apply(base)?;
+        let markup_was_renamed = markup_renamed.is_some();
+        let rewritten = match markup_renamed {
+            Some(text) => text,
+            None => edits.apply(base)?,
+        };
         // Fail closed: a JS chunk that no longer parses is a pass bug, and estrogen
         // never writes a broken chunk over a working one.
         if kind == FileKind::Js {
@@ -699,24 +805,99 @@ impl Obfuscator {
         };
         let output = minified.as_deref().unwrap_or(&rewritten);
 
-        if !self.options.check {
-            self.write_out(path, &source, output)?;
-            // A missing file is fine: another chunk may have named the same map.
-            if let Some(map) = &orphan_map {
-                let _ = fs::remove_file(map);
-            }
-            // The private map traces edits against the source text. A VM chunk is
-            // a whole-file replacement, an optimized SVG was reshaped before the
-            // cloak pass edited it, and a minified chunk was reprinted, so in all
-            // three the output does not line up with the original source and no
-            // map is written.
-            if !vm_replaced && optimized.is_none() && minified.is_none() {
-                self.write_sourcemap(path, root, &source, &edits)?;
-            }
-        }
         let mut report = FileReport::obfuscated(path, kind).with_protection(protection);
         report.stringified = stringified;
-        Ok(report)
+        let mut planned = Planned::write(report, path, self.out_bytes(&source, output));
+        // A missing file is fine: another chunk may have named the same map.
+        planned.remove = orphan_map;
+        // The private map traces edits against the source text. A VM chunk is
+        // a whole-file replacement, an optimized SVG was reshaped before the
+        // cloak pass edited it, a minified chunk was reprinted, and a renamed
+        // file was edited against its renamed text, so in each the output does
+        // not line up with the original source and no map is written.
+        if !vm_replaced
+            && optimized.is_none()
+            && minified.is_none()
+            && renamed.is_none()
+            && !markup_was_renamed
+        {
+            planned.sourcemap = self.sourcemap_for(path, root, &source, &edits);
+        }
+        Ok(planned)
+    }
+
+    /// Plan a `.wasm` file: map its names and data when the rename covers it,
+    /// else leave it as an unhandled type.
+    fn plan_wasm(&self, path: &Path, relative: &Path) -> Result<Planned> {
+        let skipped = || {
+            Ok(Planned::report(FileReport::skipped(
+                path,
+                FileKind::Wasm,
+                SkipReason::Policy,
+            )))
+        };
+        if !self.proxy.renames(relative) {
+            return skipped();
+        }
+        let bytes = fs::read(path).map_err(|e| Error::io(path, e))?;
+        if !bytes.starts_with(b"\0asm") {
+            return skipped();
+        }
+        let out = self.proxy.map_wasm(&bytes)?;
+        if out == bytes {
+            return skipped();
+        }
+        self.scan_canaries(path, &out)?;
+        Ok(Planned::write(
+            FileReport::obfuscated(path, FileKind::Wasm).with_protection(Protection::Proxy),
+            path,
+            out,
+        ))
+    }
+
+    /// In the build scope, fail closed on a file whose path relative to the
+    /// dist carries a proxy name: estrogen does not rename files, so a renamed
+    /// reference to it would 404.
+    fn check_file_name(&self, relative: &Path) -> Result<()> {
+        let name = relative.to_string_lossy().replace('\\', "/");
+        if self.proxy.map_proxy_text(&name)? != name {
+            return Err(Error::Proxy {
+                message: "its path carries a proxy name, and estrogen renames the references to a file but not the file; give it a neutral name, or list the text in [proxy] keep".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// In the build scope, fail closed on a text file the rename cannot reach
+    /// (a stylesheet, JSON, plain text) that carries a proxy name outside a
+    /// `keep` span: the scripts that read it are renamed, so it would no
+    /// longer match them. A binary file is not read as text.
+    fn check_unreached_text(&self, path: &Path) -> Result<()> {
+        if is_source_map(path) {
+            return Ok(());
+        }
+        let bytes = fs::read(path).map_err(|e| Error::io(path, e))?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(());
+        };
+        self.check_unreached_str(text)
+    }
+
+    /// [`Self::check_unreached_text`] for text already read.
+    fn check_unreached_str(&self, text: &str) -> Result<()> {
+        if !self.proxy.has_proxy_name(text) || self.proxy.map_proxy_text(text)? == text {
+            return Ok(());
+        }
+        let at = self
+            .proxy
+            .first_renamed(text)
+            .map(|t| format!(" ({t:?})"))
+            .unwrap_or_default();
+        Err(Error::Proxy {
+            message: format!(
+                "carries a proxy name{at} in a file type the build-scope rename does not rewrite; move the text into a script or a page, or list it in [proxy] keep"
+            ),
+        })
     }
 
     /// Minify an SVG or HTML asset before the cloak pass, or `None` to keep the
@@ -754,7 +935,7 @@ impl Obfuscator {
     /// gate, so it is intercepted here. The CSS minifier is not built for wasm32,
     /// where this is always `None`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn css_intercept(&self, path: &Path) -> Option<Result<FileReport>> {
+    fn css_intercept(&self, path: &Path) -> Option<Result<Planned>> {
         if self.options.minify_css && is_css(path) {
             Some(self.minify_css_file(path))
         } else {
@@ -764,7 +945,7 @@ impl Obfuscator {
 
     /// On wasm32 the CSS minifier is not built, so CSS is never intercepted.
     #[cfg(target_arch = "wasm32")]
-    fn css_intercept(&self, _path: &Path) -> Option<Result<FileReport>> {
+    fn css_intercept(&self, _path: &Path) -> Option<Result<Planned>> {
         None
     }
 
@@ -777,30 +958,48 @@ impl Obfuscator {
     /// in an already-minimal stylesheet) and written only when it is strictly
     /// smaller. In `--check` mode nothing is written.
     #[cfg(not(target_arch = "wasm32"))]
-    fn minify_css_file(&self, path: &Path) -> Result<FileReport> {
+    fn minify_css_file(&self, path: &Path) -> Result<Planned> {
         let kind = FileKind::classify(path);
         let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        // The build-scope rename does not rewrite stylesheets, so a proxy name in
+        // one (a class a renamed script sets) fails the build.
+        if self.proxy.build_scope() {
+            self.check_unreached_str(&source)?;
+        }
         // An empty stylesheet has nothing to minify and nothing to hide. It is
         // not an unsupported type, and not a miss for `--check` either.
         if source.trim().is_empty() {
-            return Ok(FileReport::skipped(path, kind, SkipReason::NothingToHide));
+            return Ok(Planned::report(FileReport::skipped(
+                path,
+                kind,
+                SkipReason::NothingToHide,
+            )));
         }
         let Some(minified) = crate::pass::css::minify_css_asset(&source) else {
             // A parse error or an empty reprint: leave the stylesheet untouched,
             // reported as a skip like any file estrogen does not rewrite.
-            return Ok(FileReport::skipped(path, kind, SkipReason::Policy));
+            return Ok(Planned::report(FileReport::skipped(
+                path,
+                kind,
+                SkipReason::Policy,
+            )));
         };
         // Fail closed: no canary may survive in the minified stylesheet.
         self.scan_canaries(path, minified.as_bytes())?;
         // Write it only when it actually shrank; an already-minimal stylesheet is
         // a deliberate no-op, not a miss.
         if minified.len() < source.len() {
-            if !self.options.check {
-                self.write_out(path, &source, &minified)?;
-            }
-            Ok(FileReport::obfuscated(path, kind).with_protection(Protection::Minified))
+            Ok(Planned::write(
+                FileReport::obfuscated(path, kind).with_protection(Protection::Minified),
+                path,
+                self.out_bytes(&source, &minified),
+            ))
         } else {
-            Ok(FileReport::skipped(path, kind, SkipReason::Policy))
+            Ok(Planned::report(FileReport::skipped(
+                path,
+                kind,
+                SkipReason::Policy,
+            )))
         }
     }
 
@@ -848,21 +1047,19 @@ impl Obfuscator {
         Some(line)
     }
 
-    /// Write the V3 source map for a processed file, when `--sourcemap <dir>` is
-    /// set. The map lands at `<dir>/<path relative to root>.map`, outside the
-    /// served tree. The served chunk gets no map and no `sourceMappingURL`; this
-    /// is the private debug map only. With no `sourcemap_dir` this is a no-op.
-    fn write_sourcemap(
+    /// The V3 source map for a processed file and where it goes, when
+    /// `--sourcemap <dir>` is set. The map lands at `<dir>/<path relative to
+    /// root>.map`, outside the served tree. The served chunk gets no map and no
+    /// `sourceMappingURL`; this is the private debug map only. With no
+    /// `sourcemap_dir` this is `None`.
+    fn sourcemap_for(
         &self,
         path: &Path,
         root: &Path,
         source: &str,
         edits: &EditSet,
-    ) -> Result<()> {
-        let dir = match &self.options.sourcemap_dir {
-            Some(d) => d,
-            None => return Ok(()),
-        };
+    ) -> Option<(PathBuf, String)> {
+        let dir = self.options.sourcemap_dir.as_ref()?;
         let rel = path
             .strip_prefix(root)
             .map(Path::to_path_buf)
@@ -870,11 +1067,7 @@ impl Obfuscator {
         let source_name = rel.to_string_lossy().replace('\\', "/");
         let json = crate::sourcemap::build_v3(&source_name, source, &edits.sorted());
         let map_path = dir.join(format!("{}.map", rel.to_string_lossy()));
-        if let Some(parent) = map_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        fs::write(&map_path, json).map_err(|e| Error::io(&map_path, e))?;
-        Ok(())
+        Some((map_path, json))
     }
 
     /// Obfuscate several directories and merge their reports.
@@ -1017,17 +1210,84 @@ fn is_css(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("css"))
 }
 
-fn write_preserving_bom(path: &Path, original: &str, rewritten: &str) -> Result<()> {
+/// The bytes to write for `rewritten`, with the byte order mark put back when
+/// `original` had one.
+fn with_bom(original: &str, rewritten: &str) -> Vec<u8> {
     const BOM: &str = "\u{feff}";
-    let body = if original.starts_with(BOM) && !rewritten.starts_with(BOM) {
-        let mut with_bom = String::with_capacity(BOM.len() + rewritten.len());
-        with_bom.push_str(BOM);
-        with_bom.push_str(rewritten);
-        with_bom
-    } else {
-        rewritten.to_string()
-    };
-    fs::write(path, body).map_err(|e| Error::io(path, e))
+    let mut body = Vec::with_capacity(BOM.len() + rewritten.len());
+    if original.starts_with(BOM) && !rewritten.starts_with(BOM) {
+        body.extend_from_slice(BOM.as_bytes());
+    }
+    body.extend_from_slice(rewritten.as_bytes());
+    body
+}
+
+/// Prefix the file's path to an error that does not already carry it, so a
+/// rename or wasm failure names the file it happened in.
+fn name_the_file(path: &Path, error: Error) -> Error {
+    match error {
+        Error::Proxy { message } => Error::Proxy {
+            message: format!("{}: {message}", path.display()),
+        },
+        Error::Wasm { message } => Error::Proxy {
+            message: format!("{}: wasm: {message}", path.display()),
+        },
+        other => other,
+    }
+}
+
+/// What one file's run decided, before anything is written. The directory walk
+/// plans every file, and writes only when all of them succeeded, so a failure
+/// in one file leaves the whole tree as it was.
+struct Planned {
+    /// What happened to the file, as the run reports it.
+    report: FileReport,
+    /// The file and its new bytes, when it changes.
+    write: Option<(PathBuf, Vec<u8>)>,
+    /// A served source map the rewritten chunk orphans, deleted with the write.
+    remove: Option<PathBuf>,
+    /// The private source map and where it goes (`--sourcemap`).
+    sourcemap: Option<(PathBuf, String)>,
+}
+
+impl Planned {
+    /// A file that is reported but not written.
+    fn report(report: FileReport) -> Self {
+        Planned {
+            report,
+            write: None,
+            remove: None,
+            sourcemap: None,
+        }
+    }
+
+    /// A file that is written with `bytes`.
+    fn write(report: FileReport, path: &Path, bytes: Vec<u8>) -> Self {
+        Planned {
+            report,
+            write: Some((path.to_path_buf(), bytes)),
+            remove: None,
+            sourcemap: None,
+        }
+    }
+
+    /// Write the file, delete the map it orphans, and write its private map.
+    fn commit(&self) -> Result<()> {
+        if let Some((path, bytes)) = &self.write {
+            fs::write(path, bytes).map_err(|e| Error::io(path, e))?;
+            // A missing file is fine: another chunk may have named the same map.
+            if let Some(map) = &self.remove {
+                let _ = fs::remove_file(map);
+            }
+        }
+        if let Some((map_path, json)) = &self.sourcemap {
+            if let Some(parent) = map_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            }
+            fs::write(map_path, json).map_err(|e| Error::io(map_path, e))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1683,6 +1943,246 @@ mod tests {
         let obf = Obfuscator::new(opts).unwrap();
         let err = obf.obfuscate_dir(&dir).unwrap_err();
         assert!(matches!(err, Error::Canary { .. }));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn canary(value: &str) -> crate::options::Canary {
+        crate::options::Canary {
+            value: value.to_string(),
+            reason: String::new(),
+        }
+    }
+
+    /// Every file under `dir` with its bytes, to compare a tree before and after.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        walk_files(dir)
+            .into_iter()
+            .map(|p| {
+                let bytes = fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_failing_file_leaves_the_whole_tree_unwritten() {
+        // Twelve chunks the VM takes, a page, and two chunks whose identifier
+        // spells a canary on the literal-pool path. The run fails, and none of
+        // the good files was written either, though they were processed first.
+        let dir = tmp_dir();
+        for i in 0..12 {
+            fs::write(
+                dir.join(format!("ok{i}.js")),
+                format!("globalThis.v{i} = 'value {i}';"),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("index.html"), "<html><head><title>Home</title></head><body><script>globalThis.t = 'inline';</script></body></html>").unwrap();
+        fs::create_dir_all(dir.join("legacy")).unwrap();
+        fs::write(dir.join("legacy/a.js"), "const Fracital = 'x';").unwrap();
+        fs::write(dir.join("legacy/b.js"), "const Fracital = 'y';").unwrap();
+        // And one that does not parse, so the failures are not all canaries.
+        fs::write(dir.join("broken.js"), "let = = ;").unwrap();
+        fs::write(dir.join("app.js.map"), "{\"version\":3}").unwrap();
+        let before = snapshot(&dir);
+
+        let opts = Options {
+            seed: Some(b"seed".to_vec()),
+            no_vm_globs: vec!["legacy/*.js".to_string()],
+            canaries: vec![canary("Fracital")],
+            ..Options::default()
+        };
+        let err = Obfuscator::new(opts)
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        // Every failing file is named. A parse error among canaries makes it
+        // `Many`, which is not a canary failure (exit 1, not 3), and its
+        // canary entries still reach the JSON report.
+        match &err {
+            Error::Many(errors) => {
+                assert_eq!(errors.len(), 3);
+                let text = err.to_string();
+                assert!(text.contains("no file was written"), "{text}");
+                assert!(
+                    text.contains("a.js") && text.contains("b.js") && text.contains("broken.js"),
+                    "{text}"
+                );
+            }
+            other => panic!("expected every failure, got {other:?}"),
+        }
+        assert!(!err.is_canary());
+        assert_eq!(snapshot(&dir), before, "a file was written or removed");
+
+        // Without the parse error, both failures are canaries: `Canaries`, and
+        // still nothing written.
+        fs::remove_file(dir.join("broken.js")).unwrap();
+        let before = snapshot(&dir);
+        let opts = Options {
+            seed: Some(b"seed".to_vec()),
+            no_vm_globs: vec!["legacy/*.js".to_string()],
+            canaries: vec![canary("Fracital")],
+            ..Options::default()
+        };
+        let err = Obfuscator::new(opts)
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Canaries(all) if all.len() == 2),
+            "{err:?}"
+        );
+        assert!(err.is_canary());
+        assert_eq!(snapshot(&dir), before, "a file was written or removed");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_passing_run_writes_every_planned_file() {
+        let dir = tmp_dir();
+        fs::write(dir.join("a.js"), "globalThis.a = 'alpha';").unwrap();
+        fs::write(dir.join("b.js"), "globalThis.b = 'beta';").unwrap();
+        let report = quiet().obfuscate_dir(&dir).unwrap();
+        assert_eq!(report.obfuscated(), 2);
+        for f in ["a.js", "b.js"] {
+            let text = fs::read_to_string(dir.join(f)).unwrap();
+            assert!(text.starts_with("/* "), "{f} was not written");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn build_scope(names: &[&str], canaries: &[&str]) -> Obfuscator {
+        Obfuscator::new(Options {
+            seed: Some(b"build-scope".to_vec()),
+            canaries: canaries.iter().map(|c| canary(c)).collect(),
+            proxy: crate::options::ProxyConfig {
+                scope: crate::options::ProxyScope::Build,
+                names: names.iter().map(|n| n.to_string()).collect(),
+                ..crate::options::ProxyConfig::default()
+            },
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn build_scope_fails_closed_on_a_stylesheet_it_cannot_rename() {
+        let dir = tmp_dir();
+        fs::write(dir.join("app.css"), ".stomp-panel { color: red }").unwrap();
+        fs::write(
+            dir.join("app.js"),
+            "document.body.className = 'stomp-panel';",
+        )
+        .unwrap();
+        let err = build_scope(&["stomp"], &[])
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("app.css"),
+            "the stylesheet is not named: {text}"
+        );
+        assert!(text.contains("stomp-panel"), "{text}");
+        // Nothing was written, the script included.
+        assert_eq!(
+            fs::read_to_string(dir.join("app.js")).unwrap(),
+            "document.body.className = 'stomp-panel';"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_scope_fails_closed_on_json_and_on_a_proxy_named_file() {
+        let dir = tmp_dir();
+        fs::write(dir.join("config.json"), "{\"stompUrl\": \"/x\"}").unwrap();
+        let err = build_scope(&["stomp"], &[])
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        assert!(err.to_string().contains("config.json"), "{err}");
+        fs::remove_dir_all(&dir).ok();
+
+        let dir = tmp_dir();
+        fs::write(dir.join("stomp-client.js"), "globalThis.a = 1;").unwrap();
+        let err = build_scope(&["stomp"], &[])
+            .obfuscate_dir(&dir)
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("stomp-client.js") && text.contains("file"),
+            "{text}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_scope_leaves_files_without_names_as_the_vendor_scope_does() {
+        // A JSON file, a stylesheet and an image with no proxy name pass.
+        let dir = tmp_dir();
+        fs::write(dir.join("config.json"), "{\"url\": \"/x\"}").unwrap();
+        fs::write(dir.join("app.css"), ".panel { color: red }").unwrap();
+        fs::write(dir.join("logo.png"), [0x89, b'P', b'N', b'G', 0xff, 0xfe]).unwrap();
+        fs::write(dir.join("app.js"), "globalThis.a = 'b';").unwrap();
+        let report = build_scope(&["stomp"], &[]).obfuscate_dir(&dir).unwrap();
+        assert!(report.unprotected().is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn build_scope_renames_a_page_meta_the_same_as_its_script() {
+        // The canary is the meta name: gone only once the markup is renamed,
+        // so the markup pass must leave the canary scan to after the rename.
+        let dir = tmp_dir();
+        fs::write(
+            dir.join("cf.html"),
+            "<html><head><title>Stomp frame</title><meta name=\"stomp-allowed-origins\" content=\"*\"></head><body></body></html>",
+        )
+        .unwrap();
+        let obf = build_scope(&["stomp"], &["stomp-allowed-origins", "Stomp "]);
+        obf.obfuscate_dir(&dir).unwrap();
+        let html = fs::read_to_string(dir.join("cf.html")).unwrap();
+        let renamed = obf.proxy.proxy_replacement("stomp").unwrap();
+        assert!(
+            html.contains(&format!("{renamed}-allowed-origins")),
+            "meta not renamed: {html}"
+        );
+        assert!(
+            html.contains(crate::format::MARKER),
+            "page not marked: {html}"
+        );
+        assert!(!html.to_ascii_lowercase().contains("stomp"), "{html}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_vendor_scope_renames_vendor_markup_and_wasm_as_the_reference_does() {
+        // `mapProxyMarkup` and `processProxyWasmFile` run on the `vendor` globs.
+        let dir = tmp_dir();
+        fs::create_dir_all(dir.join("vendor")).unwrap();
+        fs::write(
+            dir.join("vendor/cf.html"),
+            "<html><head><meta name=\"stomp-allowed-origins\" content=\"*\"></head></html>",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app.html"),
+            "<html><head><meta name=\"stomp-allowed-origins\" content=\"*\"></head></html>",
+        )
+        .unwrap();
+        fs::write(dir.join("vendor/t.wasm"), wasm_exporting("stomp_open")).unwrap();
+        fs::write(dir.join("t.wasm"), wasm_exporting("stomp_open")).unwrap();
+        quiet().obfuscate_dir(&dir).unwrap();
+        let vendor_html = fs::read_to_string(dir.join("vendor/cf.html")).unwrap();
+        assert!(!vendor_html.contains("stomp"), "{vendor_html}");
+        let app_html = fs::read_to_string(dir.join("app.html")).unwrap();
+        assert!(app_html.contains("stomp-allowed-origins"), "{app_html}");
+        assert!(!bytes_contain(
+            &fs::read(dir.join("vendor/t.wasm")).unwrap(),
+            b"stomp_open"
+        ));
+        assert!(bytes_contain(
+            &fs::read(dir.join("t.wasm")).unwrap(),
+            b"stomp_open"
+        ));
         fs::remove_dir_all(&dir).ok();
     }
 

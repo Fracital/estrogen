@@ -190,6 +190,8 @@ paid token, so the benchmark above runs the local package.
   run time and load, per workload, and the harness in `bench/`.
 - [Project status](docs/PROJECT_STATUS.md): current validation and remaining
   compatibility work.
+- [Proxy name rename](docs/PROXY-NAMES.md): the `[proxy]` table, the vendor
+  and build scopes, `keep`, and the text a rename must not change.
 - [Proxy integration coverage](docs/PROXY_COVERAGE.md): per-site builds,
   browser evidence, VM percentages and remaining gaps.
 - [Wiki](https://github.com/Fracital/estrogen/wiki): install, configuration,

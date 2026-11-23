@@ -15,8 +15,17 @@
 //!
 //! Spec: `obfuscate-build.mjs` (`proxyReplacement`, `mapProxyText`,
 //! `mapSharedProtected`, `mapStoreName`, `mapProxyRegex`, `unlistedStoreOpen`,
-//! `isProxyVendor`, `hasProxyName`). The Fracital-specific vocabulary lives in
-//! [`crate::options::ProxyConfig`]; this engine compiles it once per run.
+//! `isProxyVendor`, `hasProxyName`, `mapProxyMarkup`, `mapWasmBytes`). The
+//! Fracital-specific vocabulary lives in [`crate::options::ProxyConfig`]; this
+//! engine compiles it once per run.
+//!
+//! Two additions sit on top of the spec. With `scope = "build"` the one map
+//! renames every file in the run where the vendor scope renames the `vendor`
+//! globs alone, so an app chunk
+//! that the VM compiles reads the same substitute the runtime defines. And a
+//! `keep` span is never renamed, so a relay host or a protocol name checked
+//! outside the build keeps its letters. With `keep` empty every mapping here is
+//! the spec's, byte for byte.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -27,7 +36,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
-use crate::options::{Canary, ProxyConfig};
+use crate::options::{Canary, ProxyConfig, ProxyScope};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -52,6 +61,10 @@ pub struct ProxyEngine {
     legal_re: Regex,
     key: [u8; 32],
     letter_canaries: Vec<String>,
+    scope: ProxyScope,
+    keep: Vec<String>,
+    script_re: Regex,
+    comment_re: Regex,
 }
 
 impl ProxyEngine {
@@ -118,7 +131,51 @@ impl ProxyEngine {
                 .expect("static legal regex"),
             key,
             letter_canaries,
+            scope: config.scope,
+            keep: config
+                .keep
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
+            script_re: Regex::new(r"(?is)<script\b[^>]*>.*?</script>")
+                .expect("static script regex"),
+            comment_re: Regex::new(r"(?s)<!--.*?-->").expect("static comment regex"),
         })
+    }
+
+    /// Whether the rename covers every file in the run (`scope = "build"`).
+    pub fn build_scope(&self) -> bool {
+        self.scope == ProxyScope::Build
+    }
+
+    /// Whether the file at `path`, relative to the dist root, is renamed: every
+    /// file in the build scope, the `vendor` globs in the vendor scope.
+    pub fn renames(&self, path: &Path) -> bool {
+        self.build_scope() || self.is_vendor(path)
+    }
+
+    /// The byte ranges of `s` that a `keep` entry covers, every occurrence.
+    fn kept_spans(&self, s: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for k in &self.keep {
+            let mut from = 0;
+            while let Some(at) = s[from..].find(k.as_str()) {
+                spans.push((from + at, from + at + k.len()));
+                from += at + 1;
+            }
+        }
+        spans
+    }
+
+    /// Whether `s` holds a `keep` span.
+    pub fn has_kept(&self, s: &str) -> bool {
+        self.keep.iter().any(|k| s.contains(k.as_str()))
+    }
+
+    /// Whether the byte range `start..end` overlaps a kept span.
+    fn overlaps(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+        spans.iter().any(|&(a, b)| start < b && a < end)
     }
 
     /// Whether a JS file at `path`, relative to the dist root, takes the proxy
@@ -127,6 +184,25 @@ impl ProxyEngine {
         // Match against the forward-slash form so the globs are portable.
         let s = path.to_string_lossy().replace('\\', "/");
         self.vendor.is_match(&s)
+    }
+
+    /// The first proxy name in `s` that the rename would change (one outside
+    /// every `keep` span), with a little context around it, for an error.
+    pub fn first_renamed(&self, s: &str) -> Option<String> {
+        let kept = self.kept_spans(s);
+        let m = self
+            .proxy_re
+            .find_iter(s)
+            .find(|m| !Self::overlaps(&kept, m.start(), m.end()))?;
+        let mut a = m.start().saturating_sub(20);
+        while !s.is_char_boundary(a) {
+            a -= 1;
+        }
+        let mut b = (m.end() + 20).min(s.len());
+        while !s.is_char_boundary(b) {
+            b += 1;
+        }
+        Some(s[a..b].to_string())
     }
 
     /// Whether a string carries any proxy name.
@@ -203,18 +279,71 @@ impl ProxyEngine {
         )))
     }
 
-    /// Rename every proxy token in a string by [`proxy_replacement`]. The result
-    /// is the same length as the input.
+    /// Rename every proxy token in a string by [`proxy_replacement`], except one
+    /// inside a `keep` span. The result is the same length as the input.
     pub fn map_proxy_text(&self, s: &str) -> Result<String> {
+        let kept = self.kept_spans(s);
         let mut out = String::with_capacity(s.len());
         let mut last = 0;
         for m in self.proxy_re.find_iter(s) {
+            if Self::overlaps(&kept, m.start(), m.end()) {
+                continue;
+            }
             out.push_str(&s[last..m.start()]);
             out.push_str(&self.proxy_replacement(m.as_str())?);
             last = m.end();
         }
         out.push_str(&s[last..]);
         Ok(out)
+    }
+
+    /// The spec's `mapProxyMarkup` for an HTML or SVG document: outside the
+    /// `<script>` elements, a comment that names a proxy is removed unless it is
+    /// a legal notice, and every proxy name is renamed as in the scripts. Script
+    /// bodies are left to the script transform.
+    pub fn map_markup(&self, html: &str) -> Result<String> {
+        let mut out = String::with_capacity(html.len());
+        let mut last = 0;
+        for m in self.script_re.find_iter(html) {
+            out.push_str(&self.map_markup_part(&html[last..m.start()])?);
+            out.push_str(m.as_str());
+            last = m.end();
+        }
+        out.push_str(&self.map_markup_part(&html[last..])?);
+        Ok(out)
+    }
+
+    /// One stretch of markup between scripts, for [`Self::map_markup`].
+    fn map_markup_part(&self, part: &str) -> Result<String> {
+        let mut stripped = String::with_capacity(part.len());
+        let mut last = 0;
+        for c in self.comment_re.find_iter(part) {
+            stripped.push_str(&part[last..c.start()]);
+            if !self.has_proxy_name(c.as_str()) || self.is_legal(c.as_str()) {
+                stripped.push_str(c.as_str());
+            }
+            last = c.end();
+        }
+        stripped.push_str(&part[last..]);
+        self.map_proxy_text(&stripped)
+    }
+
+    /// The spec's `mapWasmBytes`: rename the proxy names in a wasm module's
+    /// import and export names, its `name` section and its data, at the same
+    /// length, so every section size stays valid.
+    pub fn map_wasm(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let failure = std::cell::RefCell::new(None);
+        let out = crate::wasm::map_wasm_bytes(bytes, &|s: &str| match self.map_proxy_text(s) {
+            Ok(m) => m,
+            Err(e) => {
+                failure.borrow_mut().get_or_insert(e.to_string());
+                s.to_string()
+            }
+        });
+        match failure.into_inner() {
+            Some(message) => Err(Error::Proxy { message }),
+            None => out,
+        }
     }
 
     /// The earliest app-shared-name match in `s`: a shared name followed by a
@@ -254,6 +383,7 @@ impl ProxyEngine {
     /// shared match wins, so a shared name passes through untouched while the
     /// proxy tokens around it are renamed.
     pub fn map_shared_protected(&self, s: &str) -> Result<String> {
+        let kept = self.kept_spans(s);
         let mut result = String::with_capacity(s.len());
         let mut i = 0;
         while i < s.len() {
@@ -281,7 +411,11 @@ impl ProxyEngine {
                 let (p_at, p_end, p_text) =
                     pm.expect("proxy match present when shared does not win");
                 result.push_str(&rest[..p_at]);
-                result.push_str(&self.proxy_replacement(p_text)?);
+                if Self::overlaps(&kept, i + p_at, i + p_end) {
+                    result.push_str(p_text);
+                } else {
+                    result.push_str(&self.proxy_replacement(p_text)?);
+                }
                 i += p_end;
             }
         }
@@ -290,11 +424,18 @@ impl ProxyEngine {
 
     /// Same-length substitution for a persistent store name, using the fixed
     /// `store_tokens` so the name is identical every build. A matched token with
-    /// no fixed substitution fails the build.
+    /// no fixed substitution fails the build. A token inside a `keep` span is
+    /// left as it is.
     pub fn map_store_name(&self, s: &str) -> Result<String> {
+        let kept = self.kept_spans(s);
         let mut out = String::with_capacity(s.len());
         let mut last = 0;
         for m in self.proxy_re.find_iter(s) {
+            // A kept span keeps its letters here too, so a site can keep the
+            // name a store already has in its users' browsers.
+            if Self::overlaps(&kept, m.start(), m.end()) {
+                continue;
+            }
             out.push_str(&s[last..m.start()]);
             let token = m.as_str();
             let letters = self
@@ -372,9 +513,13 @@ impl ProxyEngine {
             plain[i] = true;
             i += 1;
         }
+        let kept = self.kept_spans(pattern);
         let mut out = String::with_capacity(pattern.len());
         let mut last = 0;
         for m in self.proxy_re.find_iter(pattern) {
+            if Self::overlaps(&kept, m.start(), m.end()) {
+                continue;
+            }
             if plain[m.start()..m.end()].iter().any(|&p| !p) {
                 return Err(regex_err(
                     pattern,
@@ -508,6 +653,234 @@ mod tests {
         assert_eq!(renamed.len(), "scramjet".len());
         // A proxy name sitting inside a character class cannot be renamed safely.
         assert!(e.map_proxy_regex("[scramjet]", "").is_err());
+    }
+
+    fn keeping(keep: &[&str]) -> ProxyEngine {
+        let config = ProxyConfig {
+            names: vec!["stomp".to_string(), "wisp".to_string()],
+            keep: keep.iter().map(|k| k.to_string()).collect(),
+            ..ProxyConfig::default()
+        };
+        ProxyEngine::new(&config, &[], Some(b"proxy-seed")).unwrap()
+    }
+
+    #[test]
+    fn a_kept_span_keeps_its_letters_and_the_rest_is_renamed() {
+        let e = keeping(&["wisp-v2", "holywisp.example"]);
+        let wisp = e.proxy_replacement("wisp").unwrap();
+        // The protocol name and the relay host keep their letters.
+        assert_eq!(e.map_proxy_text("wisp-v2").unwrap(), "wisp-v2");
+        assert_eq!(
+            e.map_proxy_text("wss://holywisp.example/").unwrap(),
+            "wss://holywisp.example/"
+        );
+        // A name outside the span is still renamed, the same as without keep.
+        assert_eq!(
+            e.map_proxy_text("wisp-v2 over wisp").unwrap(),
+            format!("wisp-v2 over {wisp}")
+        );
+        assert!(e.has_kept("protocols: wisp-v2"));
+        // The other mappers honour the span too.
+        assert_eq!(e.map_shared_protected("wisp-v2").unwrap(), "wisp-v2");
+        assert_eq!(e.map_proxy_regex("wisp-v2", "").unwrap(), "wisp-v2");
+        assert_eq!(e.map_store_name("stomp-wisp-v2").unwrap(), "gdosx-wisp-v2");
+        // With keep empty the mapping is the reference's.
+        let plain = keeping(&[]);
+        assert_eq!(
+            plain.map_proxy_text("wisp-v2").unwrap(),
+            format!("{wisp}-v2")
+        );
+    }
+
+    #[test]
+    fn markup_is_renamed_outside_scripts_and_proxy_comments_go() {
+        let e = keeping(&[]);
+        let stomp = e.proxy_replacement("Stomp").unwrap();
+        let html = "<title>Stomp</title><!-- stomp build --><!-- @license stomp --><meta name=\"stomp-allowed-origins\"><script>const Stomp = 1;</script><p>stomp</p>";
+        let out = e.map_markup(html).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "<title>{stomp}</title><!-- @license {s} --><meta name=\"{s}-allowed-origins\"><script>const Stomp = 1;</script><p>{s}</p>",
+                s = stomp.to_ascii_lowercase()
+            )
+        );
+    }
+
+    #[test]
+    fn wasm_names_and_data_are_renamed_at_the_same_length() {
+        let e = keeping(&["wisp-v2"]);
+        // A module exporting `stomp_open` with the data text "wisp-v2 wisp".
+        let mut m = b"\0asm\x01\0\0\0".to_vec();
+        m.extend([1, 4, 1, 0x60, 0, 0]); // type () -> ()
+        m.extend([3, 2, 1, 0]); // one function of type 0
+        m.extend([5, 3, 1, 0, 1]); // one memory page
+        m.extend([7, 14, 1, 10]);
+        m.extend(b"stomp_open");
+        m.extend([0, 0]);
+        m.extend([10, 4, 1, 2, 0, 0x0b]); // empty body
+        m.extend([11, 18, 1, 0, 0x41, 0, 0x0b, 12]);
+        m.extend(b"wisp-v2 wisp");
+        let out = e.map_wasm(&m).unwrap();
+        assert_eq!(out.len(), m.len());
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("stomp_open"), "export name kept: {text}");
+        assert!(text.contains(&format!("{}_open", e.proxy_replacement("stomp").unwrap())));
+        assert!(text.contains(&format!("wisp-v2 {}", e.proxy_replacement("wisp").unwrap())));
+    }
+
+    #[test]
+    fn renames_follows_the_scope() {
+        let vendor = engine();
+        assert!(!vendor.build_scope());
+        assert!(!vendor.renames(std::path::Path::new("assets/app.js")));
+        assert!(vendor.renames(std::path::Path::new("vendor/core.js")));
+        let config = ProxyConfig {
+            scope: ProxyScope::Build,
+            ..ProxyConfig::default()
+        };
+        let build = ProxyEngine::new(&config, &[], Some(b"proxy-seed")).unwrap();
+        assert!(build.renames(std::path::Path::new("assets/app.js")));
+        // The same seed gives the same substitute in either scope.
+        assert_eq!(
+            build.proxy_replacement("stomp").unwrap(),
+            vendor.proxy_replacement("stomp").unwrap()
+        );
+    }
+
+    /// Whether `ours` and the reference's `theirs` are the same mapping of one
+    /// input under two keys: same length, and every byte equal except where
+    /// both hold a renamed letter of the same case. The reference draws a
+    /// fresh key each run, so the letters themselves cannot match.
+    fn same_mapping(ours: &[u8], theirs: &[u8]) -> bool {
+        ours.len() == theirs.len()
+            && ours.iter().zip(theirs).all(|(a, b)| {
+                a == b
+                    || (a.is_ascii_lowercase() && b.is_ascii_lowercase())
+                    || (a.is_ascii_uppercase() && b.is_ascii_uppercase())
+            })
+    }
+
+    #[test]
+    fn markup_and_wasm_mapping_match_the_reference_script() {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        let script = home.join("src/Fracital/scripts/obfuscate-build.mjs");
+        if !script.exists() {
+            eprintln!("SKIP: reference {script:?} not present, cannot cross-check the mapping");
+            return;
+        }
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("SKIP: node not found on PATH, cannot cross-check the mapping");
+            return;
+        }
+        let html = "<html><head><title>Scramjet Stomp</title><!-- built by epoxy --><!-- @license libcurl MIT --><meta name=\"stomp-allowed-origins\" content=\"*\"></head><body><script>const Stomp = \"epoxy\";</script><p class=\"bare-mux\">Ultraviolet and __uv</p><SCRIPT type=module>x()</SCRIPT><i>stomp</i></body></html>";
+        // A module exporting `epoxyclient_new`, importing `env.__wbg_stomp_open`,
+        // with the data text `Stomp: epoxy link down`.
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend([1, 4, 1, 0x60, 0, 0]);
+        let mut import = vec![1, 3];
+        import.extend(b"env");
+        import.push(16);
+        import.extend(b"__wbg_stomp_open");
+        import.extend([0, 0]);
+        wasm.extend([2, import.len() as u8]);
+        wasm.extend(import);
+        wasm.extend([3, 2, 1, 0]);
+        wasm.extend([5, 3, 1, 0, 1]);
+        let mut export = vec![1, 15];
+        export.extend(b"epoxyclient_new");
+        export.extend([0, 1]);
+        wasm.extend([7, export.len() as u8]);
+        wasm.extend(export);
+        wasm.extend([10, 4, 1, 2, 0, 0x0b]);
+        let text = b"Stomp: epoxy link down";
+        let mut data = vec![1, 0, 0x41, 0, 0x0b, text.len() as u8];
+        data.extend(text);
+        wasm.extend([11, data.len() as u8]);
+        wasm.extend(data);
+
+        let probe = format!(
+            "const m = await import({script:?});\n\
+             const html = m.mapProxyMarkup({html:?});\n\
+             const wasm = m.mapWasmBytes(Buffer.from({wasm:?}, 'base64'));\n\
+             process.stdout.write(JSON.stringify({{ html, wasm: Buffer.from(wasm).toString('base64') }}));",
+            script = script.to_string_lossy(),
+            html = html,
+            wasm = base64_std(&wasm),
+        );
+        let out = std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&probe)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "reference probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reference: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let theirs_html = reference["html"].as_str().unwrap();
+        let theirs_wasm = base64_decode(reference["wasm"].as_str().unwrap());
+
+        let e = engine();
+        let ours_html = e.map_markup(html).unwrap();
+        assert_ne!(ours_html, html);
+        assert!(
+            same_mapping(ours_html.as_bytes(), theirs_html.as_bytes()),
+            "markup mapping differs from the reference:\nours   {ours_html}\ntheirs {theirs_html}"
+        );
+        let ours_wasm = e.map_wasm(&wasm).unwrap();
+        assert_ne!(ours_wasm, wasm);
+        assert!(
+            same_mapping(&ours_wasm, &theirs_wasm),
+            "wasm mapping differs from the reference"
+        );
+    }
+
+    fn base64_std(bytes: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    fn base64_decode(s: &str) -> Vec<u8> {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let vals: Vec<u32> = s
+            .bytes()
+            .filter(|b| *b != b'=')
+            .map(|b| A.iter().position(|a| *a == b).unwrap() as u32)
+            .collect();
+        let mut out = Vec::new();
+        for chunk in vals.chunks(4) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, v)| n | v << (18 - 6 * i));
+            for i in 0..chunk.len().saturating_sub(1) {
+                out.push((n >> (16 - 8 * i) & 0xff) as u8);
+            }
+        }
+        out
     }
 
     #[test]

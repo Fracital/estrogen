@@ -44,7 +44,8 @@ impl Options {
 
 How one run is configured: the names to rename, the canary list, the source map
 directory (off when `None`), a test seed, the parallelism, the `proxy` config
-(the token vocabulary, the app-shared names, the store tokens and allow-list),
+(the token vocabulary, the scope, the kept text, the app-shared names, the
+store tokens and allow-list; see [Proxy name rename](PROXY-NAMES.md)),
 and the `vendor` inputs to copy in before obfuscating. The fields mirror the
 [CLI flags](CLI.md) and the
 [TOML config](https://github.com/Fracital/estrogen/wiki/Configuration). Take
@@ -68,8 +69,9 @@ The entry point. `Obfuscator::new` takes an `Options`. `obfuscate_dir` rewrites
 one built directory in place and returns a [`Report`](#report) or an
 [`Error`](#error); `obfuscate_dirs` does several. `build` first vendors the
 `Options::vendor` inputs into the dist, then obfuscates the rest. Every path
-fails closed: on the first file it cannot fully process, it writes no partial
-output for that file and returns an `Error` naming the file and the reason.
+fails closed: it computes every file's output before it writes any, and when a
+file cannot be fully processed it writes none of the walked tree and returns an
+`Error` naming the file and the reason (`Error::Many` when several failed).
 
 Files are independent and processed in parallel up to the job count in
 `Options`. The pass is not idempotent; run it once per build.
@@ -109,13 +111,15 @@ pub enum Error {
     Engine(&'static str),
     Wasm { /* ... */ },
     Proxy { /* ... */ },
+    Many(Vec<Error>),
 }
 ```
 
 The failure type the run methods return. Every variant carries enough to name
 the file and the reason: a parse error (`Parse`), a store name outside the
 allow-list (`Proxy`), a surviving canary literal (`Canary`), a wasm module it
-cannot map (`Wasm`), or an I/O error (`Io`). The CLI prints `Display` to stderr
+cannot map (`Wasm`), or an I/O error (`Io`). `Many` holds one error per file
+when more than one file in a directory failed. The CLI prints `Display` to stderr
 and exits nonzero. Match with a wildcard arm, since the engine may add a variant.
 
 ## Dependencies

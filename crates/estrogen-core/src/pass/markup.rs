@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::format::MARKER;
 use crate::options::Options;
 use crate::pass::literals::LiteralsPass;
-use crate::pass::names::collect_proxy_edits;
+use crate::pass::names::{collect_proxy_edits, rename_js};
 use crate::pass::{FileContext, Pass};
 use crate::proxy::ProxyEngine;
 use crate::walk::FileKind;
@@ -50,10 +50,18 @@ const NEUTRAL_DESC: &str = "A fast, private workspace.";
 /// Neutralizes a canary `<title>` or description `<meta>`, and protects each
 /// inline JavaScript `<script>`. A body with no proxy name, or with a canary,
 /// takes the app transform (literal pool, or VM with `inline_vm`); a proxy-only
-/// body takes the
-/// proxy transform, matching the reference `obfuscateInlineScript`. The
-/// build-wide `engine` renames proxy names consistently with the JS files.
-pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> Result<EditSet> {
+/// body takes the proxy transform, matching the reference
+/// `obfuscateInlineScript`. The build-wide `engine` renames proxy names
+/// consistently with the JS files.
+///
+/// `rename_follows` says the caller runs [`rename_markup`] over the result and
+/// scans that for canaries, so the scan here is left to it: a canary such as a
+/// proxy-named `<meta>` is gone only after the rename.
+pub(crate) fn collect_markup_edits(
+    ctx: &FileContext,
+    engine: &ProxyEngine,
+    rename_follows: bool,
+) -> Result<EditSet> {
     // Already processed: the decoder a first run added must not be re-wrapped.
     if crate::watermark::marked_markup(ctx.source, ctx.kind == FileKind::Svg) {
         return Ok(EditSet::new());
@@ -120,7 +128,21 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
             body.to_string()
         };
         let obf = if body_has_canary || !body_has_proxy {
-            protect_inline_app(&js, is_module, is_svg, ctx.options, &ctx.path)?
+            // In the build scope the body is renamed first, by the same map as
+            // every other file, so the protected body agrees with the scripts
+            // it calls.
+            let renamed = if engine.build_scope() && body_has_proxy {
+                rename_inline_js(&js, is_module, engine, &ctx.path)?
+            } else {
+                None
+            };
+            protect_inline_app(
+                renamed.as_deref().unwrap_or(&js),
+                is_module,
+                is_svg,
+                ctx.options,
+                &ctx.path,
+            )?
         } else {
             obfuscate_inline_proxy(&js, is_module, ctx.options, engine, &ctx.path)?
         };
@@ -146,6 +168,9 @@ pub(crate) fn collect_markup_edits(ctx: &FileContext, engine: &ProxyEngine) -> R
     edits.push(Edit::insert(marker_at, marker));
 
     // Fail closed: no canary may survive anywhere in the shell.
+    if rename_follows {
+        return Ok(edits);
+    }
     let applied = edits.apply(source)?;
     for canary in &ctx.options.canaries {
         if !canary.value.is_empty() && applied.contains(&canary.value) {
@@ -283,6 +308,60 @@ fn obfuscate_inline_proxy(
         }
     }
     Err(last_err.expect("at least one attempt ran"))
+}
+
+/// Rename an inline script body for the build scope ([`rename_js`]), with the
+/// same module/script fallback as the other inline transforms. `None` when
+/// nothing in it carries a proxy name.
+fn rename_inline_js(
+    body: &str,
+    is_module: bool,
+    engine: &ProxyEngine,
+    hint: &Path,
+) -> Result<Option<String>> {
+    let order = if is_module {
+        [true, false]
+    } else {
+        [false, true]
+    };
+    let stem = hint
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("inline");
+    let mut last_err = None;
+    for &as_module in &order {
+        let name = format!("{stem}.{}", if as_module { "mjs" } else { "cjs" });
+        match rename_js(Path::new(&name), body, engine) {
+            Ok(code) => return Ok(code),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.expect("at least one attempt ran"))
+}
+
+/// Rename the proxy names in a document's markup outside its scripts (the
+/// spec's `mapProxyMarkup`, through [`ProxyEngine::map_markup`]), and mark the
+/// document when that changed it. Run on the markup pass's output, so a
+/// neutralized title stays neutral and the script bodies, already handled, are
+/// left alone. `None` when nothing outside the scripts carries a proxy name.
+pub(crate) fn rename_markup(
+    text: &str,
+    is_svg: bool,
+    engine: &ProxyEngine,
+) -> Result<Option<String>> {
+    let mapped = engine.map_markup(text)?;
+    if mapped == text {
+        return Ok(None);
+    }
+    if crate::watermark::marked_markup(&mapped, is_svg) {
+        return Ok(Some(mapped));
+    }
+    let at = crate::watermark::markup_start(&mapped, is_svg);
+    let mut out = String::with_capacity(mapped.len() + MARKER.len() + 9);
+    out.push_str(&mapped[..at]);
+    out.push_str(&format!("<!-- {MARKER} -->"));
+    out.push_str(&mapped[at..]);
+    Ok(Some(out))
 }
 
 /// Run the proxy transform over one JS string and return the rewritten source.
@@ -566,7 +645,7 @@ mod tests {
         };
         let ctx = FileContext::new(name, kind, src, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-        let edits = collect_markup_edits(&ctx, &engine).unwrap();
+        let edits = collect_markup_edits(&ctx, &engine, false).unwrap();
         edits.apply(src).unwrap()
     }
 
@@ -607,7 +686,7 @@ mod tests {
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
         let src = "<html><body><script>var x = scramjet.client;</script></body></html>";
         let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
-        let edits = collect_markup_edits(&ctx, &engine).unwrap();
+        let edits = collect_markup_edits(&ctx, &engine, false).unwrap();
         let out = edits.apply(src).unwrap();
         assert!(!out.contains("scramjet"), "proxy name survived: {out}");
         assert!(out.contains(MARKER));
@@ -628,7 +707,7 @@ mod tests {
         let clean = r#"<html><head><title>Workspace</title><script type="application/json">{"a":"plain"}</script><script type="importmap">{"imports":{"x":"/x.js"}}</script></head></html>"#;
         let ctx = FileContext::new("index.html", FileKind::Html, clean, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-        let edits = collect_markup_edits(&ctx, &engine).unwrap();
+        let edits = collect_markup_edits(&ctx, &engine, false).unwrap();
         assert!(edits.is_empty());
         assert_eq!(edits.apply(clean).unwrap(), clean);
     }
@@ -675,7 +754,7 @@ mod tests {
         };
         let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-        let out = collect_markup_edits(&ctx, &engine)
+        let out = collect_markup_edits(&ctx, &engine, false)
             .unwrap()
             .apply(src)
             .unwrap();
@@ -700,7 +779,7 @@ mod tests {
             };
             let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
             let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-            collect_markup_edits(&ctx, &engine)
+            collect_markup_edits(&ctx, &engine, false)
                 .unwrap()
                 .apply(src)
                 .unwrap()
@@ -737,7 +816,7 @@ mod tests {
         };
         let ctx = FileContext::new("index.html", FileKind::Html, src, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-        let out = collect_markup_edits(&ctx, &engine)
+        let out = collect_markup_edits(&ctx, &engine, false)
             .unwrap()
             .apply(src)
             .unwrap();
@@ -802,7 +881,7 @@ mod tests {
         let o = opts();
         let ctx = FileContext::new("index.html", FileKind::Html, &once, &o);
         let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
-        let edits = collect_markup_edits(&ctx, &engine).unwrap();
+        let edits = collect_markup_edits(&ctx, &engine, false).unwrap();
         assert!(
             edits.is_empty(),
             "a marked document must not be re-processed"

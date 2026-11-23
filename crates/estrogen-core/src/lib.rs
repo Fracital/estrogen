@@ -80,8 +80,8 @@ pub use error::{Error, Result};
 pub use format::FORMAT_VERSION;
 pub use obfuscator::Obfuscator;
 pub use options::{
-    Canary, CanaryList, InjectorConfig, NameMap, Options, ProxyConfig, Rewrite, VendorInput,
-    VendorMode,
+    Canary, CanaryList, InjectorConfig, NameMap, Options, ProxyConfig, ProxyScope, Rewrite,
+    VendorInput, VendorMode,
 };
 pub use report::{FileReport, FileStatus, Report};
 pub use walk::{Eligibility, FileKind, SkipReason};

@@ -323,14 +323,15 @@ check.
 `1`
 : Something failed. estrogen prints the file and the reason to stderr. A
 directory argument that does not exist, a parse error, a store name outside the
-allow-list, bad arguments and an I/O error all exit 1.
+allow-list, bad arguments and an I/O error all exit 1. A run where canary
+failures and other failures both occur exits 1, and lists every file.
 
 `2`
 : `--check` found an eligible file no pass would change.
 
 `3`
 : A canary survived in the output, plain or encoded, or a file could not be
-scanned for one. Every leaking file is listed.
+scanned for one, and nothing else failed. Every leaking file is listed.
 
 `4`
 : `--require-vm` found a JS chunk that is not a VM chunk.
@@ -430,10 +431,13 @@ a finished run failed, with its exit code and files.
 
 ## Fail closed
 
-estrogen fails closed. If any file in a directory cannot be fully processed, the
-run fails: estrogen writes no partial output for that file, names the file and the
-reason on stderr, and exits nonzero. A build that cannot be fully protected
-fails instead of shipping part of the output.
+estrogen fails closed. It computes every file's output, and runs the canary
+scan over each, before it writes any. If any file in a directory cannot be fully
+processed, the run fails with the directory exactly as it was: no file is
+written, no source map is removed, and every file that failed is named on its
+own `estrogen:` line on stderr, after a count. A build that cannot be fully
+protected fails instead of shipping part of the output. `estrogen build` copies
+its `[[vendor]]` inputs into the dist before this, so those copies can remain.
 
 This matches the Node scripts estrogen replaces, which throw on anything they
 cannot handle: a parse error, a store name not in the allow-list, a proxy name
