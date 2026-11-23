@@ -71,23 +71,6 @@ npm), `released`.
 - More from website2: two canaries in one stylesheet report only the first;
   finding `scramitize` after fixing `scramjet` cost a second full build.
 
-### 15. No machine-readable report
-
-- Found by: SystemYA integration, 2026-11-23.
-- Symptom: gates parse `--verbose` text (`  unchanged   <path>`, the summary
-  line) and cannot tell a canary failure from an unprotected file by exit code.
-  VM coverage is checked by regex on the emitted code (the banner,
-  `export const V=(function(){`, the classic shell stub), which breaks silently
-  when the output format changes. Ask: `--report <file.json>` with each file's
-  class (VM, VM with classic shell, shared runtime, fallback and its reason,
-  skipped and why, nothing to hide) and every canary hit.
-- State: open.
-- More from Fracital: `--check` over finished output lists every JS file as
-  `already obfuscated`, VM or fallback alike, and the repo's own audit scripts
-  guess (`includes('JSON.parse(')` overcounts vendor code). Asks: a
-  `--require-vm` flag, and a `--max-function-source N` that fails the run,
-  since `run-estrogen.mjs` parses the box-drawing warning to cap it at 5.
-
 ### 16. VM global tables and classic stubs keep names in plain text
 
 - Found by: STomp demo integration, 2026-11-23.
@@ -353,3 +336,27 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
 - Fix: 8c1772e, ships in 0.5.6. `--marker <text>`
   (`[options] marker`, Node `marker`) replaces the header, and an empty value
   drops it. The live injector's fingerprint is 31.
+
+### 15. No machine-readable report
+
+- Found by: SystemYA integration, 2026-11-23.
+- Symptom: gates parse `--verbose` text (`  unchanged   <path>`, the summary
+  line) and cannot tell a canary failure from an unprotected file by exit code.
+  VM coverage is checked by regex on the emitted code (the banner,
+  `export const V=(function(){`, the classic shell stub), which breaks silently
+  when the output format changes. Ask: `--report <file.json>` with each file's
+  class (VM, VM with classic shell, shared runtime, fallback and its reason,
+  skipped and why, nothing to hide) and every canary hit.
+- Fix: 83e7499, ships in 0.5.6. `--report <file>` writes JSON with each file's
+  protection (`vm`, `vm-classic`, `vm-shared`, `literals` with the fallback
+  reason, `proxy`, `markup`, `minified`), every canary leak and each failed
+  gate. `--require-vm` exits 4, `--max-function-source N` exits 5, a canary
+  exits 3. See docs/CLI.md, JSON report.
+- More from Fracital: `--check` over finished output lists every JS file as
+  `already obfuscated`, VM or fallback alike, and the repo's own audit scripts
+  guess (`includes('JSON.parse(')` overcounts vendor code). Asks: a
+  `--require-vm` flag, and a `--max-function-source N` that fails the run,
+  since `run-estrogen.mjs` parses the box-drawing warning to cap it at 5.
+- Left: the protection is known only on the run that applies it. Over
+  finished output a JS file is still `skipped` as `already obfuscated`, so run
+  the gates in the build step, not as a second `--check`.
