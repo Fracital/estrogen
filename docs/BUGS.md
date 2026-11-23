@@ -30,14 +30,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   `<!--marker--><!doctype html>` strips correctly.
 - State: open, low confidence.
 
-### 31. The live injector names estrogen in every page it touches
-
-- Found by: estrogen session fixing 26, 2026-11-23.
-- Symptom: the injector adds `<script data-estrogen-injector src=".../_estrogen/injector.js">`
-  to the target page, so a site that sets `--marker` still names estrogen in
-  its HTML and in a served path.
-- State: open.
-
 ## Release and infrastructure
 
 These are not engine bugs, but they block or weaken a release.
@@ -403,3 +395,15 @@ npm run build`.
 - Fix: 0b41a8b, ships in 0.5.6. Inline bodies from the literal pool and the
   proxy transform take the same minify reprint, kept only when it re-parses
   and adds no `</script`.
+
+### 31. The live injector names estrogen in every page it touches
+
+- Found by: estrogen session fixing 26, 2026-11-23.
+- Symptom: the injector adds `<script data-estrogen-injector src=".../_estrogen/injector.js">`
+  to the target page, so a site that sets `--marker` still names estrogen in
+  its HTML and in a served path.
+- Fix: c3283fa, ships in 0.5.6. The directory and runtime names come from a
+  hash of the injector config (`_` and 8 hex digits), the loader has no
+  marker attribute, and the runtime carries no estrogen text or comments.
+  `[injector] path` and `api` (`--cloak-path`, `--cloak-api`) set the
+  directory and an opt-in global API. `window.estrogenInjector` is gone.
