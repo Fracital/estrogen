@@ -1,13 +1,73 @@
 //! Output headers. Recognize the comment estrogen emits, not a package name
 //! that happens to occur in a string or an import.
 
+use std::borrow::Cow;
+use std::sync::RwLock;
+
 use crate::format::MARKER;
 
 const LEGACY: &str = "__FRX_OBF__";
 
+/// Site markers set with `--marker`, registered by each obfuscator so a second
+/// run recognizes output written with them. Markers are only ever added: a
+/// marker any run in this process used still means "already processed".
+static SITE_MARKERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Recognize `marker` as an output header from now on.
+pub(crate) fn register_marker(marker: &str) {
+    let marker = marker.trim();
+    if marker.is_empty() {
+        return;
+    }
+    let mut markers = SITE_MARKERS.write().unwrap_or_else(|e| e.into_inner());
+    if !markers.iter().any(|m| m == marker) {
+        markers.push(marker.to_string());
+    }
+}
+
 fn matches_header(body: &str) -> bool {
     let body = body.trim();
-    body == LEGACY || body.strip_suffix('/').unwrap_or(body) == MARKER
+    body == LEGACY
+        || body.strip_suffix('/').unwrap_or(body) == MARKER
+        || SITE_MARKERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| m == body)
+}
+
+/// Check a `--marker` value: it lands inside `/* */` and `<!-- -->`, so it may
+/// not close either comment or span lines.
+pub(crate) fn validate_marker(marker: &str) -> std::result::Result<(), String> {
+    if marker.contains("*/") || marker.contains("-->") || marker.contains("--") {
+        return Err("a marker may not contain */, --> or --".into());
+    }
+    if marker.contains(['\n', '\r', '<', '>']) {
+        return Err("a marker may not contain a line break, < or >".into());
+    }
+    Ok(())
+}
+
+/// Swap estrogen's default header comments for the site's marker, or drop them
+/// when the marker is empty. `None` keeps the default. Only the exact comments
+/// estrogen emits are touched, in JS (`/* ... */`) and markup (`<!-- ... -->`),
+/// including the ones inside protected inline scripts.
+pub(crate) fn apply_marker<'a>(text: &'a str, marker: Option<&str>) -> Cow<'a, str> {
+    let Some(marker) = marker else {
+        return Cow::Borrowed(text);
+    };
+    let js = format!("/* {MARKER} */");
+    let markup = format!("<!-- {MARKER} -->");
+    if !text.contains(&js) && !text.contains(&markup) {
+        return Cow::Borrowed(text);
+    }
+    let marker = marker.trim();
+    let (js_to, markup_to) = if marker.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (format!("/* {marker} */"), format!("<!-- {marker} -->"))
+    };
+    Cow::Owned(text.replace(&js, &js_to).replace(&markup, &markup_to))
 }
 
 fn bom_end(source: &str) -> usize {

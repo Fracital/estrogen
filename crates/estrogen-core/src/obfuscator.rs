@@ -77,6 +77,25 @@ impl Obfuscator {
             message: error.to_string(),
         })?;
         let canaries = CanaryScanner::new(&options.canaries, options.canary_ignore_case);
+        if let Some(marker) = &options.marker {
+            crate::watermark::validate_marker(marker).map_err(|message| Error::Config {
+                path: PathBuf::from("--marker"),
+                message,
+            })?;
+            // The marker is written into every file after the canary scan, so
+            // it is checked here instead.
+            if let Some(hit) = canaries
+                .scan(marker.as_bytes())
+                .ok()
+                .and_then(|h| h.into_iter().next())
+            {
+                return Err(Error::Config {
+                    path: PathBuf::from("--marker"),
+                    message: format!("the marker contains the canary {:?}", hit.value),
+                });
+            }
+            crate::watermark::register_marker(marker);
+        }
         Ok(Obfuscator {
             options,
             proxy,
@@ -199,8 +218,8 @@ impl Obfuscator {
         }
         if let Some(filename) = shared {
             let dest = root.join(filename);
-            fs::write(&dest, crate::vm::shared_runtime_module())
-                .map_err(|e| Error::io(&dest, e))?;
+            let module = crate::vm::shared_runtime_module();
+            fs::write(&dest, self.marked(&module).as_bytes()).map_err(|e| Error::io(&dest, e))?;
         }
         Ok(())
     }
@@ -391,6 +410,17 @@ impl Obfuscator {
         }
         self.scan_canaries(&vf.dest, &out)?;
         Ok((FileReport::vendored(&vf.dest, kind, false), counts))
+    }
+
+    /// The text with estrogen's header comments swapped for the site marker
+    /// (`--marker`), or unchanged with no marker set.
+    fn marked<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::watermark::apply_marker(text, self.options.marker.as_deref())
+    }
+
+    /// Write a processed file, keeping its BOM and applying the site marker.
+    fn write_out(&self, path: &Path, original: &str, rewritten: &str) -> Result<()> {
+        write_preserving_bom(path, original, &self.marked(rewritten))
     }
 
     /// Fail closed if any canary appears in `bytes`, in any form the scanner
@@ -593,7 +623,7 @@ impl Obfuscator {
                 // edits, so it scans the optimized text directly.
                 self.scan_canaries(path, opt.as_bytes())?;
                 if !self.options.check {
-                    write_preserving_bom(path, &source, &opt)?;
+                    self.write_out(path, &source, &opt)?;
                 }
                 return Ok(FileReport::obfuscated(path, kind));
             }
@@ -633,7 +663,7 @@ impl Obfuscator {
         let output = minified.as_deref().unwrap_or(&rewritten);
 
         if !self.options.check {
-            write_preserving_bom(path, &source, output)?;
+            self.write_out(path, &source, output)?;
             // A missing file is fine: another chunk may have named the same map.
             if let Some(map) = &orphan_map {
                 let _ = fs::remove_file(map);
@@ -729,7 +759,7 @@ impl Obfuscator {
         // a deliberate no-op, not a miss.
         if minified.len() < source.len() {
             if !self.options.check {
-                write_preserving_bom(path, &source, &minified)?;
+                self.write_out(path, &source, &minified)?;
             }
             Ok(FileReport::obfuscated(path, kind))
         } else {
@@ -1010,6 +1040,82 @@ mod tests {
             "the map comment must be stripped: {out}"
         );
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_site_marker_replaces_the_default_header_everywhere() {
+        let dir = tmp_dir();
+        fs::write(dir.join("app.js"), "globalThis.a = 'hello world';\n").unwrap();
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>t</title><script>globalThis.k = 'secretvalue';</script>",
+        )
+        .unwrap();
+        let opts = Options {
+            seed: Some(b"marker-seed".to_vec()),
+            marker: Some("build 7f3a".to_string()),
+            ..Options::default()
+        };
+        let obf = Obfuscator::new(opts.clone()).unwrap();
+        obf.obfuscate_dir(&dir).unwrap();
+        for name in ["app.js", "index.html"] {
+            let out = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(!out.contains("estro.help"), "{name}: {out}");
+            assert!(out.contains("build 7f3a"), "{name}: {out}");
+        }
+        assert!(fs::read_to_string(dir.join("app.js"))
+            .unwrap()
+            .starts_with("/* build 7f3a */"));
+        // A second run recognizes the site marker as protected output.
+        let again = Obfuscator::new(opts).unwrap().obfuscate_dir(&dir).unwrap();
+        assert!(again
+            .files
+            .iter()
+            .all(|f| matches!(f.status, FileStatus::Skipped(SkipReason::AlreadyProcessed))));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_marker_writes_no_header() {
+        let dir = tmp_dir();
+        fs::write(dir.join("app.js"), "globalThis.a = 'hello world';\n").unwrap();
+        let obf = Obfuscator::new(Options {
+            seed: Some(b"marker-seed".to_vec()),
+            marker: Some(String::new()),
+            ..Options::default()
+        })
+        .unwrap();
+        obf.obfuscate_dir(&dir).unwrap();
+        let out = fs::read_to_string(dir.join("app.js")).unwrap();
+        assert!(
+            !out.contains("estro.help") && !out.starts_with("/*"),
+            "{out}"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_marker_that_breaks_a_comment_or_holds_a_canary_is_refused() {
+        for marker in ["a */ b", "a --> b", "two\nlines"] {
+            let err = Obfuscator::new(Options {
+                marker: Some(marker.to_string()),
+                ..Options::default()
+            })
+            .err()
+            .expect("refused");
+            assert!(matches!(err, Error::Config { .. }), "{marker}: {err}");
+        }
+        let err = Obfuscator::new(Options {
+            marker: Some("built by Fracital".to_string()),
+            canaries: vec![crate::options::Canary {
+                value: "Fracital".to_string(),
+                reason: String::new(),
+            }],
+            ..Options::default()
+        })
+        .err()
+        .expect("refused");
+        assert!(err.to_string().contains("Fracital"), "{err}");
     }
 
     #[test]
