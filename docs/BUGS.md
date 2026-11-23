@@ -42,23 +42,6 @@ npm), `released`.
   a mixed tree.
 - State: in progress, session `proxy-rename-vm`, for 0.5.6.
 
-### 10. `test:fracital-browser` fails some reruns at the decoy title check
-
-- Found by: Fracital re-gate, 0.5.4.
-- Symptom: the app sets the title about 1 s after Ctrl+E, between the uncloak
-  script's 500 ms resets, so the check races. It fails on every build,
-  including the unobfuscated one.
-- State: open (test bug, not an engine bug).
-
-### 11. `verify-vm.mjs` reports 46 of 48 for SystemYA
-
-- Found by: SystemYA re-gate, 0.5.4.
-- Symptom: `ep` and `ma` are classic scripts whose VM marker sits past byte
-  260, so the marker check misses them. `verify-vm-classic.mjs` and the strict
-  inventory count 48 of 48. Same root cause as 15: consumers classify VM output
-  by regex because estrogen reports no class per file.
-- State: open (tooling).
-
 ### 14. A canary hit stops at the first file and prints no summary
 
 - Found by: SystemYA and STomp demo integrations, 2026-11-23.
@@ -91,15 +74,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   (a rebranded title); paths and names that match `[proxy]` names should take
   the rename from 4.
 - State: open. Part of it lands with 4.
-
-### 18. A second run over estrogen's output cannot redo VM chunks
-
-- Found by: STomp demo integration, 2026-11-23.
-- Symptom: VM chunks carry the output marker and are skipped as
-  `already obfuscated` on a second run, so a build that adds canaries or
-  changes options must start from a fresh unprotected copy. The STomp demo keeps
-  `<out>.native` for that. Not a bug in the marker, but the docs do not say it.
-- State: open (docs).
 
 ### 23. A canary list makes a run about 9 times slower
 
@@ -360,3 +334,33 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
 - Left: the protection is known only on the run that applies it. Over
   finished output a JS file is still `skipped` as `already obfuscated`, so run
   the gates in the build step, not as a second `--check`.
+
+### 10. `test:fracital-browser` fails some reruns at the decoy title check
+
+- Found by: Fracital re-gate, 0.5.4.
+- Symptom: the app sets the title about 1 s after Ctrl+E, between the uncloak
+  script's 500 ms resets, so the check races. It fails on every build,
+  including the unobfuscated one.
+- Fix: 547db68. The test waits up to 5 s for the decoy title after Ctrl+E.
+  Not yet rerun on the 8137 fixture.
+
+### 11. `verify-vm.mjs` reports 46 of 48 for SystemYA
+
+- Found by: SystemYA re-gate, 0.5.4.
+- Symptom: `ep` and `ma` are classic scripts whose VM marker sits past byte
+  260, so the marker check misses them. `verify-vm-classic.mjs` and the strict
+  inventory count 48 of 48. Same root cause as 15: consumers classify VM output
+  by regex because estrogen reports no class per file.
+- Fix: 83e7499 (15). `--report` names `vm-classic` per file and
+  `--require-vm` fails on any fallback, so the marker regex in SystemYA's
+  `verify-vm.mjs` can go. That script lives in SystemYA.
+
+### 18. A second run over estrogen's output cannot redo VM chunks
+
+- Found by: STomp demo integration, 2026-11-23.
+- Symptom: VM chunks carry the output marker and are skipped as
+  `already obfuscated` on a second run, so a build that adds canaries or
+  changes options must start from a fresh unprotected copy. The STomp demo keeps
+  `<out>.native` for that. Not a bug in the marker, but the docs do not say it.
+- Fix: 547db68. docs/INTEGRATION.md says a second run skips protected files
+  and that a changed option or canary list needs a fresh build.
