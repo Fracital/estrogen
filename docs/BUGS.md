@@ -155,25 +155,6 @@ npm run build`.
   the audits (the JSON report from 15).
 - State: open.
 
-### 27. Inline `<script>` bodies are protected only when they hold a canary
-
-- Found by: Fracital integration, 2026-11-23.
-- Symptom: an inline script with no canary ships byte for byte, a
-  `type="module"` one included, and `-v` still reports the page as
-  `obfuscated` because HTML minify changed it. With a canary in the body, the
-  whole body gets the literal pool, never the VM, so the strict VM inventory
-  never counts an inline script. Fracital's `index.html` registry script holds
-  no canary after Fracital's own pass, so `__FRX_EC_KEY__`,
-  `__FRX_STRINGS__` and `__FRX_CFG__` ship plain in `index.html` and the served
-  app shell, with no workaround yet (Fracital commit 7be9e2c).
-- Repro: `<script>window.__APP_KEY__="secretvalue";window.__APP_MAP__={"Fracital":"x"};</script><script type="module">const s="Fracital module";console.log(s)</script>`
-  in `d/index.html`, `estrogen -v d`: both bodies unchanged. With
-  `{"canaries":[{"value":"secretvalue"}]}` the first becomes a literal-pool
-  decoder.
-- State: open. Inline scripts should take the same app path as external ones
-  (VM, then literal pool), and the report should say minified rather than
-  obfuscated when only minify changed a page (see 15).
-
 ### 28. A leading marker comment may survive HTML minify
 
 - Found by: Fracital integration, 2026-11-23. Not reproduced.
@@ -332,3 +313,33 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   SystemYA requires 8 characters, or 5 with a non-base64 character. Ask: a
   minimum length, whole-word matching, or a warning.
 - Fix: 55c4318, ships in 0.5.6. A canary under 8 bytes made only of base64 characters is ignored inside a run of 64 or more base64 characters and still fails anywhere else; it gets no base64 form.
+
+### 27. Inline `<script>` bodies are protected only when they hold a canary
+
+- Found by: Fracital integration, 2026-11-23.
+- Symptom: an inline script with no canary ships byte for byte, a
+  `type="module"` one included, and `-v` still reports the page as
+  `obfuscated` because HTML minify changed it. With a canary in the body, the
+  whole body gets the literal pool, never the VM, so the strict VM inventory
+  never counts an inline script. Fracital's `index.html` registry script holds
+  no canary after Fracital's own pass, so `__FRX_EC_KEY__`,
+  `__FRX_STRINGS__` and `__FRX_CFG__` ship plain in `index.html` and the served
+  app shell, with no workaround yet (Fracital commit 7be9e2c).
+- Repro: `<script>window.__APP_KEY__="secretvalue";window.__APP_MAP__={"Fracital":"x"};</script><script type="module">const s="Fracital module";console.log(s)</script>`
+  in `d/index.html`, `estrogen -v d`: both bodies unchanged. With
+  `{"canaries":[{"value":"secretvalue"}]}` the first becomes a literal-pool
+  decoder.
+- Fix: 0e8e426, ships in 0.5.6. Every inline script of a JavaScript type is
+  protected, canary or not: the literal pool by default, the VM with
+  `--inline-vm`. The VM is opt-in because each inline VM chunk carries its own
+  runtime (SystemYA's HTML: 16.5 KB gzip plain, 25 KB literal pool, 181 KB VM).
+
+### 30. A `>` inside a quoted attribute ended the tag in the markup pass
+
+- Found by: estrogen session testing 27 on SystemYA's native build,
+  2026-11-23.
+- Symptom: the markup pass ended `<script ...>` and `<meta ...>` at the first
+  `>`, so Astro's `data-rules="[...q>s...]"` split the tag and the script body
+  began inside the attribute. Before 27 this only mattered for a script holding
+  a canary; after it, SystemYA's build failed with a parse error.
+- Fix: 0e8e426. The tag end skips quoted attribute values.
