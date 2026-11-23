@@ -126,12 +126,11 @@ pub enum Error {
         message: String,
     },
 
-    /// Canaries survived in more than one file. Each entry is a
+    /// More than one canary survived, in one file or several. Each entry is a
     /// [`Error::Canary`], [`Error::CanaryEncoded`] or [`Error::CanaryScan`],
-    /// in walk order, so one run lists every leaking file. The run computes
-    /// every file's output before it writes any, so none of the tree was
-    /// written.
-    #[error("{} files still hold a canary, so no file was written:\n{}", .0.len(), list_errors(.0))]
+    /// in walk order, so one run lists every hit. The run computes every
+    /// file's output before it writes any, so none of the tree was written.
+    #[error("{} canary hits in {} files, so no file was written:\n{}", .0.len(), count_files(.0), list_errors(.0))]
     Canaries(Vec<Error>),
 
     /// More than one file failed and not every failure is a canary. The run
@@ -140,6 +139,22 @@ pub enum Error {
     /// failures among them are still [`Error::Canary`] and the rest.
     #[error("{} files failed, so no file was written:\n{}", .0.len(), list_errors(.0))]
     Many(Vec<Error>),
+}
+
+/// How many distinct files the canary errors name.
+fn count_files(errors: &[Error]) -> usize {
+    let mut paths: Vec<&std::path::Path> = errors
+        .iter()
+        .filter_map(|e| match e {
+            Error::Canary { path, .. }
+            | Error::CanaryEncoded { path, .. }
+            | Error::CanaryScan { path, .. } => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths.len()
 }
 
 fn list_errors(errors: &[Error]) -> String {

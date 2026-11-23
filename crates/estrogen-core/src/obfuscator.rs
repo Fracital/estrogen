@@ -267,6 +267,8 @@ impl Obfuscator {
         for result in results {
             match result {
                 Ok(p) => planned.push(p),
+                // One file's several canary hits join the run's list flat.
+                Err(Error::Canaries(hits)) => errors.extend(hits),
                 Err(e) => errors.push(e),
             }
         }
@@ -468,19 +470,29 @@ impl Obfuscator {
                 path: path.to_path_buf(),
                 message,
             })?;
-        match hits.into_iter().next() {
-            None => Ok(()),
-            Some(hit) if hit.form == crate::canary::Form::Plain && !hit.gzip => {
-                Err(Error::Canary {
-                    path: path.to_path_buf(),
-                    literal: hit.value,
-                })
-            }
-            Some(hit) => Err(Error::CanaryEncoded {
-                path: path.to_path_buf(),
-                form: hit.describe(),
-                literal: hit.value,
-            }),
+        // Every hit, not the first: a gate fixing leaks should see them all
+        // from one run.
+        let mut errors: Vec<Error> = hits
+            .into_iter()
+            .map(|hit| {
+                if hit.form == crate::canary::Form::Plain && !hit.gzip {
+                    Error::Canary {
+                        path: path.to_path_buf(),
+                        literal: hit.value,
+                    }
+                } else {
+                    Error::CanaryEncoded {
+                        path: path.to_path_buf(),
+                        form: hit.describe(),
+                        literal: hit.value,
+                    }
+                }
+            })
+            .collect();
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.remove(0)),
+            _ => Err(Error::Canaries(errors)),
         }
     }
 
@@ -704,9 +716,7 @@ impl Obfuscator {
                     }
                 }
             }
-            FileKind::Html | FileKind::Svg => {
-                collect_markup_edits(&ctx, &self.proxy, self.proxy.renames(relative))?
-            }
+            FileKind::Html | FileKind::Svg => collect_markup_edits(&ctx, &self.proxy)?,
             FileKind::Wasm | FileKind::Other => EditSet::new(),
         };
 
@@ -1489,6 +1499,51 @@ mod tests {
         // The JS chunk is protected, so only the two text files leak.
         assert_eq!(all.len(), 2, "{err}");
         assert!(err.is_canary());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_canary_in_one_file_is_reported() {
+        // Two canaries in one stylesheet and two in one page: four hits, each
+        // named, from one run, and nothing written.
+        let dir = tmp_dir();
+        fs::write(
+            dir.join("a.css"),
+            ".scramjet{color:red}.scramitize{color:blue}",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.html"),
+            "<html><body><p>scramjet</p><a href=\"/scramitize/\">x</a></body></html>",
+        )
+        .unwrap();
+        let before = snapshot(&dir);
+        let obf = Obfuscator::new(Options {
+            canaries: vec![canary("scramjet"), canary("scramitize")],
+            ..Options::default()
+        })
+        .unwrap();
+        let err = obf.obfuscate_dir(&dir).unwrap_err();
+        let Error::Canaries(all) = &err else {
+            panic!("expected every hit, got {err}");
+        };
+        assert_eq!(all.len(), 4, "{err}");
+        let text = err.to_string();
+        assert!(text.starts_with("4 canary hits in 2 files"), "{text}");
+        for (file, value) in [
+            ("a.css", "scramjet"),
+            ("a.css", "scramitize"),
+            ("b.html", "scramjet"),
+            ("b.html", "scramitize"),
+        ] {
+            assert!(
+                all.iter()
+                    .any(|e| matches!(e, Error::Canary { path, literal }
+                    if path.ends_with(file) && literal == value)),
+                "{file} {value} missing: {text}"
+            );
+        }
+        assert_eq!(snapshot(&dir), before);
         fs::remove_dir_all(&dir).ok();
     }
 

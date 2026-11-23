@@ -120,13 +120,19 @@ impl CanaryScanner {
         let mut encoded = Vec::new();
         let mut encoded_owner = Vec::new();
         for (i, value) in values.iter().enumerate() {
-            for needle in base64_forms(value.as_bytes(), false) {
+            let standard = base64_forms(value.as_bytes(), false);
+            for needle in base64_forms(value.as_bytes(), true) {
+                // A form with no `+` or `/` reads the same in both alphabets;
+                // it is one needle, reported as base64, so one occurrence is
+                // one hit.
+                if !standard.contains(&needle) {
+                    encoded.push(needle);
+                    encoded_owner.push((i, Form::Base64Url));
+                }
+            }
+            for needle in standard {
                 encoded.push(needle);
                 encoded_owner.push((i, Form::Base64));
-            }
-            for needle in base64_forms(value.as_bytes(), true) {
-                encoded.push(needle);
-                encoded_owner.push((i, Form::Base64Url));
             }
         }
 

@@ -331,7 +331,8 @@ failures and other failures both occur exits 1, and lists every file.
 
 `3`
 : A canary survived in the output, plain or encoded, or a file could not be
-scanned for one, and nothing else failed. Every leaking file is listed.
+scanned for one, and nothing else failed. Every hit is listed, one line per
+file and canary, after a count.
 
 `4`
 : `--require-vm` found a JS chunk that is not a VM chunk.
