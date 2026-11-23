@@ -1,7 +1,22 @@
-# Build the release binaries and publish the npm packages on a version tag.
+# Build the release binaries and publish the npm packages, as a release on a
+# version tag and as a nightly from main.
 #
-# Trigger: a pushed tag like v1.2.3. The version published is the tag with the
-# leading v removed.
+# Release: a pushed tag like v1.2.3. The version published is the tag with the
+# leading v removed, it must match Cargo.toml, and it goes out under the npm
+# dist-tag latest.
+#
+# Nightly: once a night and on manual dispatch, from main only. The version is
+# Cargo.toml's with the UTC time and the commit as its prerelease, for example
+# 0.5.5-nightly.202611230643.g1a2b3c4, and it goes out under the dist-tag
+# nightly. Cargo.toml is set to that string before the build, so
+# `estrogen --version` names the nightly. Nothing here bumps the number in
+# Cargo.toml: a release bumps it by hand to the next version right after
+# tagging, since 0.5.4-nightly.* sorts below 0.5.4. A commit is published once
+# (a night with no new commit publishes nothing), and only after ci.yml has
+# passed on it.
+#
+# Both modes live in this one file because an npm trusted publisher names one
+# workflow file per package.
 #
 # Publishing uses npm trusted publishing (OIDC from this repo's Actions), so
 # there is no npm token in CI. The id-token: write permission below is what
@@ -12,18 +27,157 @@
 # of the launcher and every per-target package by hand as the e9x npm login
 # (npm publish --access public). After that, this workflow handles every later
 # publish.
+#
+# GitHub switches a schedule off after 60 days without a commit to the
+# repository; the Actions tab offers to switch it back on.
 name: release
 
 on:
   push:
     tags:
       - 'v*'
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+# One nightly at a time, and one run per tag. Never cancel a run that may be
+# halfway through publishing.
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref || 'nightly' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
+  # Decide the version, the dist-tag, and whether there is anything to publish.
+  gate:
+    name: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      channel: ${{ steps.version.outputs.channel }}
+      publish: ${{ steps.ci.outputs.publish || steps.fresh.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4.2.2
+        with:
+          persist-credentials: false
+
+      # estrogen --version prints the Cargo workspace version, so a tag that
+      # does not match Cargo.toml would publish a binary that reports another
+      # version. Stop here instead. A nightly runs from main only.
+      - name: Version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$EVENT" = push ]; then
+            version="${REF_NAME#v}"
+            if [ "$cargo_version" != "$version" ]; then
+              echo "::error::tag v$version does not match Cargo.toml version $cargo_version"
+              exit 1
+            fi
+            channel=latest
+          else
+            if [ "$REF" != refs/heads/main ]; then
+              echo "::error::nightlies are built from main, not $REF"
+              exit 1
+            fi
+            at="$(date -u +%Y%m%d%H%M)"
+            commit="g$(git rev-parse --short=7 HEAD)"
+            version="${cargo_version%%-*}-nightly.${at}.${commit}"
+            channel=nightly
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" | tee -a "$GITHUB_OUTPUT"
+          echo "channel=$channel" | tee -a "$GITHUB_OUTPUT"
+
+      # A tag always publishes (the publish steps skip a version already on the
+      # registry). A nightly publishes only a commit no nightly carries yet.
+      # A launcher nobody has published is the one error that means "go on";
+      # any other (the registry is down) stops the run, so a commit is never
+      # published twice.
+      - name: Not published yet?
+        id: fresh
+        env:
+          CHANNEL: ${{ steps.version.outputs.channel }}
+          COMMIT: ${{ steps.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" = latest ]; then
+            echo "publish=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! versions="$(npm view @sysce/estrogen versions --json 2>&1)"; then
+            grep -q E404 <<<"$versions" || { echo "$versions"; exit 1; }
+            versions=""
+          fi
+          if grep -q "\.$COMMIT\"" <<<"$versions"; then
+            echo "::notice::$COMMIT is published already"
+            echo "publish=false" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      # ci.yml must have passed on this commit before a nightly goes out. It is
+      # waited for while it runs, up to 45 minutes; a query that fails counts
+      # as not finished yet. A cancelled run is fine only when main has moved
+      # on, since the newer commit gets its own nightly.
+      - name: ci passed on this commit
+        id: ci
+        if: steps.version.outputs.channel == 'nightly' && steps.fresh.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 90); do
+            run="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=20" \
+              --jq '[.workflow_runs[] | select(.event == "push")][0] | "\(.status) \(.conclusion) \(.id)"')" ||
+              run="unknown null null"
+            read -r status conclusion id <<<"$run"
+            if [ "$status" = completed ]; then
+              case "$conclusion" in
+                success)
+                  echo "publish=true" | tee -a "$GITHUB_OUTPUT"
+                  ;;
+                cancelled)
+                  head="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+                  if [ "$head" = "$SHA" ]; then
+                    echo "::error::ci on $SHA was cancelled (run $id) and main has not moved"
+                    exit 1
+                  fi
+                  echo "::notice::ci on $SHA was cancelled (run $id), overtaken by $head; nothing to publish"
+                  echo "publish=false" | tee -a "$GITHUB_OUTPUT"
+                  ;;
+                *)
+                  echo "::error::ci on $SHA: $conclusion (run $id)"
+                  exit 1
+                  ;;
+              esac
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::ci on $SHA did not finish in 45 minutes"
+          exit 1
+
   # Build one release binary per target on a native runner and hand it to the
   # publish job as an artifact.
   build:
     name: build ${{ matrix.target }}
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -72,8 +226,37 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # A nightly sets the workspace version to the nightly string, so the
+      # binary reports it. Cargo.lock follows on the build.
+      - name: Set the nightly version
+        if: needs.gate.outputs.channel == 'nightly'
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const text = fs.readFileSync("Cargo.toml", "utf8");
+            const next = text.replace(/^version = ".*"$/m, `version = "${process.env.VERSION}"`);
+            if (next === text) throw new Error("no workspace version line in Cargo.toml");
+            fs.writeFileSync("Cargo.toml", next);
+          '
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
+
+      # Each runner is native, so the binary runs here. It must report the
+      # version the packages are published as.
+      - name: Check the binary version
+        shell: bash
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          got="$("target/${{ matrix.target }}/release/estrogen${{ matrix.ext }}" --version | tr -d '\r')"
+          if [ "$got" != "estrogen $VERSION" ]; then
+            echo "::error::the binary reports '$got', expected 'estrogen $VERSION'"
+            exit 1
+          fi
 
       # Upload the binary under the npm package name it belongs to, so the
       # publish job can drop each one into the right bin/ without a lookup.
@@ -89,16 +272,20 @@ jobs:
           path: staged/estrogen${{ matrix.ext }}
           if-no-files-found: error
 
-  # Place each binary into its per-target package, set the version from the tag,
-  # then publish. Per-target packages go first, the launcher last, so the
-  # launcher's optionalDependencies resolve to versions that already exist.
+  # Place each binary into its per-target package and set the version, then
+  # publish under the gate's dist-tag. Per-target packages go first, the
+  # launcher last, so the launcher's optionalDependencies resolve to versions
+  # that already exist.
   publish:
     name: publish to npm
-    needs: build
+    needs: [gate, build]
     runs-on: ubuntu-24.04
     permissions:
       id-token: write # OIDC for trusted publishing
       contents: read
+    env:
+      VERSION: ${{ needs.gate.outputs.version }}
+      CHANNEL: ${{ needs.gate.outputs.channel }}
     steps:
       - uses: actions/checkout@v4.2.2
 
@@ -111,23 +298,6 @@ jobs:
       # upgrade the global npm. No token is set; publish authenticates by OIDC.
       - name: Upgrade npm
         run: npm install -g npm@11
-
-      - name: Read version from tag
-        id: version
-        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
-      # estrogen --version prints the Cargo workspace version, so a tag that
-      # does not match Cargo.toml would publish a binary that reports another
-      # version. Stop here instead.
-      - name: Check the tag matches Cargo.toml
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
-        run: |
-          cargo_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "$cargo_version" != "$VERSION" ]; then
-            echo "Tag v$VERSION does not match Cargo.toml version $cargo_version." >&2
-            exit 1
-          fi
 
       # The launcher ships dist/, which tsc builds from src/. Install its dev
       # dependencies (TypeScript and the plugin types), build it, and run the
@@ -151,8 +321,6 @@ jobs:
 
       - name: Place binaries and set versions
         shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
           # pkg dir -> binary name (estrogen.exe only on windows).
@@ -189,8 +357,6 @@ jobs:
       # already on the registry is skipped, so a rerun after a partial publish
       # picks up where the last run stopped.
       - name: Publish per-target packages
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
           for pkg in estrogen-linux-x64 estrogen-linux-arm64 estrogen-darwin-x64 estrogen-darwin-arm64 estrogen-win32-x64; do
@@ -198,16 +364,14 @@ jobs:
               echo "@sysce/${pkg}@${VERSION} is already published, skipping"
               continue
             fi
-            ( cd "npm/${pkg}" && npm publish --provenance --access public )
+            ( cd "npm/${pkg}" && npm publish --provenance --access public --tag "$CHANNEL" )
           done
 
       - name: Publish launcher
-        env:
-          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
           if npm view "@sysce/estrogen@${VERSION}" version >/dev/null 2>&1; then
             echo "@sysce/estrogen@${VERSION} is already published, skipping"
             exit 0
           fi
-          cd npm/estrogen && npm publish --provenance --access public
+          cd npm/estrogen && npm publish --provenance --access public --tag "$CHANNEL"

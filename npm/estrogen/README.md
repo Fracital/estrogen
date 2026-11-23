@@ -25,6 +25,14 @@ npm installs the one `@sysce/estrogen-<os>-<cpu>` package that matches your
 platform through optional dependencies. The supported targets are
 `linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, and `win32-x64`.
 
+A nightly build of `main` is published under the `nightly` dist-tag, versioned
+like `0.5.5-nightly.202611230617.g1a2b3c4` (UTC time and commit), once a day
+when `main` has a new commit that passed CI:
+
+```sh
+npm i -D @sysce/estrogen@nightly
+```
+
 ## CLI
 
 ```sh
