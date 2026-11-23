@@ -197,8 +197,8 @@ fn protect_inline_app(
 ) -> Result<String> {
     let closes = |code: &str| !is_svg && code.to_ascii_lowercase().contains("</script");
     if options.vm && options.inline_vm {
-        if let Some((code, _)) =
-            crate::vm::try_compile_chunk_reporting(js, options, None, is_module)?
+        if let Some(code) =
+            crate::vm::try_compile_chunk_reporting(js, options, None, is_module)?.code()
         {
             if !closes(&code) {
                 return Ok(code);

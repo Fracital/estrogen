@@ -29,7 +29,7 @@ use crate::pass::markup::collect_markup_edits;
 use crate::pass::names::collect_proxy_edits;
 use crate::pass::{FileContext, Pass};
 use crate::proxy::ProxyEngine;
-use crate::report::{FileReport, Report};
+use crate::report::{Fallback, FileReport, Protection, Report};
 use crate::vendor::{self, VendorFile};
 use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind, SkipReason};
 
@@ -253,7 +253,21 @@ impl Obfuscator {
                 })
                 .collect()
         });
-        results.into_iter().collect()
+        // A canary in one file does not hide one in another: when every
+        // failure is a canary, report them all so one run lists each leak.
+        let (ok, failed): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+        let mut errors: Vec<Error> = failed.into_iter().filter_map(Result::err).collect();
+        if errors.is_empty() {
+            return Ok(ok.into_iter().filter_map(Result::ok).collect());
+        }
+        if errors.len() > 1 && errors.iter().all(Error::is_canary) {
+            return Err(Error::Canaries(errors));
+        }
+        let first = errors
+            .iter()
+            .position(|e| !e.is_canary())
+            .unwrap_or_default();
+        Err(errors.swap_remove(first))
     }
 
     /// Vendor the configured `[[vendor]]` inputs into `dist`, then obfuscate the
@@ -359,7 +373,10 @@ impl Obfuscator {
                         // `module_globs` says `_astro/*.js`.
                         let inner =
                             self.obfuscate_file_in(&vf.dest, dist, None, Some(input.module))?;
-                        FileReport::vendored(&vf.dest, kind, inner.is_protected())
+                        let mut fr = FileReport::vendored(&vf.dest, kind, inner.is_protected());
+                        fr.protection = inner.protection;
+                        fr.stringified = inner.stringified;
+                        fr
                     }
                     crate::options::VendorMode::Obfuscate => {
                         FileReport::vendored(&vf.dest, kind, false)
@@ -549,6 +566,8 @@ impl Obfuscator {
         let mut vm_replaced = false;
         // The functions a VM chunk turns into strings, for the CLI warning.
         let mut stringified = Vec::new();
+        // How the file is protected if a pass changes it, for the report.
+        let mut protection = Protection::Markup;
         let mut edits = match kind {
             FileKind::Js => {
                 let relative = path.strip_prefix(root).unwrap_or(path);
@@ -566,23 +585,41 @@ impl Obfuscator {
                     None
                 };
                 if let Some(edits) = proxy_edits.filter(|edits| !edits.is_empty()) {
+                    protection = Protection::Proxy;
                     edits
                 } else if self.no_vm_matcher.is_match(relative) {
+                    protection = Protection::Literals(Fallback::NoVmGlob);
                     LiteralsPass.collect_edits(&ctx)?
-                } else if let Some((replacement, found)) = self.try_vm(
-                    &source,
-                    shared
-                        .and_then(|f| shared_runtime_specifier(path, root, f))
-                        .as_deref(),
-                    module.unwrap_or_else(|| self.module_matcher.is_match(relative)),
-                )? {
-                    vm_replaced = true;
-                    stringified = found;
-                    let mut set = EditSet::new();
-                    set.push(Edit::replace(0, source.len(), replacement));
-                    set
                 } else {
-                    LiteralsPass.collect_edits(&ctx)?
+                    match self.try_vm(
+                        &source,
+                        shared
+                            .and_then(|f| shared_runtime_specifier(path, root, f))
+                            .as_deref(),
+                        module.unwrap_or_else(|| self.module_matcher.is_match(relative)),
+                    )? {
+                        Some(crate::vm::VmOutcome::Compiled {
+                            code,
+                            stringified: found,
+                            shape,
+                        }) => {
+                            vm_replaced = true;
+                            stringified = found;
+                            protection = Protection::Vm(shape);
+                            let mut set = EditSet::new();
+                            set.push(Edit::replace(0, source.len(), code));
+                            set
+                        }
+                        outcome => {
+                            protection = Protection::Literals(match outcome {
+                                Some(crate::vm::VmOutcome::Declined(reason)) => {
+                                    Fallback::Declined(reason)
+                                }
+                                _ => Fallback::VmOff,
+                            });
+                            LiteralsPass.collect_edits(&ctx)?
+                        }
+                    }
                 }
             }
             FileKind::Html | FileKind::Svg => collect_markup_edits(&ctx, &self.proxy)?,
@@ -625,7 +662,7 @@ impl Obfuscator {
                 if !self.options.check {
                     self.write_out(path, &source, &opt)?;
                 }
-                return Ok(FileReport::obfuscated(path, kind));
+                return Ok(FileReport::obfuscated(path, kind).with_protection(Protection::Minified));
             }
             // Fail closed here too: a file no pass touched still ships, so no
             // canary may be in it.
@@ -677,7 +714,7 @@ impl Obfuscator {
                 self.write_sourcemap(path, root, &source, &edits)?;
             }
         }
-        let mut report = FileReport::obfuscated(path, kind);
+        let mut report = FileReport::obfuscated(path, kind).with_protection(protection);
         report.stringified = stringified;
         Ok(report)
     }
@@ -761,7 +798,7 @@ impl Obfuscator {
             if !self.options.check {
                 self.write_out(path, &source, &minified)?;
             }
-            Ok(FileReport::obfuscated(path, kind))
+            Ok(FileReport::obfuscated(path, kind).with_protection(Protection::Minified))
         } else {
             Ok(FileReport::skipped(path, kind, SkipReason::Policy))
         }
@@ -769,20 +806,21 @@ impl Obfuscator {
 
     /// Try to compile an app chunk to the bytecode VM, the default transform for
     /// a non-vendor JS chunk. Returns the whole-chunk replacement on success, or
-    /// `None` when the VM is off or the chunk uses a construct outside the VM's
-    /// subset, in which case the caller falls back to the literal-pool and name
-    /// passes. With the replacement come the functions the chunk turns into
-    /// strings. See [`crate::vm`].
+    /// `None` when the VM is off, or the decline reason when the chunk uses a
+    /// construct outside the VM's subset, in which case the caller falls back to
+    /// the literal-pool and name passes. With the replacement come the functions
+    /// the chunk turns into strings and its shape. See [`crate::vm`].
     fn try_vm(
         &self,
         source: &str,
         shared: Option<&str>,
         known_module: bool,
-    ) -> Result<Option<(String, Vec<crate::vm::StringifiedFunction>)>> {
+    ) -> Result<Option<crate::vm::VmOutcome>> {
         if !self.options.vm {
             return Ok(None);
         }
         crate::vm::try_compile_chunk_reporting(source, &self.options, shared, known_module)
+            .map(Some)
     }
 
     /// Reprint an edited JS chunk as a single line, or `None` to keep the
@@ -1168,6 +1206,79 @@ mod tests {
         let err = obf.obfuscate_dir(&dir).unwrap_err();
         assert!(matches!(err, Error::Canary { .. }), "{err}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_file_holding_a_canary_is_reported() {
+        let dir = tmp_dir();
+        fs::write(dir.join("a.txt"), "Fracital").unwrap();
+        fs::write(dir.join("b.txt"), "RnJhY2l0YWw=").unwrap();
+        fs::write(dir.join("c.js"), "console.log('Fracital');").unwrap();
+        let obf = Obfuscator::new(Options {
+            canaries: vec![crate::options::Canary {
+                value: "Fracital".to_string(),
+                reason: String::new(),
+            }],
+            ..Options::default()
+        })
+        .unwrap();
+        let err = obf.obfuscate_dir(&dir).unwrap_err();
+        let Error::Canaries(all) = &err else {
+            panic!("expected every leak, got {err}");
+        };
+        // The JS chunk is protected, so only the two text files leak.
+        assert_eq!(all.len(), 2, "{err}");
+        assert!(err.is_canary());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_report_says_how_each_chunk_was_protected() {
+        use crate::report::{Fallback, Protection};
+        let dir = tmp_dir();
+        fs::write(dir.join("vm.js"), "export const a = 'hello world';\n").unwrap();
+        fs::write(
+            dir.join("dec.js"),
+            "@d class A {}\nfunction d(c) { return c; }\nconsole.log('x', A);\n",
+        )
+        .unwrap();
+        fs::write(dir.join("skip.js"), "console.log('kept off the VM');\n").unwrap();
+        let obf = Obfuscator::new(Options {
+            no_vm_globs: vec!["skip.js".to_string()],
+            ..Options::default()
+        })
+        .unwrap();
+        let report = obf.obfuscate_dir(&dir).unwrap();
+        let of = |name: &str| {
+            report
+                .files
+                .iter()
+                .find(|f| f.path.ends_with(name))
+                .and_then(|f| f.protection.clone())
+                .unwrap()
+        };
+        assert!(of("vm.js").is_vm());
+        assert_eq!(
+            of("dec.js"),
+            Protection::Literals(Fallback::Declined("decorated class".to_string()))
+        );
+        assert_eq!(of("skip.js"), Protection::Literals(Fallback::NoVmGlob));
+        assert_eq!(report.not_vm().len(), 2);
+
+        let off = Obfuscator::new(Options {
+            vm: false,
+            ..Options::default()
+        })
+        .unwrap();
+        let dir2 = tmp_dir();
+        fs::write(dir2.join("a.js"), "console.log('hello world');\n").unwrap();
+        let report = off.obfuscate_dir(&dir2).unwrap();
+        assert_eq!(
+            report.files[0].protection,
+            Some(Protection::Literals(Fallback::VmOff))
+        );
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&dir2).ok();
     }
 
     #[test]

@@ -154,8 +154,17 @@ function run(
 			);
 		});
 
-		child.on('close', (code, signal) => {
+		child.on('close', async (code, signal) => {
 			const exitCode = code ?? -1;
+			const run =
+				options.report === undefined
+					? undefined
+					: await readFile(
+							resolvePath(options.cwd ?? process.cwd(), options.report),
+							'utf8',
+						)
+							.then((text) => JSON.parse(text) as unknown)
+							.catch(() => undefined);
 			// A plugin never prints stderr, so pass the warning through here.
 			const warning = functionSourceWarning(stderr);
 			if (warning !== undefined) process.stderr.write(warning);
@@ -170,6 +179,7 @@ function run(
 				durationMs: Date.now() - started,
 				details: parseDetails(stdout),
 				warning,
+				run,
 			};
 			if (report.ok) {
 				resolve(report);

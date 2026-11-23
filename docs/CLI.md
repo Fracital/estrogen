@@ -113,6 +113,24 @@ unprotected and fails the check. An HTML or SVG file with no script, cloaked
 text, proxy name or canary, and an empty stylesheet, are skipped as `nothing to
 hide` and pass, so a second `--check` over estrogen's own output passes.
 
+`--report <file>`
+: Write a JSON report of the run to `<file>`. Any report already at that path is
+removed first, so a run that stops before it writes one leaves none. A finished
+run lists every file; a run a canary or an error stopped lists the error. See
+[JSON report](#json-report).
+
+`--require-vm`
+: Exit 4 when any JS chunk is protected by something other than the bytecode VM:
+a literal-pool fallback (the VM declined it, it matched `--no-vm-glob`, or the
+VM is off) or a proxy rename. Each such file is listed on stderr with the
+reason, such as `dist/a.js  (literals: decorated class)`. The config equivalent
+is `[options] require_vm = true`.
+
+`--max-function-source <n>`
+: Exit 5 when the VM chunks turn more than `n` functions into strings, the ones
+the function source warning lists. `--max-function-source 0` fails on any. The
+config equivalent is `[options] max_function_source = <n>`.
+
 `--vendor-file <file>`
 : Add vendor inputs from a JSON file: an array of objects with the fields of a
 `[[vendor]]` table. Repeatable; each file's inputs come after the config's.
@@ -286,7 +304,9 @@ re-wrapped. A failed pass is reported and the watch keeps running.
 
 `-v`, `--verbose`
 : Print per-file detail: which files were processed, which were skipped, and
-why.
+why. An obfuscated file ends with how it was protected, such as `(vm)`,
+`(vm-classic)` or `(literals: decorated class)`; the
+[JSON report](#json-report) lists the names.
 
 `-V`, `--version`
 : Print the version and exit.
@@ -300,13 +320,113 @@ why.
 : Every directory was processed and every processed file passed the canary
 check.
 
-nonzero
-: Something failed. estrogen prints the file and the reason to stderr. A directory
-argument that does not exist, a parse error, a store name outside the
-allow-list, a canary literal that survived, or an I/O error all exit nonzero.
+`1`
+: Something failed. estrogen prints the file and the reason to stderr. A
+directory argument that does not exist, a parse error, a store name outside the
+allow-list, bad arguments and an I/O error all exit 1.
 
-estrogen does not promise a specific nonzero value. Treat any nonzero exit as
-failure; do not branch on a specific number.
+`2`
+: `--check` found an eligible file no pass would change.
+
+`3`
+: A canary survived in the output, plain or encoded, or a file could not be
+scanned for one. Every leaking file is listed.
+
+`4`
+: `--require-vm` found a JS chunk that is not a VM chunk.
+
+`5`
+: `--max-function-source` was exceeded.
+
+When more than one gate fails, the exit code is the lowest of them, and the
+JSON report lists them all. A canary or an error stops the run before the gates
+are checked. Any other nonzero exit is a failure too.
+
+## JSON report
+
+`--report <file>` writes one JSON object:
+
+```json
+{
+	"version": 1,
+	"estrogen": "0.5.6",
+	"ok": false,
+	"roots": ["dist"],
+	"summary": {
+		"total": 3,
+		"obfuscated": 3,
+		"vendored": 0,
+		"unchanged": 0,
+		"skipped": 0,
+		"vm": 1,
+		"notVm": 1,
+		"stringified": 1
+	},
+	"files": [
+		{
+			"path": "dist/a.js",
+			"kind": "js",
+			"status": "obfuscated",
+			"protection": "vm",
+			"fallback": null,
+			"skip": null,
+			"stringified": [
+				{
+					"name": "hi",
+					"line": 1,
+					"column": 8,
+					"via": "hi.toString()",
+					"kept": true
+				}
+			]
+		},
+		{
+			"path": "dist/b.js",
+			"kind": "js",
+			"status": "obfuscated",
+			"protection": "literals",
+			"fallback": "decorated class",
+			"skip": null,
+			"stringified": []
+		}
+	],
+	"error": null,
+	"gates": [
+		{
+			"gate": "require-vm",
+			"exit": 4,
+			"message": "--require-vm: 1 JS file(s) are not VM chunks",
+			"paths": ["dist/b.js"]
+		}
+	]
+}
+```
+
+`version` goes up when a field changes meaning or is removed; a new field does
+not change it.
+
+`status` is `obfuscated`, `unchanged` (eligible, no pass changed it),
+`vendored` (obfuscated on the way in), `verbatim` (vendored as is) or
+`skipped`, with `skip` set to `source map`, `not a processed type`,
+`already obfuscated` or `nothing to hide`.
+
+`protection` says how an obfuscated or vendored file was protected:
+
+- `vm`: a bytecode VM chunk with its own runtime.
+- `vm-shared`: a VM chunk that imports the shared runtime (`--shared-runtime`).
+- `vm-classic`: a VM chunk for a classic script, with its globals declared
+  natively around the VM call.
+- `literals`: the literal pool and name passes. `fallback` says why the VM did
+  not run: `vm off`, `no_vm_globs`, or the reason the VM declined the chunk.
+- `proxy`: the proxy name rename of a `[proxy]` vendor file.
+- `markup`: the HTML or SVG pass.
+- `minified`: a stylesheet or image SVG that was only minified.
+
+When a canary or an error stops the run, `summary` and `roots` are `null`,
+`files` is empty, and `error` has `kind` (`canary` or `error`), `message`, and
+`canaries`, one entry per leak with `path`, `canary` and `form` (`plain`,
+`percent-encoded`, `base64`, `base64url`, and each of those `in gzip`). `gates` lists each gate
+a finished run failed, with its exit code and files.
 
 ## Fail closed
 

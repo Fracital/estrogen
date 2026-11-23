@@ -185,6 +185,28 @@ export interface Options {
 	 */
 	marker?: string;
 
+	/**
+	 * Write a JSON report of the run to this file (`--report <file>`), relative
+	 * to {@link Options.cwd}: each file's status and protection (`vm`,
+	 * `vm-classic`, `vm-shared`, `literals`, `proxy`, `markup`, `minified`), the
+	 * reason the VM declined a chunk, every canary leak, and each failed gate.
+	 * {@link obfuscate} reads it back into {@link Report.run}, on success and on
+	 * failure.
+	 */
+	report?: string;
+
+	/**
+	 * Fail the run (exit 4) when any JS chunk is protected by something other
+	 * than the VM (`--require-vm`).
+	 */
+	requireVm?: boolean;
+
+	/**
+	 * Fail the run (exit 5) when VM chunks turn more than this many functions
+	 * into strings (`--max-function-source <n>`).
+	 */
+	maxFunctionSource?: number;
+
 	/** Inject a selected frontend in a closed shadow overlay after obfuscation. Off by default. */
 	injector?: LiveInjectorOptions;
 
@@ -299,6 +321,10 @@ export function buildArgs(options: Options): string[] {
 	if (options.minifyCss === false) args.push('--no-minify-css');
 	if (options.inlineVm) args.push('--inline-vm');
 	if (options.marker !== undefined) args.push('--marker', options.marker);
+	if (options.report !== undefined) args.push('--report', options.report);
+	if (options.requireVm) args.push('--require-vm');
+	if (options.maxFunctionSource !== undefined)
+		args.push('--max-function-source', String(options.maxFunctionSource));
 	if (options.moduleGlobs)
 		for (const pattern of options.moduleGlobs)
 			args.push('--module-glob', pattern);

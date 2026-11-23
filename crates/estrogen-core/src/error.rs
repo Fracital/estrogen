@@ -125,9 +125,35 @@ pub enum Error {
         /// What went wrong, naming the file where the caller has it.
         message: String,
     },
+
+    /// Canaries survived in more than one file. Each entry is a
+    /// [`Error::Canary`], [`Error::CanaryEncoded`] or [`Error::CanaryScan`],
+    /// in walk order, so one run lists every leaking file.
+    #[error("{} files still hold a canary:\n{}", .0.len(), list_errors(.0))]
+    Canaries(Vec<Error>),
+}
+
+fn list_errors(errors: &[Error]) -> String {
+    errors
+        .iter()
+        .map(|e| format!("  {e}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Error {
+    /// Whether this is a canary failure: a plain or encoded canary in the
+    /// output, a file that could not be scanned, or several of those.
+    pub fn is_canary(&self) -> bool {
+        matches!(
+            self,
+            Error::Canary { .. }
+                | Error::CanaryEncoded { .. }
+                | Error::CanaryScan { .. }
+                | Error::Canaries(_)
+        )
+    }
+
     /// Build an [`Error::Io`] from a path and a std::io error.
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Error::Io {

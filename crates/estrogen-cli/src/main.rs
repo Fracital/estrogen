@@ -16,8 +16,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
-use estrogen_core::report::skip_reason_label;
-use estrogen_core::report::FileStatus;
+use estrogen_core::report::{run_json, skip_reason_label, FileStatus, GateFailure, Protection};
 use estrogen_core::{Obfuscator, Report};
 
 use cli::Cli;
@@ -29,29 +28,69 @@ const EXIT_OK: u8 = 0;
 const EXIT_FAILURE: u8 = 1;
 /// Exit code for `--check` when something is unprotected.
 const EXIT_UNPROTECTED: u8 = 2;
+/// Exit code for a canary found in the output, plain or encoded.
+const EXIT_CANARY: u8 = 3;
+/// Exit code for `--require-vm` when a JS chunk is not a VM chunk.
+const EXIT_NOT_VM: u8 = 4;
+/// Exit code for `--max-function-source` when VM chunks stringify too many
+/// functions.
+const EXIT_FUNCTION_SOURCE: u8 = 5;
+
+/// A run that stopped, with its exit code and message.
+struct Failed {
+    code: u8,
+    message: String,
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Failed {
+            code: EXIT_FAILURE,
+            message,
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(&cli) {
         Ok(code) => ExitCode::from(code),
-        Err(message) => {
+        Err(Failed { code, message }) => {
             eprintln!("estrogen: {message}");
-            ExitCode::from(EXIT_FAILURE)
+            ExitCode::from(code)
         }
     }
 }
 
 /// Load options, run the obfuscator over every directory, print the report, and
 /// return the exit code. Errors come back as a message for `main` to print.
-fn run(cli: &Cli) -> Result<u8, String> {
+fn run(cli: &Cli) -> Result<u8, Failed> {
     let common = cli.common();
     let dirs = cli.dirs();
     if dirs.is_empty() {
-        return Err("no directory given; pass one or more built directories".to_string());
+        return Err("no directory given; pass one or more built directories"
+            .to_string()
+            .into());
     }
 
+    // A report from an earlier run must not read as this one's if this run
+    // stops before it writes one (a config error, say).
+    let report_path = common.report.clone();
+    if let Some(path) = &report_path {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(
+                    format!("could not remove the old report {}: {e}", path.display()).into(),
+                )
+            }
+        }
+    }
     let options = cli.build_options().map_err(|e| e.to_string())?;
     let check = options.check;
+    let require_vm = options.require_vm;
+    let max_function_source = options.max_function_source;
     let warn_function_source = options.function_source_warning;
     let quiet = common.quiet;
     let verbose = common.verbose;
@@ -64,7 +103,7 @@ fn run(cli: &Cli) -> Result<u8, String> {
     if common.watch {
         let paths = watch::watch_paths(&obf, &dirs, is_build);
         if paths.is_empty() {
-            return Err("no existing directory to watch".to_string());
+            return Err("no existing directory to watch".to_string().into());
         }
         if !quiet {
             println!(
@@ -97,14 +136,30 @@ fn run(cli: &Cli) -> Result<u8, String> {
 
     // `build` vendors the configured inputs into each dist, then obfuscates; the
     // default run only obfuscates what is already there.
-    let report = if is_build {
+    let result = if is_build {
         let mut combined = Report::new(dirs.clone());
-        for dir in &dirs {
-            combined.absorb(obf.build(dir).map_err(|e| e.to_string())?);
-        }
-        combined
+        dirs.iter()
+            .try_for_each(|dir| obf.build(dir).map(|r| combined.absorb(r)))
+            .map(|()| combined)
     } else {
-        obf.obfuscate_dirs(&dirs).map_err(|e| e.to_string())?
+        obf.obfuscate_dirs(&dirs)
+    };
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            if let Some(path) = &report_path {
+                write_json(path, &run_json(None, Some(&error), &[]))?;
+            }
+            let code = if error.is_canary() {
+                EXIT_CANARY
+            } else {
+                EXIT_FAILURE
+            };
+            return Err(Failed {
+                code,
+                message: error.to_string(),
+            });
+        }
     };
 
     if !quiet {
@@ -115,17 +170,102 @@ fn run(cli: &Cli) -> Result<u8, String> {
         warning::print(&report);
     }
 
-    if check && report.has_unprotected() {
-        if !quiet {
-            eprintln!(
-                "estrogen: {} eligible file(s) are unprotected",
-                report.unprotected().len()
-            );
-        }
-        return Ok(EXIT_UNPROTECTED);
+    let gates = gates(&report, check, require_vm, max_function_source);
+    if let Some(path) = &report_path {
+        write_json(path, &run_json(Some(&report), None, &gates))?;
     }
+    for gate in &gates {
+        // The --check line has always followed --quiet; the opt-in gates are
+        // errors and always print.
+        if gate.gate == "unprotected" && quiet {
+            continue;
+        }
+        eprintln!("estrogen: {}", gate.message);
+        if gate.gate != "unprotected" {
+            for path in &gate.paths {
+                let why = report
+                    .files
+                    .iter()
+                    .find(|f| &f.path == path)
+                    .and_then(|f| f.protection.as_ref())
+                    .map(protection_note)
+                    .unwrap_or_default();
+                eprintln!("  {}{why}", display_path(path));
+            }
+        }
+    }
+    Ok(gates.first().map_or(EXIT_OK, |g| g.exit))
+}
 
-    Ok(EXIT_OK)
+/// The gates a finished run fails, in exit code order: `--check` with an
+/// unprotected file, `--require-vm` with a non-VM chunk, and
+/// `--max-function-source` over its cap.
+fn gates(
+    report: &Report,
+    check: bool,
+    require_vm: bool,
+    max_function_source: Option<usize>,
+) -> Vec<GateFailure> {
+    let mut out = Vec::new();
+    if check && report.has_unprotected() {
+        let paths: Vec<_> = report
+            .unprotected()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        out.push(GateFailure {
+            gate: "unprotected",
+            exit: EXIT_UNPROTECTED,
+            message: format!("{} eligible file(s) are unprotected", paths.len()),
+            paths,
+        });
+    }
+    if require_vm {
+        let paths: Vec<_> = report.not_vm().iter().map(|f| f.path.clone()).collect();
+        if !paths.is_empty() {
+            out.push(GateFailure {
+                gate: "require-vm",
+                exit: EXIT_NOT_VM,
+                message: format!("--require-vm: {} JS file(s) are not VM chunks", paths.len()),
+                paths,
+            });
+        }
+    }
+    if let Some(max) = max_function_source {
+        let count = report.stringified();
+        if count > max {
+            let paths = report
+                .files
+                .iter()
+                .filter(|f| !f.stringified.is_empty())
+                .map(|f| f.path.clone())
+                .collect();
+            out.push(GateFailure {
+                gate: "max-function-source",
+                exit: EXIT_FUNCTION_SOURCE,
+                message: format!(
+                    "--max-function-source {max}: VM chunks turn {count} function(s) into strings"
+                ),
+                paths,
+            });
+        }
+    }
+    out
+}
+
+/// Write the JSON run report.
+fn write_json(path: &Path, json: &impl std::fmt::Display) -> Result<(), Failed> {
+    std::fs::write(path, format!("{json}\n"))
+        .map_err(|e| format!("could not write the report to {}: {e}", path.display()).into())
+}
+
+/// The protection of a file for a report line: `  (vm)`, or
+/// `  (literals: <why the VM did not run>)`.
+fn protection_note(protection: &Protection) -> String {
+    match protection {
+        Protection::Literals(why) => format!("  (literals: {})", why.reason()),
+        other => format!("  ({})", other.label()),
+    }
 }
 
 /// Print the run summary, and per-file lines when `verbose` is set.
@@ -135,7 +275,8 @@ fn print_report(report: &Report, verbose: bool) {
             let path = display_path(&file.path);
             match &file.status {
                 FileStatus::Obfuscated => {
-                    println!("  obfuscated  {path}");
+                    let note = file.protection.as_ref().map(protection_note);
+                    println!("  obfuscated  {path}{}", note.unwrap_or_default());
                 }
                 FileStatus::Unchanged => {
                     println!("  unchanged   {path}");

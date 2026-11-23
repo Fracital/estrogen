@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use crate::vm::StringifiedFunction;
+use crate::vm::{ChunkShape, StringifiedFunction};
 use crate::walk::{FileKind, SkipReason};
 
 /// What estrogen did with one file.
@@ -32,6 +32,64 @@ pub enum FileStatus {
     Skipped(SkipReason),
 }
 
+/// How an obfuscated file was protected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Protection {
+    /// Compiled to the bytecode VM.
+    Vm(ChunkShape),
+    /// Literal pool and name passes, with why the VM did not run.
+    Literals(Fallback),
+    /// The proxy name rename of a `[proxy]` vendor file.
+    Proxy,
+    /// The HTML or SVG markup pass: inline scripts, text and proxy names.
+    Markup,
+    /// Minified only (a stylesheet or an image SVG). Size, not protection.
+    Minified,
+}
+
+/// Why a JS chunk took the literal pool instead of the VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fallback {
+    /// The VM is off for the run (`vm = false` or `--no-vm`).
+    VmOff,
+    /// A `no_vm_globs` pattern matched the file.
+    NoVmGlob,
+    /// The VM declined the chunk, with the reason the compiler gave.
+    Declined(String),
+}
+
+impl Protection {
+    /// A short stable name for the report: `vm`, `vm-classic`, `vm-shared`,
+    /// `literals`, `proxy`, `markup` or `minified`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Protection::Vm(shape) if shape.classic_shell => "vm-classic",
+            Protection::Vm(shape) if shape.shared_runtime => "vm-shared",
+            Protection::Vm(_) => "vm",
+            Protection::Literals(_) => "literals",
+            Protection::Proxy => "proxy",
+            Protection::Markup => "markup",
+            Protection::Minified => "minified",
+        }
+    }
+
+    /// Whether this is a VM chunk.
+    pub fn is_vm(&self) -> bool {
+        matches!(self, Protection::Vm(_))
+    }
+}
+
+impl Fallback {
+    /// The reason as report text.
+    pub fn reason(&self) -> &str {
+        match self {
+            Fallback::VmOff => "vm off",
+            Fallback::NoVmGlob => "no_vm_globs",
+            Fallback::Declined(reason) => reason,
+        }
+    }
+}
+
 /// The outcome for one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileReport {
@@ -45,6 +103,9 @@ pub struct FileReport {
     /// as their `toString` text, or, with `function_source` off, they read as
     /// `[native code]`. Empty for any other file.
     pub stringified: Vec<StringifiedFunction>,
+    /// How it was protected, for an obfuscated file or a vendored file that
+    /// was obfuscated on the way in. `None` otherwise.
+    pub protection: Option<Protection>,
 }
 
 impl FileReport {
@@ -55,7 +116,14 @@ impl FileReport {
             kind,
             status: FileStatus::Obfuscated,
             stringified: Vec::new(),
+            protection: None,
         }
+    }
+
+    /// Record how the file was protected.
+    pub fn with_protection(mut self, protection: Protection) -> Self {
+        self.protection = Some(protection);
+        self
     }
 
     /// A report for an eligible file that parsed but was not changed.
@@ -65,6 +133,7 @@ impl FileReport {
             kind,
             status: FileStatus::Unchanged,
             stringified: Vec::new(),
+            protection: None,
         }
     }
 
@@ -75,6 +144,7 @@ impl FileReport {
             kind,
             status: FileStatus::Skipped(reason),
             stringified: Vec::new(),
+            protection: None,
         }
     }
 
@@ -87,6 +157,7 @@ impl FileReport {
             kind,
             status: FileStatus::Vendored { obfuscated },
             stringified: Vec::new(),
+            protection: None,
         }
     }
 
@@ -190,9 +261,165 @@ impl Report {
         self.files.iter().any(|f| f.is_unprotected())
     }
 
+    /// The JS files that were protected but not by the VM: a literal-pool
+    /// fallback or a proxy rename. `--require-vm` fails on these.
+    pub fn not_vm(&self) -> Vec<&FileReport> {
+        self.files
+            .iter()
+            .filter(|f| f.kind == FileKind::Js && f.is_protected())
+            .filter(|f| !f.protection.as_ref().is_some_and(Protection::is_vm))
+            .collect()
+    }
+
+    /// How many functions VM chunks turn into strings, across the run.
+    pub fn stringified(&self) -> usize {
+        self.files.iter().map(|f| f.stringified.len()).sum()
+    }
+
     /// The files that were obfuscated, in walk order.
     pub fn protected_files(&self) -> impl Iterator<Item = &FileReport> {
         self.files.iter().filter(|f| f.is_protected())
+    }
+}
+
+/// A gate that failed a run that otherwise completed, for the JSON report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateFailure {
+    /// The gate: `unprotected`, `require-vm` or `max-function-source`.
+    pub gate: &'static str,
+    /// The exit code the CLI uses for it.
+    pub exit: u8,
+    /// One line on what failed.
+    pub message: String,
+    /// The files that failed it, if it is about files.
+    pub paths: Vec<PathBuf>,
+}
+
+/// The version of the JSON run report's shape. It goes up when a field
+/// changes meaning or goes away; new fields do not change it.
+pub const REPORT_JSON_VERSION: u32 = 1;
+
+/// The JSON run report `--report` writes. `report` is `None` when an error
+/// stopped the run before it finished; `error` is that error. `gates` lists
+/// each gate a finished run failed.
+pub fn run_json(
+    report: Option<&Report>,
+    error: Option<&crate::Error>,
+    gates: &[GateFailure],
+) -> serde_json::Value {
+    use serde_json::{json, Value};
+    let path = |p: &std::path::Path| p.to_string_lossy().replace('\\', "/");
+    let files: Vec<Value> = report
+        .map(|r| r.files.iter().map(|f| file_json(f, &path)).collect())
+        .unwrap_or_default();
+    let summary = report.map(|r| {
+        json!({
+            "total": r.total(),
+            "obfuscated": r.obfuscated(),
+            "vendored": r.vendored(),
+            "unchanged": r.unchanged(),
+            "skipped": r.skipped(),
+            "vm": r.files.iter().filter(|f| f.protection.as_ref().is_some_and(Protection::is_vm)).count(),
+            "notVm": r.not_vm().len(),
+            "stringified": r.stringified(),
+        })
+    });
+    let error = error.map(|e| {
+        let mut leaks = Vec::new();
+        collect_leaks(e, &path, &mut leaks);
+        json!({
+            "kind": if e.is_canary() { "canary" } else { "error" },
+            "message": e.to_string(),
+            "canaries": leaks,
+        })
+    });
+    let gates: Vec<Value> = gates
+        .iter()
+        .map(|g| {
+            json!({
+                "gate": g.gate,
+                "exit": g.exit,
+                "message": g.message,
+                "paths": g.paths.iter().map(|p| path(p)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "version": REPORT_JSON_VERSION,
+        "estrogen": env!("CARGO_PKG_VERSION"),
+        "ok": error.is_none() && gates.is_empty(),
+        "roots": report.map(|r| r.roots.iter().map(|p| path(p)).collect::<Vec<_>>()),
+        "summary": summary,
+        "files": files,
+        "error": error,
+        "gates": gates,
+    })
+}
+
+fn file_json(f: &FileReport, path: &dyn Fn(&std::path::Path) -> String) -> serde_json::Value {
+    use serde_json::json;
+    let kind = match f.kind {
+        FileKind::Js => "js",
+        FileKind::Html => "html",
+        FileKind::Svg => "svg",
+        FileKind::Wasm => "wasm",
+        FileKind::Other => "other",
+    };
+    let (status, skip) = match &f.status {
+        FileStatus::Obfuscated => ("obfuscated", None),
+        FileStatus::Unchanged => ("unchanged", None),
+        FileStatus::Vendored { obfuscated: true } => ("vendored", None),
+        FileStatus::Vendored { obfuscated: false } => ("verbatim", None),
+        FileStatus::Skipped(reason) => ("skipped", Some(skip_reason_label(*reason))),
+    };
+    let fallback = match &f.protection {
+        Some(Protection::Literals(why)) => Some(why.reason()),
+        _ => None,
+    };
+    let stringified: Vec<_> = f
+        .stringified
+        .iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "line": s.line,
+                "column": s.column,
+                "via": s.via,
+                "kept": s.kept,
+            })
+        })
+        .collect();
+    json!({
+        "path": path(&f.path),
+        "kind": kind,
+        "status": status,
+        "protection": f.protection.as_ref().map(Protection::label),
+        "fallback": fallback,
+        "skip": skip,
+        "stringified": stringified,
+    })
+}
+
+fn collect_leaks(
+    e: &crate::Error,
+    path: &dyn Fn(&std::path::Path) -> String,
+    out: &mut Vec<serde_json::Value>,
+) {
+    use serde_json::json;
+    match e {
+        crate::Error::Canary { path: p, literal } => {
+            out.push(json!({ "path": path(p), "canary": literal, "form": "plain" }));
+        }
+        crate::Error::CanaryEncoded {
+            path: p,
+            literal,
+            form,
+        } => out.push(json!({ "path": path(p), "canary": literal, "form": form })),
+        crate::Error::CanaryScan { path: p, message } => {
+            out.push(json!({ "path": path(p), "canary": null, "form": null, "message": message }));
+        }
+        crate::Error::Canaries(all) => all.iter().for_each(|e| collect_leaks(e, path, out)),
+        _ => {}
     }
 }
 
@@ -253,6 +480,56 @@ mod tests {
             FileReport::skipped("d.js.map", FileKind::Other, SkipReason::SourceMap),
         ]);
         assert!(!r.has_unprotected());
+    }
+
+    #[test]
+    fn the_json_report_names_each_file_and_its_protection() {
+        use crate::vm::ChunkShape;
+        let r = report_with(vec![
+            FileReport::obfuscated("a.js", FileKind::Js).with_protection(Protection::Vm(
+                ChunkShape {
+                    classic_shell: true,
+                    shared_runtime: false,
+                },
+            )),
+            FileReport::obfuscated("b.js", FileKind::Js).with_protection(Protection::Literals(
+                Fallback::Declined("decorated class".to_string()),
+            )),
+            FileReport::skipped("c.css", FileKind::Other, SkipReason::NothingToHide),
+        ]);
+        let json = run_json(Some(&r), None, &[]);
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["summary"]["vm"], 1);
+        assert_eq!(json["summary"]["notVm"], 1);
+        assert_eq!(json["files"][0]["protection"], "vm-classic");
+        assert_eq!(json["files"][1]["protection"], "literals");
+        assert_eq!(json["files"][1]["fallback"], "decorated class");
+        assert_eq!(json["files"][2]["status"], "skipped");
+        assert_eq!(json["files"][2]["skip"], "nothing to hide");
+        assert_eq!(r.not_vm().len(), 1);
+        assert_eq!(r.not_vm()[0].path, PathBuf::from("b.js"));
+    }
+
+    #[test]
+    fn the_json_report_lists_every_canary_leak() {
+        let err = crate::Error::Canaries(vec![
+            crate::Error::Canary {
+                path: PathBuf::from("dist/a.js"),
+                literal: "secret".to_string(),
+            },
+            crate::Error::CanaryEncoded {
+                path: PathBuf::from("dist/b.html"),
+                literal: "secret".to_string(),
+                form: "base64".to_string(),
+            },
+        ]);
+        let json = run_json(None, Some(&err), &[]);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["kind"], "canary");
+        assert_eq!(json["error"]["canaries"][0]["path"], "dist/a.js");
+        assert_eq!(json["error"]["canaries"][0]["form"], "plain");
+        assert_eq!(json["error"]["canaries"][1]["form"], "base64");
+        assert!(json["files"].as_array().unwrap().is_empty());
     }
 
     #[test]

@@ -193,6 +193,19 @@ pub struct Common {
     #[arg(long = "marker", value_name = "TEXT")]
     pub marker: Option<String>,
 
+    /// Write a JSON report of the run to this file: each file's status and
+    /// protection, the VM fallback reasons, and the error that stopped the run
+    #[arg(long = "report", value_name = "FILE")]
+    pub report: Option<PathBuf>,
+
+    /// Exit 4 when any JS chunk is protected by something other than the VM
+    #[arg(long = "require-vm")]
+    pub require_vm: bool,
+
+    /// Exit 5 when VM chunks turn more than N functions into strings
+    #[arg(long = "max-function-source", value_name = "N")]
+    pub max_function_source: Option<usize>,
+
     /// Watch the directories and re-run on each change until stopped.
     #[arg(long = "watch")]
     pub watch: bool,
@@ -307,6 +320,12 @@ impl Cli {
         }
         if let Some(marker) = &common.marker {
             options.marker = Some(marker.clone());
+        }
+        if common.require_vm {
+            options.require_vm = true;
+        }
+        if let Some(max) = common.max_function_source {
+            options.max_function_source = Some(max);
         }
 
         if let Some(target) = &common.cloak_target {
@@ -615,5 +634,25 @@ mod tests {
                 .injector
                 .enabled
         );
+    }
+
+    #[test]
+    fn report_and_vm_gates_parse() {
+        let cli = parse(&[
+            "estrogen",
+            "--report",
+            "out.json",
+            "--require-vm",
+            "--max-function-source",
+            "5",
+            "dist",
+        ]);
+        assert_eq!(cli.common().report, Some(PathBuf::from("out.json")));
+        let opts = cli.build_options().unwrap();
+        assert!(opts.require_vm);
+        assert_eq!(opts.max_function_source, Some(5));
+        let off = parse(&["estrogen", "dist"]).build_options().unwrap();
+        assert!(!off.require_vm);
+        assert_eq!(off.max_function_source, None);
     }
 }

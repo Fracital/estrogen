@@ -291,6 +291,8 @@ struct ConfigOptions {
     minify_css: Option<bool>,
     inline_vm: bool,
     marker: Option<String>,
+    require_vm: bool,
+    max_function_source: Option<usize>,
     top_level_names: Option<bool>,
     shared_runtime: Option<bool>,
     function_source: Option<bool>,
@@ -485,6 +487,14 @@ pub struct Options {
     /// header and any marker set in the same process; with no header, it cannot
     /// tell protected output from source. The CLI exposes `--marker`.
     pub marker: Option<String>,
+    /// Fail the run when any JS chunk is protected by something other than the
+    /// VM: a literal-pool fallback, `no_vm_globs`, or a proxy rename. Off by
+    /// default. The CLI exposes `--require-vm` and exits 4.
+    pub require_vm: bool,
+    /// Fail the run when VM chunks turn more than this many functions into
+    /// strings (see `function_source`). `None`, the default, sets no cap. The
+    /// CLI exposes `--max-function-source <n>` and exits 5.
+    pub max_function_source: Option<usize>,
     /// Rename top-level identifiers in a classic script too, the way an ES
     /// module's already are. Off by default. A `function` or `var` at the top of
     /// a classic
@@ -549,6 +559,8 @@ impl Default for Options {
             minify_html: true,
             minify_css: true,
             inline_vm: false,
+            require_vm: false,
+            max_function_source: None,
             marker: None,
             top_level_names: false,
             shared_runtime: false,
@@ -602,6 +614,8 @@ impl Options {
             minify_html: file.options.minify_html.unwrap_or(true),
             minify_css: file.options.minify_css.unwrap_or(true),
             inline_vm: file.options.inline_vm,
+            require_vm: file.options.require_vm,
+            max_function_source: file.options.max_function_source,
             marker: file.options.marker,
             top_level_names: file.options.top_level_names.unwrap_or(false),
             shared_runtime: file.options.shared_runtime.unwrap_or(false),

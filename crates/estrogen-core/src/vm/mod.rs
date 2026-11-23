@@ -51,6 +51,45 @@ pub use compiler::Unsupported;
 use program::{ClassicGlobals, GLOBAL_READ, GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE};
 pub use stringified::StringifiedFunction;
 
+/// How a compiled chunk runs, for the run report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChunkShape {
+    /// A classic script: the chunk declares the script's globals natively
+    /// around the VM call.
+    pub classic_shell: bool,
+    /// The chunk imports the runtime from the shared module instead of
+    /// carrying its own copy.
+    pub shared_runtime: bool,
+}
+
+/// What [`try_compile_chunk_reporting`] did with a chunk.
+#[derive(Debug, Clone)]
+pub enum VmOutcome {
+    /// The chunk compiled. `code` is its full replacement and `stringified`
+    /// lists the functions it turns into strings.
+    Compiled {
+        /// The replacement source.
+        code: String,
+        /// The functions the chunk turns into strings.
+        stringified: Vec<StringifiedFunction>,
+        /// How the replacement runs.
+        shape: ChunkShape,
+    },
+    /// The VM declined the chunk, with the reason. The caller falls back to
+    /// the literal pool.
+    Declined(String),
+}
+
+impl VmOutcome {
+    /// The replacement source, or `None` when the chunk was declined.
+    pub fn code(self) -> Option<String> {
+        match self {
+            VmOutcome::Compiled { code, .. } => Some(code),
+            VmOutcome::Declined(_) => None,
+        }
+    }
+}
+
 /// The VM runtime execution core, vendored from abulxt's shield runtime. This is
 /// the maintainable, Prettier-clean source; [`runtime_iife`] mangles and minifies
 /// it before it ships, so the shipped runtime carries no readable names.
@@ -121,7 +160,7 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
 /// uses a construct outside the subset (the caller then falls back), and `Err`
 /// only on an internal failure drawing the pool key.
 pub fn try_compile_chunk(source: &str, options: &Options) -> Result<Option<String>> {
-    Ok(compile_chunk(source, options, None, false)?.map(|(code, _)| code))
+    Ok(compile_chunk(source, options, None, false)?.code())
 }
 
 /// Like [`try_compile_chunk`], but an eligible ES-module chunk imports the VM
@@ -134,7 +173,7 @@ pub fn try_compile_chunk_shared(
     options: &Options,
     shared_import: Option<&str>,
 ) -> Result<Option<String>> {
-    Ok(compile_chunk(source, options, shared_import, false)?.map(|(code, _)| code))
+    Ok(compile_chunk(source, options, shared_import, false)?.code())
 }
 
 /// Compile a directory-walk script with an explicit verified ES module kind.
@@ -146,18 +185,19 @@ pub fn try_compile_chunk_with_kind(
     shared_import: Option<&str>,
     known_module: bool,
 ) -> Result<Option<String>> {
-    Ok(compile_chunk(source, options, shared_import, known_module)?.map(|(code, _)| code))
+    Ok(compile_chunk(source, options, shared_import, known_module)?.code())
 }
 
 /// Like [`try_compile_chunk_with_kind`], and also returns the functions the
 /// chunk turns into strings (see [`stringified`]), so the caller can warn that
-/// their source is kept, or that they read as `[native code]`.
+/// their source is kept, or that they read as `[native code]`, the shape of the
+/// replacement, and, when the VM declines, why.
 pub fn try_compile_chunk_reporting(
     source: &str,
     options: &Options,
     shared_import: Option<&str>,
     known_module: bool,
-) -> Result<Option<(String, Vec<StringifiedFunction>)>> {
+) -> Result<VmOutcome> {
     compile_chunk(source, options, shared_import, known_module)
 }
 
@@ -166,9 +206,9 @@ fn compile_chunk(
     options: &Options,
     shared_import: Option<&str>,
     known_module: bool,
-) -> Result<Option<(String, Vec<StringifiedFunction>)>> {
+) -> Result<VmOutcome> {
     if crate::watermark::marked_js(source) {
-        return Ok(None);
+        return Ok(VmOutcome::Declined("already obfuscated".to_string()));
     }
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
@@ -179,7 +219,9 @@ fn compile_chunk(
     {
         // Let the literal-pool path report the parse error (fail closed) rather
         // than deciding here; the VM just declines the chunk.
-        return Ok(None);
+        return Ok(VmOutcome::Declined(
+            "does not parse as a module".to_string(),
+        ));
     }
     let Some(imports) = NativeImports::collect(&ret.program, source) else {
         #[cfg(not(target_arch = "wasm32"))]
@@ -189,7 +231,9 @@ fn compile_chunk(
                 source.len()
             );
         }
-        return Ok(None);
+        return Ok(VmOutcome::Declined(
+            "an import or export form the wrapper does not handle".to_string(),
+        ));
     };
     let seed = layout_seed(options, source);
     let found = stringified::scan(&ret.program, source, options.function_source);
@@ -205,7 +249,7 @@ fn compile_chunk(
                         _reason.0
                     );
                 }
-                return Ok(None);
+                return Ok(VmOutcome::Declined(_reason.0.to_string()));
             }
         };
     let module = ModuleContext {
@@ -231,7 +275,14 @@ fn compile_chunk(
         &used,
         shared_import,
     )?;
-    Ok(code.map(|code| (code, found.functions)))
+    Ok(match code {
+        Ok((code, shape)) => VmOutcome::Compiled {
+            code,
+            stringified: found.functions,
+            shape,
+        },
+        Err(reason) => VmOutcome::Declined(reason),
+    })
 }
 
 /// What the emitted wrapper must pass to the runtime beyond imported bindings:
@@ -327,8 +378,9 @@ impl NativeImports {
 
 /// Assemble the replacement chunk: the marker, the runtime, the encrypted
 /// program as an estrogen ChaCha20 pool of one entry, and the call that decodes
-/// and runs it. `None` declines a classic script whose global declarations
-/// would shadow a name the wrapper's own code reads.
+/// and runs it, with its shape. `Err` declines a classic script whose global
+/// declarations would shadow a name the wrapper's own code reads, with the
+/// reason.
 fn emit_chunk(
     program_json: &str,
     source: &str,
@@ -337,7 +389,7 @@ fn emit_chunk(
     module: &ModuleContext,
     used_opcodes: &HashSet<&'static str>,
     shared_import: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<std::result::Result<(String, ChunkShape), String>> {
     let mut keys = FileKeys::new(options, source.as_bytes())?;
     // The short generated name the chunk binds the runtime to, drawn from the
     // same key material and in the same `$XXXX` shape as the pool decoder name
@@ -570,6 +622,10 @@ fn emit_chunk(
             format!("const {vm_name}={};", runtime_iife_pruned(used_opcodes)),
         ),
     };
+    let shape = ChunkShape {
+        classic_shell: module.classic.is_some(),
+        shared_runtime: !runtime_import.is_empty(),
+    };
     if let Some(classic) = &module.classic {
         return Ok(emit_classic_shell(
             classic,
@@ -579,11 +635,15 @@ fn emit_chunk(
             &format!("{runtime_binding}{decoder}{decompress_prologue}{setup}"),
             &program_arg,
             &opts,
-        ));
+        )
+        .map(|code| (code, shape)));
     }
-    Ok(Some(format!(
+    Ok(Ok((
+        format!(
         "/* {MARKER} */{runtime_import}{imports}{runtime_binding}{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
-        imports = imports.statements,
+            imports = imports.statements,
+        ),
+        shape,
     )))
 }
 
@@ -610,9 +670,9 @@ fn emit_chunk(
 /// - The helper code runs inside an arrow function, so it declares no global.
 ///   A script with no global lexical binding can run twice, as natively.
 ///
-/// Returns `None` when a declared name is one the helper code reads (such as
-/// `JSON` or `Object`), since the declaration would replace what the helper
-/// runs with.
+/// Returns `Err` with the reason when a declared name is one the helper code
+/// reads (such as `JSON` or `Object`), since the declaration would replace
+/// what the helper runs with.
 fn emit_classic_shell(
     classic: &ClassicGlobals,
     source: &str,
@@ -621,7 +681,7 @@ fn emit_classic_shell(
     helpers: &str,
     program_arg: &str,
     opts: &[String],
-) -> Option<String> {
+) -> std::result::Result<String, String> {
     let mut reserved = unresolved_names(helpers);
     reserved.extend(runtime_free_names().iter().cloned());
     reserved.insert("JSON".to_string());
@@ -639,7 +699,7 @@ fn emit_classic_shell(
                     source.len()
                 );
             }
-            return None;
+            return Err(format!("classic global `{name}` shadows a wrapper name"));
         }
     }
     let fresh = |base: &str| {
@@ -721,7 +781,7 @@ fn emit_classic_shell(
         }
         out.push_str(&format!("{step_name}();"));
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The export name the shared runtime module provides and each importing chunk

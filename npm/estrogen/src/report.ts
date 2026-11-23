@@ -6,7 +6,11 @@
 export interface Report {
 	/** True when estrogen exited 0. */
 	ok: boolean;
-	/** The process exit code. 0 on success. */
+	/**
+	 * The process exit code. 0 on success, 1 for an error, 2 for an unprotected
+	 * file under `check`, 3 for a canary in the output, 4 for a non-VM chunk
+	 * under `requireVm`, and 5 for `maxFunctionSource` exceeded.
+	 */
 	exitCode: number;
 	/** The directories estrogen was asked to rewrite. */
 	dirs: string[];
@@ -39,6 +43,12 @@ export interface Report {
 	 * shape is the binary's own and may grow; read it defensively.
 	 */
 	details?: unknown;
+	/**
+	 * The JSON run report, read back from {@link Options.report} when it is set
+	 * and the binary wrote it. Its `version` field names the shape; read it
+	 * defensively.
+	 */
+	run?: unknown;
 }
 
 /**
