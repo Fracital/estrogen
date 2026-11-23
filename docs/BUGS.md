@@ -75,22 +75,6 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   the rename from 4.
 - State: open. Part of it lands with 4.
 
-### 23. A canary list makes a run about 9 times slower
-
-- Found by: website2 integration, 2026-11-23.
-- Symptom: `obfuscate()` over website2's `dist/client` (28 vendored engine
-  files, about 10 MB of JS) took 1826 ms without canaries and 16263 to
-  17724 ms with a 255-entry list. Each canary is a separate substring scan of
-  each file; one multi-pattern pass (Aho-Corasick) would scan once.
-- Repro: website2 worktree `.claude/worktrees/estrogen-054-0e60b9`, commit
-  cec4785, `HU_PROXY_SEED=0123456789abcdef0123456789abcdef0123456789abcdef
-npm run build`.
-- State: open, not reproduced. On 8.3 MB of proxy engine JS, 0.5.5 and 55c4318
-  take 405 to 560 ms with or without a 255-entry list, so the per-canary
-  substring scan was not the cost. 55c4318 scans once per form anyway. The
-  9 times slowdown may come from website2's Node path or the markup pass's
-  per-canary loop (`pass/markup.rs`); it needs a profile of website2's build.
-
 ### 25. No way to rename a token only inside wasm internals
 
 - Found by: Fracital integration, 2026-11-23.
@@ -364,3 +348,22 @@ return [42, 7, 1000, 3, 255, 65536, 12, 99]; }` with `--no-vm` printed bare
   `<out>.native` for that. Not a bug in the marker, but the docs do not say it.
 - Fix: 547db68. docs/INTEGRATION.md says a second run skips protected files
   and that a changed option or canary list needs a fresh build.
+
+### 23. A canary list makes a run about 9 times slower
+
+- Found by: website2 integration, 2026-11-23.
+- Symptom: `obfuscate()` over website2's `dist/client` (28 vendored engine
+  files, about 10 MB of JS) took 1826 ms without canaries and 16263 to
+  17724 ms with a 255-entry list. Each canary is a separate substring scan of
+  each file; one multi-pattern pass (Aho-Corasick) would scan once.
+- Repro: website2 worktree `.claude/worktrees/estrogen-054-0e60b9`, commit
+  cec4785, `HU_PROXY_SEED=0123456789abcdef0123456789abcdef0123456789abcdef
+npm run build`.
+- Cause: 0.5.4 and 0.5.5 checked each canary with
+  `bytes.windows(len).any(|w| w == needle)`, a slice compare at every offset,
+  once per canary.
+- Fix: 55c4318, ships in 0.5.6. One Aho-Corasick pass per form. On a fresh
+  cec4785 build with the repro seed, the client step took 17403 ms on 0.5.4
+  with the 255-entry list and 1865 ms without; on 0.5.6 it takes 2573 to
+  2619 ms with the list and 1787 ms without. The rest is scanning every
+  served file in each encoded form.
