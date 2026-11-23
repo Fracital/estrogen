@@ -11,37 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 4. The proxy rename does not reach VM chunks, globals, exports, markup or wasm
-
-- Found by: SystemYA integration (branch `estrogen-build`, commit 10ca137) and
-  the STomp demo integration, 2026-11-23.
-- Symptom: `[proxy]` renames apply only to files matched by `[proxy].vendor`.
-  A VM chunk that reads a renamed global (`ui/ma.js` reading
-  `StompController`) keeps the old name and the page breaks, so SystemYA turned
-  renaming off with `vendor = []`. After estrogen, 106 canaries still match in
-  16 of 144 SystemYA files, and 25 of 106 STomp demo files leak: epoxy and
-  tor-js wasm import names and Rust error text, realm globals
-  (`__stompActivation`, `__stompRtcSnap` and more), export names
-  (`StompController`, `LibcurlClient`, `epoxyInfo`), import specifiers
-  (`./wispServer.mjs`), and STomp's `cf.html` title and meta.
-- State: in progress, session `proxy-rename-vm`, for 0.5.6.
-- More from website2: an export name ships twice in a VM chunk, as the name and
-  as a property key (`export const epoxyInfo=$LU3V_e["epoxyInfo"]`), for
-  `BareClient`, `BareMuxConnection`, `BareWebSocket`, `BareResponse`,
-  `LibcurlClient` and `epoxyInfo`; website2 renames them before estrogen runs.
-  From Fracital: STomp's transport wasm spells `wisp` 20 times (error text,
-  enum names, name section, `__wbg_*_epoxyclientoptions_wisp_v2`), but `wisp`
-  cannot be a general proxy name because apps pass `{ wisp: url }`. See 25.
-
-### 5. A canary failure leaves a half-written tree
-
-- Found by: SystemYA and STomp demo integrations, 2026-11-23.
-- Symptom: estrogen writes files as it goes, so a canary hit stops the run
-  with some files protected and others not (38 of 49 SystemYA scripts). The run
-  exits nonzero, but a gate that retries or a server that serves the dir sees
-  a mixed tree.
-- State: in progress, session `proxy-rename-vm`, for 0.5.6.
-
 ### 14. A canary hit stops at the first file and prints no summary
 
 - Found by: SystemYA and STomp demo integrations, 2026-11-23.
@@ -50,10 +19,10 @@ npm), `released`.
   second time without canaries and scan on its own to list the other hits
   (105 more in SystemYA). Expected: every hit (file and canary), the summary,
   then a nonzero exit.
-- State: open, in part. 83e7499 lists every file that holds a canary
-  (exit 3) and `--report` records them; no summary line prints yet. The
-  proxy-rename branch (84f765f) computes every file before writing any and
-  finishes it.
+- State: open, in part. 83e7499 and e3c5580 list every file that holds a
+  canary (exit 3), write none of the tree, and `--report` records them. Left:
+  only the first hit in each file is reported, and no summary line prints.
+  Session `proxy-rename-vm` has the per-file part.
 - More from website2: two canaries in one stylesheet report only the first;
   finding `scramitize` after fixing `scramjet` cost a second full build.
 
@@ -370,3 +339,42 @@ npm run build`.
   with the 255-entry list and 1865 ms without; on 0.5.6 it takes 2573 to
   2619 ms with the list and 1787 ms without. The rest is scanning every
   served file in each encoded form.
+
+### 4. The proxy rename does not reach VM chunks, globals, exports, markup or wasm
+
+- Found by: SystemYA integration (branch `estrogen-build`, commit 10ca137) and
+  the STomp demo integration, 2026-11-23.
+- Symptom: `[proxy]` renames apply only to files matched by `[proxy].vendor`.
+  A VM chunk that reads a renamed global (`ui/ma.js` reading
+  `StompController`) keeps the old name and the page breaks, so SystemYA turned
+  renaming off with `vendor = []`. After estrogen, 106 canaries still match in
+  16 of 144 SystemYA files, and 25 of 106 STomp demo files leak: epoxy and
+  tor-js wasm import names and Rust error text, realm globals
+  (`__stompActivation`, `__stompRtcSnap` and more), export names
+  (`StompController`, `LibcurlClient`, `epoxyInfo`), import specifiers
+  (`./wispServer.mjs`), and STomp's `cf.html` title and meta.
+- Fix: e3c5580, ships in 0.5.6. `[proxy] scope = "build"` renames every
+  file of the build the same way before the VM and literal passes: VM
+  chunks, globals, import and export names, markup (a port of
+  `mapProxyMarkup`) and wasm (`mapWasmBytes`). `[proxy] keep` lists text the
+  rename leaves alone. See docs/PROXY-NAMES.md. SystemYA: 48 of 48 scripts on
+  the VM and 1 of 572 canaries left, the `/vendor/rt/` directory path. The
+  website2 export key is 16, and `wisp` inside wasm is 25.
+- More from website2: an export name ships twice in a VM chunk, as the name and
+  as a property key (`export const epoxyInfo=$LU3V_e["epoxyInfo"]`), for
+  `BareClient`, `BareMuxConnection`, `BareWebSocket`, `BareResponse`,
+  `LibcurlClient` and `epoxyInfo`; website2 renames them before estrogen runs.
+  From Fracital: STomp's transport wasm spells `wisp` 20 times (error text,
+  enum names, name section, `__wbg_*_epoxyclientoptions_wisp_v2`), but `wisp`
+  cannot be a general proxy name because apps pass `{ wisp: url }`. See 25.
+
+### 5. A canary failure leaves a half-written tree
+
+- Found by: SystemYA and STomp demo integrations, 2026-11-23.
+- Symptom: estrogen writes files as it goes, so a canary hit stops the run
+  with some files protected and others not (38 of 49 SystemYA scripts). The run
+  exits nonzero, but a gate that retries or a server that serves the dir sees
+  a mixed tree.
+- Fix: e3c5580, ships in 0.5.6. A run plans every file before it writes any;
+  if one fails, nothing in the walked tree is written and every failing file
+  is listed (`Error::Canaries`, exit 3, or `Error::Many`, exit 1).
