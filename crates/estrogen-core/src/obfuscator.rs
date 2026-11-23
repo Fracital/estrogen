@@ -29,7 +29,7 @@ use crate::pass::markup::collect_markup_edits;
 use crate::pass::names::collect_proxy_edits;
 use crate::pass::{FileContext, Pass};
 use crate::proxy::ProxyEngine;
-use crate::report::{Fallback, FileReport, Protection, Report};
+use crate::report::{Fallback, FileReport, FileStatus, Protection, Report};
 use crate::vendor::{self, VendorFile};
 use crate::walk::{eligibility, is_source_map, walk_files, Eligibility, FileKind, SkipReason};
 
@@ -573,8 +573,38 @@ impl Obfuscator {
         shared: Option<&str>,
         module: Option<bool>,
     ) -> Result<Planned> {
-        self.plan_file_unnamed(path, root, shared, module)
-            .map_err(|e| name_the_file(path, e))
+        let mut planned = self
+            .plan_file_unnamed(path, root, shared, module)
+            .map_err(|e| name_the_file(path, e))?;
+        self.rewrite_legacy_header(path, &mut planned)?;
+        Ok(planned)
+    }
+
+    /// A file skipped as already obfuscated, or a page whose only script
+    /// carries the header, may carry another tool's `__FRX_OBF__` header
+    /// (Fracital's `obfuscate-build.mjs` runs before estrogen there). It
+    /// stays skipped, but its header becomes the site's, so the legacy name
+    /// does not ship. A second run still recognizes the site's header.
+    fn rewrite_legacy_header(&self, path: &Path, planned: &mut Planned) -> Result<()> {
+        if planned.write.is_some()
+            || !matches!(
+                planned.report.status,
+                FileStatus::Skipped(SkipReason::AlreadyProcessed | SkipReason::NothingToHide)
+            )
+        {
+            return Ok(());
+        }
+        let kind = FileKind::classify(path);
+        if !matches!(kind, FileKind::Js | FileKind::Html | FileKind::Svg) {
+            return Ok(());
+        }
+        let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        if let Some(rewritten) = crate::watermark::rewrite_legacy_headers(&source, kind) {
+            let bytes = self.out_bytes(&source, &rewritten);
+            self.scan_canaries(path, &bytes)?;
+            planned.write = Some((path.to_path_buf(), bytes));
+        }
+        Ok(())
     }
 
     fn plan_file_unnamed(

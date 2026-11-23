@@ -70,6 +70,69 @@ pub(crate) fn apply_marker<'a>(text: &'a str, marker: Option<&str>) -> Cow<'a, s
     Cow::Owned(text.replace(&js, &js_to).replace(&markup, &markup_to))
 }
 
+/// Rewrite the legacy `__FRX_OBF__` header comments in a file estrogen
+/// skips as already obfuscated to estrogen's own header, which
+/// [`apply_marker`] then turns into the site marker or drops. The legacy
+/// header names the tool that wrote it, so it must not ship. Only header
+/// positions are touched: the first comment of a JS file or a page (after a
+/// BOM, a shebang or an XML declaration) and the first comment of an inline
+/// `<script>` body, never the marker text inside a string. `None` when the
+/// file has none.
+pub(crate) fn rewrite_legacy_headers(text: &str, kind: crate::walk::FileKind) -> Option<String> {
+    use crate::walk::FileKind;
+    if !text.contains(LEGACY) {
+        return None;
+    }
+    let js_header = format!("/* {MARKER} */");
+    let markup_header = format!("<!-- {MARKER} -->");
+    // A leading `/*...*/` or `<!--...-->` whose body is the legacy marker,
+    // starting at `at`: the byte range of the whole comment.
+    let leading = |at: usize, open: &str, close: &str| -> Option<std::ops::Range<usize>> {
+        let rest = &text[at..];
+        let start = at + (rest.len() - rest.trim_start().len());
+        let after = text[start..].strip_prefix(open)?;
+        let (body, _) = after.split_once(close)?;
+        (body.trim() == LEGACY).then(|| start..start + open.len() + body.len() + close.len())
+    };
+    let mut edits: Vec<(std::ops::Range<usize>, &str)> = Vec::new();
+    match kind {
+        FileKind::Js => {
+            if let Some(r) = leading(js_start(text), "/*", "*/") {
+                edits.push((r, &js_header));
+            }
+        }
+        FileKind::Html | FileKind::Svg => {
+            if let Some(r) = leading(markup_start(text, kind == FileKind::Svg), "<!--", "-->") {
+                edits.push((r, &markup_header));
+            }
+            let lower = text.to_ascii_lowercase();
+            let mut pos = 0;
+            while let Some(open) = lower[pos..].find("<script").map(|i| i + pos) {
+                let Some(gt) = lower[open..].find('>').map(|i| i + open) else {
+                    break;
+                };
+                if let Some(r) = leading(gt + 1, "/*", "*/") {
+                    edits.push((r, &js_header));
+                }
+                pos = gt + 1;
+            }
+        }
+        _ => {}
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (range, header) in edits {
+        out.push_str(&text[last..range.start]);
+        out.push_str(header);
+        last = range.end;
+    }
+    out.push_str(&text[last..]);
+    Some(out)
+}
+
 fn bom_end(source: &str) -> usize {
     source
         .strip_prefix('\u{feff}')
@@ -130,6 +193,34 @@ pub(crate) fn marked_markup(source: &str, svg: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_headers_are_rewritten_only_where_they_are_headers() {
+        use crate::walk::FileKind;
+        let js = format!("/* {MARKER} */");
+        let markup = format!("<!-- {MARKER} -->");
+        assert_eq!(
+            rewrite_legacy_headers("\u{feff}/*__FRX_OBF__*/var x;", FileKind::Js).unwrap(),
+            format!("\u{feff}{js}var x;")
+        );
+        assert_eq!(
+            rewrite_legacy_headers(
+                "<!--__FRX_OBF__--><!doctype html><script>/*__FRX_OBF__*/f()</script><script> /* __FRX_OBF__ */g()</script>",
+                FileKind::Html
+            )
+            .unwrap(),
+            format!("{markup}<!doctype html><script>{js}f()</script><script> {js}g()</script>")
+        );
+        // The marker as data is not a header.
+        assert_eq!(
+            rewrite_legacy_headers("const example = '/*__FRX_OBF__*/';", FileKind::Js),
+            None
+        );
+        assert_eq!(
+            rewrite_legacy_headers("<p>/*__FRX_OBF__*/</p>", FileKind::Html),
+            None
+        );
+    }
 
     #[test]
     fn recognizes_headers_not_text_in_the_body() {

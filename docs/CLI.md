@@ -276,7 +276,10 @@ default header names estrogen and its domain in every file, which ties every
 site that uses it together; a site-specific value (`--marker "build 7f3a"`)
 does not. An empty value (`--marker ""`) writes no header. A second run
 recognizes the default header, the legacy `__FRX_OBF__` header and the marker
-it is given, and skips those files as `already obfuscated`; with no header it
+it is given, and skips those files as `already obfuscated`. A skipped file's
+`__FRX_OBF__` header, from Fracital's `obfuscate-build.mjs` running first, is
+rewritten to the site's header (or dropped with an empty marker), since it
+names the tool that wrote it; with no header it
 cannot tell protected output from source, so run it on a fresh build. The
 marker may not contain `*/`, `--`, `<`, `>` or a line break, or any canary. The
 config equivalent is `[options] marker = "..."`.
