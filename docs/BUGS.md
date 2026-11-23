@@ -11,15 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 28. A leading marker comment may survive HTML minify
-
-- Found by: Fracital integration, 2026-11-23. Not reproduced.
-- Symptom: in one build `<!--__FRX_OBF__-->` before `<!doctype html>` in
-  `dist/index.html`, and `/*__FRX_OBF__*/` in an inline script of
-  `vendor/rt/fr.<stamp>.html`, survived. A minimal
-  `<!--marker--><!doctype html>` strips correctly.
-- State: open, low confidence.
-
 ## Release and infrastructure
 
 These are not engine bugs, but they block or weaken a release.
@@ -423,3 +414,16 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Version: 0.5.5 and earlier.
 - Fix: 281afdf, ships in 0.5.6. Unquoted values end at `>`, and the neutral text
   is quoted when the value was not.
+
+### 28. A leading marker comment may survive HTML minify
+
+- Found by: Fracital integration, 2026-11-23. Not reproduced.
+- Symptom: in one build `<!--__FRX_OBF__-->` before `<!doctype html>` in
+  `dist/index.html`, and `/*__FRX_OBF__*/` in an inline script of
+  `vendor/rt/fr.<stamp>.html`, survived. A minimal
+  `<!--marker--><!doctype html>` strips correctly.
+- Cause: not the minifier. Fracital's `protect` runs `obfuscate-build.mjs`
+  first, which marks files `__FRX_OBF__`; estrogen reads that as its legacy
+  header and skips them, so the marker ships.
+- Fix: 45bc697, ships in 0.5.6. The skipped file's legacy header comments are
+  rewritten to the site's header, or dropped with `--marker ""`.
