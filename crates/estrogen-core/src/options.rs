@@ -343,6 +343,13 @@ pub struct InjectorConfig {
     pub shortcut: String,
     /// CSS selector for the decoy region to cover. When absent, cover the page.
     pub mount: Option<String>,
+    /// The served directory for the runtime and the copied frontends,
+    /// relative to the output directory. When absent, a name derived from
+    /// this config (`_` and 8 hex digits).
+    pub path: Option<String>,
+    /// The global the runtime exposes its `show`, `hide`, `toggle` and
+    /// `select` API on. When absent, it exposes none.
+    pub api: Option<String>,
 }
 
 impl Default for InjectorConfig {
@@ -353,6 +360,8 @@ impl Default for InjectorConfig {
             cloaks: Vec::new(),
             shortcut: "Ctrl+E".to_string(),
             mount: None,
+            path: None,
+            api: None,
         }
     }
 }

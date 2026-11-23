@@ -226,8 +226,10 @@ passes `--inline-vm`.
 `injector?: LiveInjectorOptions`
 : Enable the live injector. `cloaks` (a path, a file URL, or a list of them) is
 required; `target` defaults to `'index.html'`, `shortcut` to `'Ctrl+E'`, and
-`mount` is a CSS selector for a partial-page overlay. They map to
-`--cloak-target`, `--cloaks`, `--cloak-shortcut` and `--cloak-mount`. See
+`mount` is a CSS selector for a partial-page overlay. `path` sets the served
+directory (default: a name derived from the config) and `api` the global for
+the overlay API (default: none). They map to `--cloak-target`, `--cloaks`,
+`--cloak-shortcut`, `--cloak-mount`, `--cloak-path` and `--cloak-api`. See
 [CLOAK.md](CLOAK.md).
 
 `quiet?: boolean`

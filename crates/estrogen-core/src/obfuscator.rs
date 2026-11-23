@@ -140,7 +140,7 @@ impl Obfuscator {
     /// Generated overlay assets are copied after the obfuscation pass. Do not
     /// reprocess an earlier run's copies when a build is invoked twice.
     fn files_without_injector_output(&self, dir: &Path) -> Vec<PathBuf> {
-        let generated = dir.join("_estrogen");
+        let generated = dir.join(crate::injector::names(&self.options.injector).dir);
         walk_files(dir)
             .into_iter()
             .filter(|file| !self.options.injector.enabled || !file.starts_with(&generated))

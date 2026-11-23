@@ -22,6 +22,16 @@ export interface LiveInjectorOptions {
 	shortcut?: string;
 	/** CSS selector for the decoy region to cover; leave unset to cover the viewport. */
 	mount?: string;
+	/**
+	 * Served directory for the runtime and frontends, relative to each dist
+	 * root. Defaults to a name derived from the injector config.
+	 */
+	path?: string;
+	/**
+	 * Global name for the `show`, `hide`, `toggle` and `select` API. Unset, the
+	 * runtime exposes no global.
+	 */
+	api?: string;
 }
 
 /** One reference rewrite on a vendored file (`[[vendor.rewrite]]`). */
@@ -354,6 +364,8 @@ export function buildArgs(options: Options): string[] {
 			args.push('--cloak-shortcut', options.injector.shortcut);
 		if (options.injector.mount)
 			args.push('--cloak-mount', options.injector.mount);
+		if (options.injector.path) args.push('--cloak-path', options.injector.path);
+		if (options.injector.api) args.push('--cloak-api', options.injector.api);
 	}
 	if (options.quiet) args.push('--quiet');
 	if (options.verbose) args.push('--verbose');

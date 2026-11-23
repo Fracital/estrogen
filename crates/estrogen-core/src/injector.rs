@@ -9,14 +9,97 @@ use std::path::{Component, Path, PathBuf};
 
 use regex::{Captures, Regex};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::error::{Error, Result};
 use crate::options::InjectorConfig;
 
-const GENERATED: &str = "_estrogen";
-const SCRIPT_MARKER: &str = "data-estrogen-injector";
+/// The attribute 0.5.5 and earlier put on the loader tag. A page that still
+/// has one already carries a loader.
+const LEGACY_MARKER: &str = "data-estrogen-injector";
 const RUNTIME: &str = include_str!("injector-runtime.js");
+
+/// The served names for one site's injector output: the directory under the
+/// dist root and the runtime file in it. Neither names estrogen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectorNames {
+    /// The directory, relative to the dist root, that holds the runtime and
+    /// the copied frontends.
+    pub dir: PathBuf,
+    /// The runtime's file name inside `dir`.
+    pub runtime: String,
+    /// The key the runtime uses to guard against loading twice.
+    pub key: String,
+}
+
+/// The served names for this config. `path` sets the directory; without it
+/// the directory is `_` and 8 hex digits of a hash over the config and the
+/// cloak inputs' absolute paths, so it is stable from run to run of one
+/// checkout and differs from site to site. The runtime name and guard key come
+/// from the same hash.
+pub fn names(config: &InjectorConfig) -> InjectorNames {
+    let mut h = Sha256::new();
+    h.update(b"injector\0");
+    if let Some(path) = &config.path {
+        h.update(path.as_bytes());
+    }
+    h.update([0]);
+    h.update(config.target.to_string_lossy().as_bytes());
+    h.update([0]);
+    h.update(config.shortcut.as_bytes());
+    h.update([0]);
+    h.update(config.mount.as_deref().unwrap_or("").as_bytes());
+    for cloak in &config.cloaks {
+        h.update([0]);
+        let full = fs::canonicalize(cloak).unwrap_or_else(|_| cloak.clone());
+        h.update(full.to_string_lossy().as_bytes());
+    }
+    let digest = h.finalize();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    InjectorNames {
+        dir: config
+            .path
+            .as_ref()
+            .map_or_else(|| PathBuf::from(format!("_{}", &hex[..8])), PathBuf::from),
+        runtime: format!("{}.js", &hex[8..16]),
+        key: format!("_{}", &hex[16..28]),
+    }
+}
+
+fn validate_path(path: &str, at: &Path) -> Result<()> {
+    let p = Path::new(path);
+    let ok = !path.is_empty()
+        && !p.is_absolute()
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'));
+    if ok {
+        Ok(())
+    } else {
+        Err(config_error(
+            at,
+            "injector path must be a relative directory of letters, digits, '_', '-', '.' and '/'",
+        ))
+    }
+}
+
+fn validate_api(api: &str, at: &Path) -> Result<()> {
+    let mut chars = api.chars();
+    let ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if ok {
+        Ok(())
+    } else {
+        Err(config_error(
+            at,
+            "injector api must be a JavaScript identifier",
+        ))
+    }
+}
 
 /// Copy the cloak frontends and insert the loader into one HTML page.
 /// In check mode all sources and target markup are validated without writes.
@@ -32,6 +115,13 @@ pub fn inject_into_dist(dist: &Path, config: &InjectorConfig, check: bool) -> Re
         ));
     }
     validate_shortcut(&config.shortcut, dist)?;
+    if let Some(path) = &config.path {
+        validate_path(path, dist)?;
+    }
+    if let Some(api) = &config.api {
+        validate_api(api, dist)?;
+    }
+    let served = names(config);
     if config.target.is_absolute()
         || !config
             .target
@@ -52,15 +142,13 @@ pub fn inject_into_dist(dist: &Path, config: &InjectorConfig, check: bool) -> Re
         return Err(config_error(&target, "target escapes the output directory"));
     }
     let html = fs::read_to_string(&target).map_err(|e| Error::io(&target, e))?;
-    let loader = format!(
-        "<script {SCRIPT_MARKER} src=\"{}\"></script>",
-        loader_src(&config.target),
-    );
+    let src = loader_src(&config.target, &served);
+    let loader = format!("<script src=\"{src}\"></script>");
     let injected = insert_loader(&html, &loader, &target)?;
 
     // Validate all input paths before writing the target HTML. In particular,
     // reject a copy whose source would include the generated output directory.
-    let generated = dist_root.join(GENERATED);
+    let generated = dist_root.join(&served.dir);
     let mut sources = Vec::with_capacity(config.cloaks.len());
     for input in &config.cloaks {
         let source = fs::canonicalize(input).map_err(|e| Error::io(input, e))?;
@@ -119,7 +207,7 @@ pub fn inject_into_dist(dist: &Path, config: &InjectorConfig, check: bool) -> Re
         return Ok(());
     }
 
-    let cloak_root = generated.join("cloaks");
+    let cloak_root = generated.clone();
     fs::create_dir_all(&cloak_root).map_err(|e| Error::io(&cloak_root, e))?;
     let mut pages = Vec::with_capacity(sources.len());
     for (i, (root, entry, folder)) in sources.iter().enumerate() {
@@ -135,13 +223,24 @@ pub fn inject_into_dist(dist: &Path, config: &InjectorConfig, check: bool) -> Re
         } else {
             copy_page_and_assets(root, entry, &dest)?;
         }
-        pages.push(format!("cloaks/{i}/index.html"));
+        pages.push(format!("{i}/index.html"));
     }
 
-    let runtime_path = generated.join("injector.js");
-    let runtime_config =
-        json!({"pages": pages, "shortcut": config.shortcut, "mount": config.mount});
-    let runtime = RUNTIME.replace("__ESTROGEN_INJECTOR_CONFIG__", &runtime_config.to_string());
+    let runtime_path = generated.join(&served.runtime);
+    let runtime_config = json!({
+        "pages": pages,
+        "shortcut": config.shortcut,
+        "mount": config.mount,
+        "key": served.key,
+        "api": config.api,
+    });
+    // The template's comment lines are for this repo, not the site.
+    let body = RUNTIME
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let runtime = body.replace("__INJECTOR_CONFIG__", &runtime_config.to_string());
     fs::write(&runtime_path, runtime).map_err(|e| Error::io(&runtime_path, e))?;
     fs::write(&target, injected).map_err(|e| Error::io(&target, e))?;
     Ok(())
@@ -191,17 +290,20 @@ fn validate_shortcut(shortcut: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn loader_src(target: &Path) -> String {
+fn loader_src(target: &Path, served: &InjectorNames) -> String {
     let dirs = target.parent().unwrap_or(Path::new(""));
     let up = dirs
         .components()
         .filter(|c| matches!(c, Component::Normal(_)))
         .count();
-    format!("{}_estrogen/injector.js", "../".repeat(up))
+    let dir = served.dir.to_string_lossy().replace('\\', "/");
+    format!("{}{dir}/{}", "../".repeat(up), served.runtime)
 }
 
 fn insert_loader(html: &str, loader: &str, path: &Path) -> Result<String> {
-    if html.contains(SCRIPT_MARKER) {
+    // A page that already loads this runtime, or carries an older release's
+    // loader, is left as it is.
+    if html.contains(loader) || html.contains(LEGACY_MARKER) {
         return Ok(html.to_string());
     }
     let bytes = html.as_bytes();
@@ -353,7 +455,7 @@ fn copy_page_and_assets(source_root: &Path, page: &Path, dest: &Path) -> Result<
 
 // Built frontends often refer to /assets/app.js in index.html. Rebase static
 // references that resolve to files in the frontend, so the copied app can live
-// below _estrogen/cloaks/N. Other root paths (API calls, router routes) remain
+// below the injector directory, at N/. Other root paths (API calls, router routes) remain
 // untouched. Build tools should still use a relative public base for dynamic
 // imports and runtime-generated URLs.
 fn rebase_absolute_assets(text: &str, root: &Path, relative: &Path) -> String {
@@ -411,10 +513,18 @@ mod tests {
         let b = insert_loader("<html><head></head><body>Hi</body></html>", "INJECT", page).unwrap();
         assert!(b.contains("<head>INJECT</head>"));
         assert!(insert_loader("<script src='broken", "INJECT", page).is_err());
+        let served = InjectorNames {
+            dir: PathBuf::from("_0123abcd"),
+            runtime: "89abcdef.js".into(),
+            key: "_k".into(),
+        };
         assert_eq!(
-            loader_src(Path::new("a/b/index.html")),
-            "../../_estrogen/injector.js"
+            loader_src(Path::new("a/b/index.html"), &served),
+            "../../_0123abcd/89abcdef.js"
         );
+        // An older release's loader counts as already injected.
+        let old = "<script data-estrogen-injector src='x'></script>";
+        assert_eq!(insert_loader(old, "INJECT", page).unwrap(), old);
     }
 
     #[test]
@@ -456,30 +566,41 @@ mod tests {
             cloaks: vec![frontend.clone()],
             shortcut: "Ctrl+E".into(),
             mount: None,
+            ..Default::default()
         };
+        let served = names(&conf);
+        let dir = dist.join(&served.dir);
         inject_into_dist(&dist, &conf, true).unwrap();
-        assert!(!dist.join("_estrogen").exists());
+        assert!(!dir.exists());
         inject_into_dist(&dist, &conf, false).unwrap();
         let html = fs::read_to_string(dist.join("nested/index.html")).unwrap();
-        assert!(html.contains("data-estrogen-injector src=\"../_estrogen/injector.js\""));
-        assert_eq!(html.matches(SCRIPT_MARKER).count(), 1);
+        let tag = format!(
+            "<script src=\"../{}/{}\"></script>",
+            served.dir.display(),
+            served.runtime
+        );
+        assert_eq!(html.matches(&tag).count(), 1, "{html}");
         assert_eq!(
             fs::read_to_string(dist.join("other.html")).unwrap(),
             "no changes"
         );
-        assert!(dist.join("_estrogen/cloaks/0/assets/app.js").exists());
-        assert!(
-            fs::read_to_string(dist.join("_estrogen/cloaks/0/index.html"))
-                .unwrap()
-                .contains("src='./assets/app.js'")
-        );
-        let runtime = fs::read_to_string(dist.join("_estrogen/injector.js")).unwrap();
-        assert!(runtime.contains("cloaks/0/index.html"));
+        assert!(dir.join("0/assets/app.js").exists());
+        assert!(fs::read_to_string(dir.join("0/index.html"))
+            .unwrap()
+            .contains("src='./assets/app.js'"));
+        let runtime = fs::read_to_string(dir.join(&served.runtime)).unwrap();
+        assert!(runtime.contains("0/index.html"));
+        // Nothing served names estrogen: the page, the paths or the runtime.
+        for text in [&html, &runtime] {
+            assert!(!text.to_ascii_lowercase().contains("estrogen"), "{text}");
+        }
+        assert!(!served.dir.to_string_lossy().contains("estrogen"));
+        assert!(!runtime.contains("//"), "the template comments ship");
         inject_into_dist(&dist, &conf, false).unwrap();
         assert_eq!(
             fs::read_to_string(dist.join("nested/index.html"))
                 .unwrap()
-                .matches(SCRIPT_MARKER)
+                .matches(&tag)
                 .count(),
             1
         );
@@ -513,11 +634,13 @@ mod tests {
             ..Default::default()
         };
         inject_into_dist(&dist, &conf, false).unwrap();
-        assert!(dist.join("_estrogen/cloaks/0/assets/app.js").exists());
-        assert!(!dist.join("_estrogen/cloaks/0/other.html").exists());
+        let served = names(&conf);
+        let dir = dist.join(&served.dir);
+        assert!(dir.join("0/assets/app.js").exists());
+        assert!(!dir.join("0/other.html").exists());
         assert!(fs::read_to_string(dist.join("index.html"))
             .unwrap()
-            .contains("data-estrogen-injector"));
+            .contains(&served.runtime));
         let bad = InjectorConfig {
             cloaks: vec![source.join("missing.html")],
             ..conf
@@ -543,18 +666,74 @@ mod tests {
             ..Default::default()
         };
         inject_into_dist(&dist, &conf, false).unwrap();
+        let served = names(&conf);
+        let dir = dist.join(&served.dir);
         assert_eq!(
-            fs::read_to_string(dist.join("_estrogen/cloaks/0/index.html")).unwrap(),
+            fs::read_to_string(dir.join("0/index.html")).unwrap(),
             "<html>first</html>"
         );
         assert_eq!(
-            fs::read_to_string(dist.join("_estrogen/cloaks/1/index.html")).unwrap(),
+            fs::read_to_string(dir.join("1/index.html")).unwrap(),
             "<html>second</html>"
         );
-        assert!(fs::read_to_string(dist.join("_estrogen/injector.js"))
+        assert!(fs::read_to_string(dir.join(&served.runtime))
             .unwrap()
-            .contains("cloaks/1/index.html"));
+            .contains("1/index.html"));
         fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn a_set_path_and_api_are_used_and_checked() {
+        let temp = std::env::temp_dir().join(format!("estrogen-inj-path-{}", std::process::id()));
+        fs::remove_dir_all(&temp).ok();
+        let dist = temp.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("index.html"), "<html><body></body></html>").unwrap();
+        let page = temp.join("cover.html");
+        fs::write(&page, "<html>cover</html>").unwrap();
+        let conf = InjectorConfig {
+            enabled: true,
+            cloaks: vec![page],
+            path: Some("static/ui".into()),
+            api: Some("siteOverlay".into()),
+            ..Default::default()
+        };
+        inject_into_dist(&dist, &conf, false).unwrap();
+        let served = names(&conf);
+        assert_eq!(served.dir, PathBuf::from("static/ui"));
+        let runtime = fs::read_to_string(dist.join("static/ui").join(&served.runtime)).unwrap();
+        assert!(runtime.contains("\"api\":\"siteOverlay\""));
+        assert!(dist.join("static/ui/0/index.html").exists());
+        for bad in ["../up", "/abs", "", "a b"] {
+            let c = InjectorConfig {
+                path: Some(bad.into()),
+                ..conf.clone()
+            };
+            assert!(inject_into_dist(&dist, &c, true).is_err(), "{bad}");
+        }
+        for bad in ["1x", "a-b", "a.b"] {
+            let c = InjectorConfig {
+                api: Some(bad.into()),
+                ..conf.clone()
+            };
+            assert!(inject_into_dist(&dist, &c, true).is_err(), "{bad}");
+        }
+        fs::remove_dir_all(&temp).ok();
+    }
+
+    #[test]
+    fn the_derived_names_are_stable_and_differ_by_site() {
+        let a = InjectorConfig {
+            cloaks: vec![PathBuf::from("/site-a/cloaks")],
+            ..Default::default()
+        };
+        let b = InjectorConfig {
+            cloaks: vec![PathBuf::from("/site-b/cloaks")],
+            ..Default::default()
+        };
+        assert_eq!(names(&a), names(&a));
+        assert_ne!(names(&a).dir, names(&b).dir);
+        assert!(names(&a).dir.to_string_lossy().starts_with('_'));
     }
 
     #[test]

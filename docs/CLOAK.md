@@ -208,8 +208,8 @@ so a stale `dist/` directory cannot hide changes to the components.
 ## Live injector
 
 The injector is off by default. When enabled, estrogen rewrites the output
-directory first, copies the selected frontend builds to `_estrogen/cloaks/`,
-writes `_estrogen/injector.js`, and inserts a loader immediately before the
+directory first, copies the selected frontend builds into one served
+directory, writes the runtime there, and inserts a loader immediately before the
 selected HTML page's first script tag. On a script-free page it inserts the
 loader before the closing head or body tag.
 
@@ -222,6 +222,14 @@ service worker with a fixed scope may still need app-specific routing work.
 Use `mount` to cover one decoy region while leaving the surrounding page chrome
 visible. Without `mount`, the overlay fills the viewport. For a mounted overlay,
 the selected element must have a useful width and height.
+
+Nothing the injector serves names estrogen. The directory is `_` and 8 hex
+digits, the runtime is 8 hex digits and `.js`, and the frontends sit at `0/`,
+`1/` and so on inside it. The name is a hash of the injector config and the
+cloak inputs' absolute paths, so it stays the same from run to run of one
+checkout and differs from site to site. `path` sets it instead. The loader is a
+plain `<script src="...">`, and a second run that finds it, or the
+`data-estrogen-injector` loader of 0.5.5 and earlier, adds no other.
 
 ### CLI
 
@@ -247,9 +255,13 @@ target = 'index.html'
 cloaks = ['../cloaks/decoy/dist', '../cloaks/alternate.html']
 shortcut = 'Ctrl+E'
 mount = '#decoy'
+path = 'static/overlay'
+api = 'siteOverlay'
 ```
 
-Paths inside `cloaks` resolve relative to the TOML config file. The target
+`path` and `api` are optional; the CLI equivalents are `--cloak-path <dir>` and
+`--cloak-api <name>`. Paths inside `cloaks` resolve relative to the TOML config
+file. The target
 always resolves relative to the built output directory.
 
 ### JavaScript config and build plugins
@@ -276,24 +288,26 @@ JavaScript or the CLI resolve against the process working directory.
 ### Frontend requirements
 
 Build frontend assets with relative public URLs when possible. For example,
-Vite's `base: './'` lets its generated imports and assets resolve inside
-`_estrogen/cloaks/0/`. estrogen rewrites absolute URLs in static HTML and CSS
+Vite's `base: './'` lets its generated imports and assets resolve inside the
+frontend's copy at `<dir>/0/`. estrogen rewrites absolute URLs in static HTML and CSS
 that refer to files present in the copied frontend. Dynamically constructed
 URLs and server-side routes need a frontend-specific base or deployment route.
 
-The output host must serve `_estrogen/` from the same origin. Content Security
+The output host must serve the injector directory from the same origin. Content Security
 Policy must allow the added script and same-origin frames. The iframe is not
 sandboxed; treat the frontend as trusted code belonging to the site. A browser
 may reserve some shortcuts before the page receives a keydown event; choose
 another shortcut where necessary.
 
-The runtime also exposes `window.estrogenInjector` with `show(index)`, `hide()`,
-`toggle()` and `select(index)` methods. Indexes start at zero, using the order
+With `api = 'siteOverlay'` (`--cloak-api siteOverlay`), the runtime exposes
+`window.siteOverlay` with `show(index)`, `hide()`, `toggle()` and
+`select(index)` methods. Without it, the runtime sets no global; 0.5.5 and
+earlier always set `window.estrogenInjector`. Indexes start at zero, using the order
 of `cloaks` inputs or the sorted contents of a collection folder.
 
 Fracital's decoy fleet uses per-host, digest-derived loader and app paths in
 `src/server/cloak-endpoints.ts`. Its plain decoy response must not expose a
-real app or common entrypoint. The generic `_estrogen/` injector is not
+real app or common entrypoint. The generic injector is not
 a drop-in replacement for Fracital's routing. Keep its existing host-aware
 middleware and loader until a replacement is tested against its decoy hosts.
 

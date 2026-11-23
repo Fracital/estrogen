@@ -94,15 +94,26 @@ try {
 			second,
 			'--cloaks',
 			reactFrontend,
+			'--cloak-api',
+			'siteOverlay',
 			dist,
 		],
 		{ stdio: 'pipe' },
 	);
 	const html = readFileSync(join(dist, 'nested/index.html'), 'utf8');
-	assert.equal((html.match(/data-estrogen-injector/g) ?? []).length, 1);
-	assert.match(html, /\.\.\/_estrogen\/injector\.js/);
+	const loaders = [
+		...html.matchAll(
+			/<script src="\.\.\/(_[0-9a-f]{8})\/([0-9a-f]{8}\.js)"><\/script>/g,
+		),
+	];
+	assert.equal(loaders.length, 1, html);
+	const [, servedDir, runtimeFile] = loaders[0];
+	const runtime = readFileSync(join(dist, servedDir, runtimeFile), 'utf8');
+	// Nothing the decoy page serves names the tool that built it.
+	for (const text of [html, runtime])
+		assert.equal(/estrogen/i.test(text), false, text);
 	assert.match(
-		readFileSync(join(dist, '_estrogen/cloaks/0/assets/main.js'), 'utf8'),
+		readFileSync(join(dist, servedDir, '0/assets/main.js'), 'utf8'),
 		/cloak ready/,
 	);
 
@@ -184,16 +195,18 @@ try {
 	await send('Page.addScriptToEvaluateOnNewDocument', {
 		source: `
 			window.__liveRoots = new WeakMap();
+			window.__liveHosts = [];
 			const attach = Element.prototype.attachShadow;
 			Element.prototype.attachShadow = function(options) {
 				const root = attach.call(this, options);
 				window.__liveRoots.set(this, root);
+				window.__liveHosts.push(this);
 				return root;
 			};
 		`,
 	});
 	await send('Page.navigate', { url: `${base}/nested/index.html` });
-	await until('window.decoyReady && !!window.estrogenInjector');
+	await until('window.decoyReady && !!window.siteOverlay');
 	assert.equal(
 		await evaluate('document.querySelector("#decoy").textContent'),
 		'decoy visible',
@@ -202,20 +215,18 @@ try {
 		await evaluate('document.querySelector("#chrome").textContent'),
 		'decoy chrome',
 	);
-	assert.equal(
-		await evaluate('document.querySelector("#estrogen-live-injector")'),
-		null,
-	);
+	assert.equal(await evaluate('__liveHosts[0].isConnected'), false);
+	assert.equal(await evaluate('typeof window.estrogenInjector'), 'undefined');
 
 	const fire = `window.dispatchEvent(new KeyboardEvent('keydown', { key:'e', ctrlKey:true, bubbles:true, cancelable:true }))`;
 	await evaluate(fire);
 	await until(`(() => {
-		const host = document.querySelector('#estrogen-live-injector');
+		const host = __liveHosts[0];
 		const frame = host && __liveRoots.get(host)?.querySelector('iframe');
 		return frame?.contentDocument?.querySelector('#app')?.textContent === 'cloak ready 42';
 	})()`);
 	const result = await evaluate(`(() => {
-		const host = document.querySelector('#estrogen-live-injector');
+		const host = __liveHosts[0];
 		const frame = __liveRoots.get(host).querySelector('iframe');
 		const app = frame.contentDocument.querySelector('#app');
 		return {
@@ -226,7 +237,7 @@ try {
 			shown: getComputedStyle(host).display !== 'none',
 			module: app.textContent,
 			css: getComputedStyle(app).color,
-			pages: window.estrogenInjector.pages.length,
+			pages: window.siteOverlay.pages.length,
 		};
 	})()`);
 	assert.deepEqual(result, {
@@ -240,25 +251,23 @@ try {
 		pages: 3,
 	});
 	await evaluate(`(() => {
-		const host = document.querySelector('#estrogen-live-injector');
+		const host = __liveHosts[0];
 		const frame = __liveRoots.get(host).querySelector('iframe');
 		frame.contentWindow.dispatchEvent(new KeyboardEvent('keydown', { key:'e', ctrlKey:true, bubbles:true, cancelable:true }));
 	})()`);
 	assert.equal(
-		await evaluate(
-			'getComputedStyle(document.querySelector("#estrogen-live-injector")).display',
-		),
+		await evaluate('getComputedStyle(__liveHosts[0]).display'),
 		'none',
 	);
-	await evaluate('window.estrogenInjector.select(1)');
+	await evaluate('window.siteOverlay.select(1)');
 	await until(`(() => {
-		const host = document.querySelector('#estrogen-live-injector');
+		const host = __liveHosts[0];
 		const frame = __liveRoots.get(host).querySelector('iframe');
 		return frame?.contentDocument?.querySelector('#alternative')?.textContent === 'alternate frontend';
 	})()`);
-	await evaluate('window.estrogenInjector.select(2)');
+	await evaluate('window.siteOverlay.select(2)');
 	await until(`(() => {
-			const host = document.querySelector('#estrogen-live-injector');
+			const host = __liveHosts[0];
 			const frame = __liveRoots.get(host).querySelector('iframe');
 			return frame?.contentDocument?.querySelector('#react-message')?.textContent === 'React ready 7';
 		})()`);

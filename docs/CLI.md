@@ -39,8 +39,10 @@ a directory is the intended use; do not call `estrogen` once per file from a she
 ## Options
 
 The optional full-page frontend injector uses `--cloak-target`, repeated
-`--cloaks` inputs, `--cloak-shortcut`, and `--cloak-mount`. These settings do
-not run unless enabled. See [Text cloak and live injector](CLOAK.md) for
+`--cloaks` inputs, `--cloak-shortcut`, `--cloak-mount`, `--cloak-path` (the
+served directory, by default a name derived from the config) and `--cloak-api`
+(a global for the overlay API, by default none). These settings do not run
+unless enabled. See [Text cloak and live injector](CLOAK.md) for
 commands, configuration, runtime behavior and folder input rules.
 
 `-c`, `--config <file>`

@@ -64,6 +64,16 @@ pub struct Common {
     #[arg(long = "cloak-mount", value_name = "CSS_SELECTOR")]
     pub cloak_mount: Option<String>,
 
+    /// The served directory for the overlay runtime and frontends, relative to
+    /// each dist. By default a name derived from the injector config
+    #[arg(long = "cloak-path", value_name = "DIR")]
+    pub cloak_path: Option<String>,
+
+    /// Expose the overlay's show, hide, toggle and select API on this global.
+    /// By default no global is set
+    #[arg(long = "cloak-api", value_name = "NAME")]
+    pub cloak_api: Option<String>,
+
     /// estrogen config file (TOML): per-site names, canary list, vendor inputs.
     #[arg(short = 'c', long = "config", value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -343,6 +353,12 @@ impl Cli {
         if let Some(mount) = &common.cloak_mount {
             options.injector.mount = Some(mount.clone());
             options.injector.enabled = true;
+        }
+        if let Some(path) = &common.cloak_path {
+            options.injector.path = Some(path.clone());
+        }
+        if let Some(api) = &common.cloak_api {
+            options.injector.api = Some(api.clone());
         }
 
         Ok(options)
