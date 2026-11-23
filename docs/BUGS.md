@@ -532,3 +532,37 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   in `keep` (`keep = ["scripts/stomp/"]`), which keeps the path and every
   reference to it while the names inside the files are still renamed, and the
   error for a text file names `keep_files`. A test covers both.
+
+### 41. A canary in a regex literal ships plain outside the VM
+
+- Found by: powerMouse, STomp demo re-gate on the 0.5.5 release candidate,
+  2026-11-23.
+- Symptom: `<script>console.log(/wisp/i.test(self.name));</script>` with a
+  `wisp` canary fails with `canary still present`. The same regex in an
+  external chunk the VM declines, or with `--no-vm`, fails the same way. With
+  a `stomp` canary, `/stomp/i` in an inline script also misses the proxy rename
+  it gets with no canary list, since a body holding a canary takes the app
+  transform; that leaves the `stomp`, `__stomp` and `epoxy` hits in the demo's
+  `fp-probe.html`.
+- Cause: the literal pool follows the reference's `collectEdits`, which leaves
+  regex literals as written. The VM pools a pattern as a constant, so only VM
+  chunks hid it.
+- Fix: ships in 0.5.5. The literal pool replaces a regex literal with
+  `new /(?:)/.constructor(NAME(i),"flags")`, the pattern from the pool and the
+  flags plain. The constructor comes off an empty regex, not the `RegExp`
+  global a local binding could shadow. A node test runs a script with a
+  shadowed `RegExp`, `return/re/`, escaped slashes, the `g`, `u` and named
+  group forms and per-loop `lastIndex` through the pass and compares every
+  value with the original. Both repros, and powerMouse's own repro pages,
+  pass.
+
+### 42. `--check` says no file was written
+
+- Found by: powerMouse, STomp demo re-gate on the 0.5.5 release candidate,
+  2026-11-23.
+- Symptom: `--check` with several canary hits prints
+  `N canary hits in M files, so no file was written:`, though `--check` never
+  writes.
+- Fix: ships in 0.5.5. Under `--check` the line reads
+  `N canary hits in M files:`. A run with a single hit still prints the one
+  hit, as before, with no count line.
