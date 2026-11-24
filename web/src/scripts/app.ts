@@ -107,6 +107,8 @@ interface OutputFile {
 }
 
 const obfuscateBtn = byId<HTMLButtonElement>('obfuscateBtn');
+const obfuscateOutputBtn = byId<HTMLButtonElement>('obfuscateOutputBtn');
+const obfuscateButtons = [obfuscateBtn, obfuscateOutputBtn];
 const outputArea = byId<HTMLTextAreaElement>('output');
 const runSummary = byId('runSummary');
 const downloadBtn = byId<HTMLButtonElement>('downloadBtn');
@@ -461,7 +463,9 @@ function runObfuscate(): void {
 	}
 }
 
-obfuscateBtn.addEventListener('click', runObfuscate);
+for (const button of obfuscateButtons) {
+	button.addEventListener('click', runObfuscate);
+}
 
 // Reset -------------------------------------------------------------------
 
@@ -757,8 +761,10 @@ init()
 	})
 	.catch((err) => {
 		const message = err instanceof Error ? err.message : String(err);
-		obfuscateBtn.disabled = true;
-		obfuscateBtn.textContent = 'engine failed';
+		for (const button of obfuscateButtons) {
+			button.disabled = true;
+			button.textContent = 'engine failed';
+		}
 		runSummary.textContent = message;
 		console.error(err);
 	});

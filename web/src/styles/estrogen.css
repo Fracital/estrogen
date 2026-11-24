@@ -648,7 +648,7 @@ h2 + .holo-list > li:first-child {
 	background: rgba(51, 181, 229, 0.31);
 }
 
-/* The action bar under the options. */
+/* The upload pane's download control. The editor and output use .output-meta under the box. */
 .bar {
 	display: flex;
 	gap: 10px;
@@ -660,10 +660,6 @@ h2 + .holo-list > li:first-child {
 .bar button {
 	margin: 0;
 }
-.pane[data-pane='output'].active ~ .bar #obfuscateBtn {
-	display: none;
-}
-
 .faq {
 	margin-bottom: 8px;
 }

@@ -94,6 +94,10 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 				<div class="editor-wrap">
 					<textarea id="editor"></textarea>
 				</div>
+				<div class="output-meta">
+					<button id="resetBtn" type="button">Reset</button>
+					<button id="obfuscateBtn" type="button">Obfuscate</button>
+				</div>
 			</div>
 
 			<div class="pane" data-pane="upload">
@@ -168,6 +172,7 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 						>Download .js.map</button
 					>
 					<button id="downloadAllBtn" disabled type="button">Download .zip</button>
+					<button id="obfuscateOutputBtn" type="button">Obfuscate</button>
 				</div>
 			</div>
 
@@ -236,10 +241,6 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 				</li>
 			</ul>
 
-			<div class="bar">
-				<button id="resetBtn" type="button">Reset</button>
-				<button id="obfuscateBtn" type="button">Obfuscate</button>
-			</div>
 		</section>
 
 		<h2>FAQ</h2>
