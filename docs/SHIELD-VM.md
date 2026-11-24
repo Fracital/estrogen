@@ -397,7 +397,11 @@ falls back. The subset:
   destructuring target (`[super.x] = a`, `({ a: super[k] } = o)`, a rest
   element) checks `this` and evaluates its key before the iterator step or
   property read that produces its value; a `for (super.x of ...)` head does
-  both after each `next`. `super.m?.()`, `super[k]?.x` and a tagged template
+  both after each `next`. `delete super.x` and `delete super[k]` compile to
+  DELETE_SUPER, which throws V8's ReferenceError
+  `Unsupported reference to 'super'` after a computed key evaluates. It checks
+  no `this`, converts no key and reads no property, so it throws that error
+  before `super()` too. `super.m?.()`, `super[k]?.x` and a tagged template
   on a `super` member keep `this` as the receiver. A read of a null prototype
   throws "Cannot read properties of null", a write "Cannot set properties of
   null". A failed strict write throws V8's text for the cause: a read-only
@@ -533,6 +537,22 @@ falls back. The subset:
   defaults, nesting, and `...rest`). Array patterns walk the iterator protocol,
   so a string, Set, or Map destructures like the engine does. A destructuring
   leaf can be a nested pattern or, for an assignment, an identifier or a member.
+  An array pattern closes its iterator as IteratorClose does. GET_ITERATOR's
+  record carries the spec's `[[Done]]` flag: a step sets it while `next`,
+  `done` and `value` run and clears it once they succeed, so an iterator that
+  finished or threw is not stepped again and not closed. An elision steps
+  with ITER_SKIP, which reads no `value`. The pattern runs under an iterator
+  handler (`DUP`, `PUSH_ITERATOR`), so a throw from a target, a default, a
+  nested pattern or an object pattern's null check, and a generator
+  `return()` at a `yield` in a default, close the iterator, and a close error
+  never replaces the pending throw. ITER_CLOSE ends the pattern: it pops the
+  handler and record and closes an unfinished iterator, and there a failing
+  `return` getter, call or primitive result throws (V8's message for the
+  last is `Iterator result 1 is not an object`). A member target of a
+  destructuring assignment (`[o.p.x] = it`, `({ a: o[k] } = v)`, a rest
+  element) evaluates its object and raw key before the step or property read,
+  and converts the key at the store, as V8 does; an object pattern's computed
+  key converts before that target evaluates.
   The `...rest` of an object with a computed key before it builds its
   excluded-key set at runtime. A destructured parameter without a default counts
   toward `Function.length`; a rest parameter can itself be a pattern.
@@ -540,14 +560,23 @@ falls back. The subset:
   than a fresh binding: a member (`for (obj.k of it)`), an outer variable
   (`for (x of it)`), or a destructuring pattern over existing targets
   (`for ([a, b] of pairs)`). Each iteration stores the yielded value into that
-  place, so no new binding is made.
+  place, so no new binding is made. The loop's iterator handler is pushed
+  before the head binds, so a head whose setter, reference or pattern throws
+  closes the loop's iterator, as it does in a `for await` head.
 - Generators: a `function*` declaration or expression runs on the runtime's
   generator driver. Calling it returns a generator object; `next(v)` runs the
   body to the next `yield` or the end, `yield` suspends with its value and
   resumes with the value `next` was given, and spread, `for`/`of`, and manual
   `next`/`return` all consume it (a `for`/`of` break calls the generator's
   `return`). `yield*` delegates to another iterator, forwarding its values and
-  return. The body may use `try`, `for`/`of`, or `for`/`in`, including with a
+  return. It reads the delegate's `next` once and hands each result that is
+  not done to the consumer as the same object, reading no `value`, as a sync
+  generator does. A delegate with no `throw` is closed through GetMethod with
+  the object check, then the yield* throws
+  `The iterator does not provide a 'throw' method.`. A non-iterable operand,
+  a method that is not callable, a result that is not an object and a
+  throwing `done` getter all throw at the yield*, inside the body, where a
+  `catch` around it takes them. The body may use `try`, `for`/`of`, or `for`/`in`, including with a
   `yield` inside: the frame persists across the yield, so its handler stack
   survives intact. A consumer `return()` at a suspension runs the pending
   `finally` (which may itself yield, or `break` and override the return) and
@@ -600,8 +629,7 @@ falls back. The subset:
 Falls back (declines, so the literal and name passes run instead):
 
 - A decorated class. Node 24 rejects decorators, so there is no native
-  behavior to match. `delete super.x` also declines; V8 throws a
-  ReferenceError for it. A computed method, field, getter, or setter
+  behavior to match. A computed method, field, getter, or setter
   key compiles, each key expression evaluated and converted to a property key
   (TO_PROPERTY_KEY) in source order into the array BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
   including a symbol key, whose `get <key>`/`set <key>` name renders a symbol as
@@ -907,7 +935,7 @@ does, is still a large amount of further work. In rough dependency order:
    still needs a port. A real Vite graph also has
    third-party code with unsupported syntax, so the main estro.help editor
    bundle still uses literal-pool fallback.
-4. The rest of the class surface: `delete super.x`. Private members
+4. The class surface is done. `delete super.x`, private members
    (fields, methods, accessors, static members, `#x in obj`), computed method,
    field, getter, and setter keys, `async` and
    generator methods, a spread in `super()`, an anonymous class expression

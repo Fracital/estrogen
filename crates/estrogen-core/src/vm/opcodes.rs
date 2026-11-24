@@ -206,6 +206,14 @@ pub const OP_NAMES: &[&str] = &[
     // from the stack, into its global. The operand is the name's constant
     // index; the wrapper's accessors do the write.
     "DEFINE_GLOBAL_FUNC",
+    // Estrogen extension: an array pattern elision, which steps the iterator
+    // on top of the stack without reading the result's value.
+    "ITER_SKIP",
+    // Estrogen extension: the end of an array pattern. It pops the pattern's
+    // iterator handler and record, and closes an iterator not yet done.
+    "ITER_CLOSE",
+    // Estrogen extension: `delete super.x`, which throws a ReferenceError.
+    "DELETE_SUPER",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -385,7 +393,12 @@ pub fn arity(name: &str) -> usize {
         | "SUPER_SET_DYN_SLOPPY"
         | "TO_NUMERIC"
         | "INC"
-        | "DEC" => 0,
+        | "DEC"
+        // Step or close the iterator record on top of the stack; no operand.
+        | "ITER_SKIP"
+        | "ITER_CLOSE"
+        // Throws; no operand.
+        | "DELETE_SUPER" => 0,
         other => panic!("estrogen vm: unknown opcode {other}"),
     }
 }

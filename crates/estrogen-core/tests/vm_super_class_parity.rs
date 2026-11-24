@@ -373,10 +373,11 @@ fn anonymous_class_names_match_native() {
     check(CLASS_NAMES);
 }
 
-/// `delete super.x` always throws a ReferenceError in V8. The VM has no
-/// opcode for that throw, so it declines rather than miscompile.
+/// `delete super.x` always throws a ReferenceError in V8. The VM compiles it
+/// to DELETE_SUPER instead of declining; vm_iterator_close_parity.rs checks
+/// the throw and the computed key order against node.
 #[test]
-fn delete_through_super_declines() {
+fn delete_through_super_compiles() {
     let options = Options::default();
     for body in ["delete super.x", "delete super[k]"] {
         let source =
@@ -384,8 +385,8 @@ fn delete_through_super_declines() {
         let outcome =
             try_compile_chunk_reporting(&source, &options, None, false).expect("compile error");
         assert!(
-            matches!(outcome, VmOutcome::Declined(_)),
-            "expected a fallback for {body}"
+            !matches!(outcome, VmOutcome::Declined(_)),
+            "expected {body} to compile"
         );
     }
 }

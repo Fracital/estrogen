@@ -628,7 +628,8 @@
 				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++, OP_REQUIRE_OBJECT = _n++,
 				OP_MAKE_METHOD = _n++, OP_SUPER_SET_DYN_SLOPPY = _n++,
 				OP_TO_NUMERIC = _n++, OP_INC = _n++, OP_DEC = _n++,
-				OP_USING_ADD = _n++, OP_DISPOSE = _n++, OP_DEFINE_GLOBAL_FUNC = _n++;
+				OP_USING_ADD = _n++, OP_DISPOSE = _n++, OP_DEFINE_GLOBAL_FUNC = _n++, OP_ITER_SKIP = _n++,
+				OP_ITER_CLOSE = _n++, OP_DELETE_SUPER = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -1784,6 +1785,11 @@
 	HANDLERS[OP_SUPER_SET_DYN_SLOPPY] = (frame) => {
 		superPutDyn(frame, 0);
 	};
+	// `delete super.x` and `delete super[k]`, after a computed key evaluates.
+	// V8 throws without checking `this` or reading the property.
+	HANDLERS[OP_DELETE_SUPER] = () => {
+		throw new ReferenceError("Unsupported reference to 'super'");
+	};
 	HANDLERS[OP_SUPER_GET] = (frame, arg, consts) => {
 		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 		const key = consts[arg];
@@ -2182,13 +2188,18 @@
 		}
 	};
 	// Iterator records cache the next method once, as GetIterator does. Their
-	// close method implements IteratorClose for exceptional loop completion.
+	// close method implements IteratorClose: GetMethod(iterator, "return"),
+	// its call and the object check, whose errors a pending throw replaces.
+	// `done` is the record's [[Done]]; destructuring sets it while a step is
+	// pending and once the iterator finishes, and a done record is not closed.
 	HANDLERS[OP_GET_ITERATOR] = (frame, arg, consts) => {
 		const iterator = openIterator(frame, consts, frame.stack.pop());
 		const next = iterator.next;
 		frame.stack.push({
+			done: false,
 			nextStep: () => step(next, iterator),
 			close(originalError, isThrow) {
+				if (this.done) return;
 				try {
 					const method = iterator.return;
 					if (method != null) step(method, iterator);
@@ -2371,22 +2382,44 @@
 	};
 	// Array destructuring steps. The iterator wrapper (from GET_ITERATOR) stays
 	// on the stack so later elements keep pulling from it; the value, or the
-	// remaining values as an array, is pushed above it.
+	// remaining values as an array, is pushed above it. A step runs only while
+	// the record is not done and marks it done until `next`, `done` and, when
+	// `read` is set, `value` succeed, so an iterator that finished or threw is
+	// neither stepped again nor closed. It returns the value, or the record
+	// itself once the iterator is done. An iterator handler over the pattern
+	// closes it on an abrupt completion.
+	// Pruned with ITER_NEXT_PUSH ITER_REST_PUSH ITER_SKIP
+	const iterStep = (record, read) => {
+		if (record.done) return record;
+		record.done = true;
+		const item = record.nextStep();
+		if (item.done) return record;
+		const value = read && item.value;
+		record.done = false;
+		return value;
+	};
 	HANDLERS[OP_ITER_NEXT_PUSH] = (frame) => {
 		const s = frame.stack;
-		const item = s[s.length - 1].nextStep();
-		s.push(item.done ? undefined : item.value);
+		const record = s[s.length - 1];
+		const value = iterStep(record, 1);
+		s.push(value === record ? undefined : value);
+	};
+	// An elision steps without reading the result's value.
+	HANDLERS[OP_ITER_SKIP] = (frame) => {
+		iterStep(frame.stack[frame.stack.length - 1], 0);
 	};
 	HANDLERS[OP_ITER_REST_PUSH] = (frame) => {
 		const s = frame.stack;
-		const iterator = s[s.length - 1];
+		const record = s[s.length - 1];
 		const rest = [];
-		while (true) {
-			const item = iterator.nextStep();
-			if (item.done) break;
-			rest.push(item.value);
-		}
+		for (let value; (value = iterStep(record, 1)) !== record;) rest.push(value);
 		s.push(rest);
+	};
+	// The end of an array pattern: drop its iterator handler and record, and
+	// close an iterator the pattern did not finish, letting a close error out.
+	HANDLERS[OP_ITER_CLOSE] = (frame) => {
+		frame.handlers.pop();
+		frame.stack.pop().close();
 	};
 	// Object rest: a new object with the source's own enumerable keys minus the
 	// ones already bound. OBJ_REST reads the excluded names from a JSON const;
@@ -2578,7 +2611,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110000111';
+			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110000111000';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -3654,9 +3687,11 @@
 		function makeGenerator(frame, fn) {
 			let done = false;
 			let started = false;
-			// The iterator of an active `yield*`, or null. While set, next/throw/
-			// return forward to it instead of the frame.
+			// The iterator of an active `yield*`, or null, and its next method,
+			// read once. While set, next/throw/return forward to it instead of
+			// the frame.
 			let delegate = null;
+			let delegateNext;
 
 			// Run the frame to the next suspend. A plain yield yields its value; a
 			// yield* starts delegating to the iterable's iterator.
@@ -3670,7 +3705,15 @@
 				}
 				if (sig.type === SIG_YIELD) return { value: sig.value, done: false };
 				if (sig.type === SIG_YIELD_STAR) {
-					delegate = openIterator(frame, consts, sig.value);
+					// GetIterator throws at the yield*, inside the body. It reads
+					// the delegate's next method once.
+					try {
+						const iterator = openIterator(frame, consts, sig.value);
+						delegateNext = iterator.next;
+						delegate = iterator;
+					} catch (error) {
+						return resumeFrame(error, 'throw');
+					}
 					return driveDelegate(undefined, 'next');
 				}
 				done = true;
@@ -3690,46 +3733,45 @@
 				return runStep();
 			}
 
-			// Forward one next/throw/return into the active delegate. On a normal
-			// result it yields the delegate's value; when the delegate is done it
-			// resumes the frame with the delegate's return value as the yield*
-			// result (mode next), or ends this generator (mode return).
+			// Forward one next/throw/return into the active delegate. A result
+			// that is not done is yielded as it is, without reading its value.
+			// A done one resumes the frame with its value as the yield* result
+			// (next, throw), or returns it from this generator (return), which
+			// runs the frame's pending finally blocks and iterator closes. A
+			// missing throw method closes the delegate, then throws. Every error
+			// lands at the yield*, inside the body; a method that is not
+			// callable gets V8's message for the yield* site.
 			function driveDelegate(value, mode) {
+				const iterator = delegate;
+				const method = (key) => {
+					const fn = iterator[key];
+					return fn == null ? undefined : callee(frame, consts, 1, fn);
+				};
 				let result;
 				try {
-					if (mode === 'throw') {
-						const thrower = getMethod(delegate, 'throw');
-						if (!thrower) {
-							// IteratorClose, then V8's TypeError for the missing throw.
-							const closer = getMethod(delegate, 'return');
-							if (closer) step(closer, delegate);
-							throw new TypeError(NO_THROW_METHOD);
-						}
-						result = step(thrower, delegate, [value]);
-					} else if (mode === 'return') {
-						const closer = getMethod(delegate, 'return');
-						if (!closer) {
-							delegate = null;
-							return returnFromFrame(value);
-						}
-						result = step(closer, delegate, [value]);
-					} else {
-						result = step(delegate.next, delegate, [value]);
-					}
+					const fn =
+						mode === 'next'
+							? callee(frame, consts, 1, delegateNext)
+							: method(mode);
+					if (fn !== undefined) {
+						result = step(fn, iterator, [value]);
+						if (!result.done) return result;
+						result = result.value;
+					} else if (mode === 'throw') {
+						// IteratorClose, then V8's TypeError for the missing throw.
+						const closer = method('return');
+						if (closer !== undefined) step(closer, iterator);
+						throw new TypeError(NO_THROW_METHOD);
+					} else result = value;
 				} catch (error) {
 					// Each TypeError above is thrown at the yield*, inside the body.
 					delegate = null;
 					return resumeFrame(error, 'throw');
 				}
-				if (result.done) {
-					delegate = null;
-					// A delegate that finished a return leaves the yield* with a
-					// return completion, which runs this frame's pending finally
-					// blocks and iterator closes on the way out.
-					if (mode === 'return') return returnFromFrame(result.value);
-					return resumeFrame(result.value, 'next');
-				}
-				return { value: result.value, done: false };
+				delegate = null;
+				return mode === 'return'
+					? returnFromFrame(result)
+					: resumeFrame(result, 'next');
 			}
 
 			function resume(value, mode) {

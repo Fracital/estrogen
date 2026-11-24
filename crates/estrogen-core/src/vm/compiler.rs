@@ -2562,14 +2562,27 @@ impl Compiler {
             handler_active: false,
         });
         let mut using_value = None;
+        // Push an iterator handler over the head and the body. On any abrupt
+        // completion that unwinds past it (a throw from the head's binding or
+        // assignment or from the body, a return, or a break/continue routed
+        // through the finally trampoline) the runtime closes the iterator, in
+        // handler-stack order so a finally between the completion and the
+        // iterator runs first. A throw closes it with the throw flag (a close
+        // error is swallowed) and keeps propagating; normal per-iteration
+        // completion drops it with POP_HANDLER below.
+        let it_depth = self.scopes.len() - 1 - head_scope_index;
+        self.emit1("LOAD_SLOT", pack_addr(it_depth, iterator));
+        self.emit0("PUSH_ITERATOR");
+        self.push_handler(HandlerKind::Iterator);
         if lexical {
             self.open_scope();
             let head = head.expect("lexical head");
             let kind = lexical_kind(decl.expect("lexical decl").kind)?;
             match head_ident {
                 Some(name) if using_head.is_some() => {
-                    // Hold the value until the iterator handler is up, so a
-                    // value AddDisposableResource rejects closes the iterator.
+                    // Hold the value until the iteration's using region opens
+                    // after the head; a value AddDisposableResource rejects
+                    // closes the iterator through the handler pushed above.
                     let slot = self.add_local(name);
                     self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
                     let held = self.declare_temp();
@@ -2606,17 +2619,6 @@ impl Compiler {
             self.assign_leaf(target.expect("assignment target"), &PatternSource::plain())?;
         }
 
-        // Push an iterator handler over the body. On any abrupt completion that
-        // unwinds past it (a throw, a return, or a break/continue routed through
-        // the finally trampoline) the runtime closes the iterator, in handler-
-        // stack order so a finally between the completion and the iterator runs
-        // first. A throw closes it with the throw flag (a close error is
-        // swallowed) and keeps propagating; normal per-iteration completion drops
-        // it with POP_HANDLER below.
-        let it_depth = self.scopes.len() - 1 - head_scope_index;
-        self.emit1("LOAD_SLOT", pack_addr(it_depth, iterator));
-        self.emit0("PUSH_ITERATOR");
-        self.push_handler(HandlerKind::Iterator);
         // The loop body runs above its own iterator handler, so a jump out of
         // the body does not count that handler among the ones it crosses.
         let body_handler_base = self.fns.last().expect("frame").handlers.len();
@@ -3668,7 +3670,21 @@ impl Compiler {
                 self.emit0("POP");
                 self.emit0("PUSH_UNDEF");
             }
-            UnaryOperator::Delete => match &u.argument {
+            UnaryOperator::Delete => match strip_parens(&u.argument) {
+                // `delete super.x` throws a ReferenceError once a computed key
+                // evaluates. V8 neither checks `this` nor converts the key.
+                Expression::StaticMemberExpression(m)
+                    if matches!(m.object, Expression::Super(_)) =>
+                {
+                    self.emit0("DELETE_SUPER");
+                }
+                Expression::ComputedMemberExpression(m)
+                    if matches!(m.object, Expression::Super(_)) =>
+                {
+                    self.compile_expr(&m.expression)?;
+                    self.emit0("POP");
+                    self.emit0("DELETE_SUPER");
+                }
                 Expression::StaticMemberExpression(m) if !m.optional => {
                     self.compile_expr(&m.object)?;
                     let i = self.consts.add_str(m.property.name.as_str());
@@ -5001,14 +5017,11 @@ impl Compiler {
                 if let Some((label, tail)) = &source.array {
                     self.note_site(label, *tail);
                 }
-                self.emit0("GET_ITERATOR");
+                self.open_pattern_iterator();
                 let element = PatternSource::plain();
                 for element_pattern in &arr.elements {
                     match element_pattern {
-                        None => {
-                            self.emit0("ITER_NEXT_PUSH");
-                            self.emit0("POP");
-                        }
+                        None => self.emit0("ITER_SKIP"),
                         Some(target) => {
                             self.emit0("ITER_NEXT_PUSH");
                             self.destructure_binding(target, mode, &element)?;
@@ -5019,7 +5032,7 @@ impl Compiler {
                     self.emit0("ITER_REST_PUSH");
                     self.destructure_binding(&rest.argument, mode, &element)?;
                 }
-                self.emit0("POP");
+                self.close_pattern_iterator();
             }
             BindingPattern::ObjectPattern(obj) => {
                 let first = match obj.properties.first() {
@@ -5128,14 +5141,11 @@ impl Compiler {
                 if let Some((label, tail)) = &source.array {
                     self.note_site(label, *tail);
                 }
-                self.emit0("GET_ITERATOR");
+                self.open_pattern_iterator();
                 let element = PatternSource::plain();
                 for element_target in &arr.elements {
                     match element_target {
-                        None => {
-                            self.emit0("ITER_NEXT_PUSH");
-                            self.emit0("POP");
-                        }
+                        None => self.emit0("ITER_SKIP"),
                         Some(target) => {
                             let prepared = self.prepare_element_target(target)?;
                             self.emit0("ITER_NEXT_PUSH");
@@ -5144,11 +5154,10 @@ impl Compiler {
                     }
                 }
                 if let Some(rest) = &arr.rest {
-                    match super_member(&rest.target) {
-                        Some(me) => {
-                            let prepared = self.prepare_super_target(me)?;
+                    match self.prepare_target(&rest.target)? {
+                        Some(prepared) => {
                             self.emit0("ITER_REST_PUSH");
-                            self.store_super_target(prepared);
+                            self.store_target(prepared);
                         }
                         None => {
                             self.emit0("ITER_REST_PUSH");
@@ -5156,7 +5165,7 @@ impl Compiler {
                         }
                     }
                 }
-                self.emit0("POP");
+                self.close_pattern_iterator();
             }
             AssignmentTarget::ObjectAssignmentTarget(obj) => {
                 let first = match obj.properties.first() {
@@ -5204,16 +5213,16 @@ impl Compiler {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             self.emit0("DUP");
-                            // A `super` target is evaluated after the key and
+                            // A member target is evaluated after the key and
                             // before the property read; the key converts first.
-                            let is_super = maybe_default_super(&pp.binding).is_some();
+                            let is_member = maybe_default_member(&pp.binding).is_some();
                             let (key, prepared) = if pp.computed {
                                 let key = pp
                                     .name
                                     .as_expression()
                                     .ok_or(Unsupported("object assign computed key"))?;
                                 self.compile_expr(key)?;
-                                if is_super {
+                                if is_member {
                                     self.emit0("TO_PROPERTY_KEY");
                                 }
                                 let prepared = self.prepare_element_target(&pp.binding)?;
@@ -5239,11 +5248,10 @@ impl Compiler {
                 if let Some(rest) = &obj.rest {
                     let json = serde_json::to_string(&excluded).expect("string list serializes");
                     let index = self.consts.add_str(&json);
-                    match super_member(&rest.target) {
-                        Some(me) => {
-                            let prepared = self.prepare_super_target(me)?;
+                    match self.prepare_target(&rest.target)? {
+                        Some(prepared) => {
                             self.emit1("OBJ_REST", index as i64);
-                            self.store_super_target(prepared);
+                            self.store_target(prepared);
                         }
                         None => {
                             self.emit1("OBJ_REST", index as i64);
@@ -5261,19 +5269,19 @@ impl Compiler {
 
     /// One array or object element target, which may carry a default and may
     /// itself be a nested pattern. Value on top of the stack, consumed.
-    /// `prepared` is the `super` reference [`Self::prepare_element_target`]
+    /// `prepared` is the member reference [`Self::prepare_element_target`]
     /// evaluated before the value was read, which the value is stored through.
     fn assign_maybe_default(
         &mut self,
         mb: &AssignmentTargetMaybeDefault<'_>,
         source: &PatternSource,
-        prepared: Option<SuperRef>,
+        prepared: Option<TargetRef>,
     ) -> R<()> {
         if let Some(prepared) = prepared {
             if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) = mb {
                 self.apply_default(&wd.init, None)?;
             }
-            self.store_super_target(prepared);
+            self.store_target(prepared);
             return Ok(());
         }
         match mb {
@@ -5294,18 +5302,104 @@ impl Compiler {
         }
     }
 
-    /// Run the `this` check and computed key of a `super` element target
-    /// before its value is read, as V8 evaluates a destructuring target's
-    /// reference first. Any other target returns `None` and is evaluated at
-    /// the store, as before.
+    /// Evaluate the reference of a member element target before its value is
+    /// read, as a destructuring assignment evaluates a target that is not a
+    /// pattern first. Identifiers and nested patterns return `None` and are
+    /// evaluated at the store.
     fn prepare_element_target(
         &mut self,
         mb: &AssignmentTargetMaybeDefault<'_>,
-    ) -> R<Option<SuperRef>> {
-        match maybe_default_super(mb) {
-            Some(me) => Ok(Some(self.prepare_super_target(me)?)),
-            None => Ok(None),
+    ) -> R<Option<TargetRef>> {
+        match mb {
+            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => {
+                self.prepare_target(&wd.binding)
+            }
+            other => match other.as_assignment_target() {
+                Some(target) => self.prepare_target(target),
+                None => Ok(None),
+            },
         }
+    }
+
+    /// Evaluate a member target's reference: the `this` check and key of a
+    /// `super` member, or the object and raw computed key of any other, into
+    /// temps. The key converts at the store.
+    fn prepare_target(&mut self, target: &AssignmentTarget<'_>) -> R<Option<TargetRef>> {
+        if let Some(me) = super_member(target) {
+            return Ok(Some(TargetRef::Super(self.prepare_super_target(me)?)));
+        }
+        let Some(me) = target.as_member_expression() else {
+            return Ok(None);
+        };
+        if me.optional() {
+            return Err(Unsupported("optional assignment target"));
+        }
+        let object = self.declare_temp();
+        self.compile_expr(me.object())?;
+        self.emit1("INIT_SLOT", pack_addr(0, object));
+        Ok(Some(match me {
+            MemberExpression::StaticMemberExpression(m) => {
+                TargetRef::Named(object, m.property.name.as_str().to_string())
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                let key = self.declare_temp();
+                self.compile_expr(&m.expression)?;
+                self.emit1("INIT_SLOT", pack_addr(0, key));
+                TargetRef::Computed(object, key)
+            }
+            MemberExpression::PrivateFieldExpression(m) => {
+                TargetRef::Private(object, format!("#{}", m.field.name))
+            }
+        }))
+    }
+
+    /// Store the value on top of the stack through a prepared member
+    /// reference, consuming it.
+    fn store_target(&mut self, r: TargetRef) {
+        match r {
+            TargetRef::Super(r) => {
+                self.store_super_target(r);
+                return;
+            }
+            TargetRef::Named(object, name) => {
+                self.emit1("LOAD_SLOT", pack_addr(0, object));
+                self.emit0("SWAP");
+                let index = self.consts.add_str(&name);
+                self.emit1("SET_PROP", index as i64);
+            }
+            TargetRef::Computed(object, key) => {
+                let value = self.declare_temp();
+                self.emit1("INIT_SLOT", pack_addr(0, value));
+                self.emit1("LOAD_SLOT", pack_addr(0, object));
+                self.emit1("LOAD_SLOT", pack_addr(0, key));
+                self.emit1("LOAD_SLOT", pack_addr(0, value));
+                self.emit0("SET_PROP_DYN");
+            }
+            TargetRef::Private(object, name) => {
+                self.emit1("LOAD_SLOT", pack_addr(0, object));
+                self.emit0("SWAP");
+                let index = self.consts.add_str(&name);
+                self.emit1("SET_PRIVATE", index as i64);
+            }
+        }
+        self.emit0("POP");
+    }
+
+    /// Start an array pattern over the value on top of the stack: get its
+    /// iterator record and put an iterator handler over the pattern, so an
+    /// abrupt completion inside it closes an iterator it has not finished.
+    fn open_pattern_iterator(&mut self) {
+        self.emit0("GET_ITERATOR");
+        self.emit0("DUP");
+        self.emit0("PUSH_ITERATOR");
+        self.push_handler(HandlerKind::Iterator);
+    }
+
+    /// End an array pattern: drop its handler and record, closing the
+    /// iterator when the pattern did not finish it.
+    fn close_pattern_iterator(&mut self) {
+        self.emit0("ITER_CLOSE");
+        self.pop_handler();
     }
 
     /// Store the value on top of the stack into an assignment target, consuming
@@ -6092,6 +6186,17 @@ enum SuperRef {
     Computed(usize),
 }
 
+/// A destructuring assignment target whose reference evaluated before its
+/// value was read: a `super` member, or the temp slot holding the object
+/// with the property name, the temp slot of the raw computed key, or the
+/// private name.
+enum TargetRef {
+    Super(SuperRef),
+    Named(usize, String),
+    Computed(usize, usize),
+    Private(usize, String),
+}
+
 /// The `super.x` or `super[x]` member a target names, if it is one.
 fn super_member<'b, 'a>(target: &'b AssignmentTarget<'a>) -> Option<&'b MemberExpression<'a>> {
     target
@@ -6099,13 +6204,17 @@ fn super_member<'b, 'a>(target: &'b AssignmentTarget<'a>) -> Option<&'b MemberEx
         .filter(|me| matches!(me.object(), Expression::Super(_)))
 }
 
-/// The `super` member an element target names, under any default.
-fn maybe_default_super<'b, 'a>(
+/// The member an element target names, under any default.
+fn maybe_default_member<'b, 'a>(
     mb: &'b AssignmentTargetMaybeDefault<'a>,
 ) -> Option<&'b MemberExpression<'a>> {
     match mb {
-        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => super_member(&wd.binding),
-        other => other.as_assignment_target().and_then(super_member),
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => {
+            wd.binding.as_member_expression()
+        }
+        other => other
+            .as_assignment_target()
+            .and_then(|t| t.as_member_expression()),
     }
 }
 

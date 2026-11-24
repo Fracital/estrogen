@@ -205,10 +205,7 @@ as finished without testing the actual framework integrations.
   The shield's `SUPER_GET_DYN` and `SUPER_SET_DYN` now have handlers. A
   static field initializer now looks up `super` through the class instead of
   the prototype, and `super.x` before `super()` throws V8's ReferenceError.
-  Decorators stay out of scope, since Node 24 rejects them, and
-  `delete super.x` still declines. Array destructuring and `for...of` heads
-  in the VM do not call an unfinished iterator's `return()`, for any target;
-  that gap predates this work and the fixtures avoid it.
+  Decorators stay out of scope, since Node 24 rejects them.
 - The remaining statement declines now compile, and four silent miscompiles
   are fixed. `tests/vm_statement_parity.rs` compares 142 programs with native
   Node 24, logging evaluation order, values and each thrown error's class and
@@ -243,6 +240,26 @@ as finished without testing the actual framework integrations.
   `DISPOSE` and `DEFINE_GLOBAL_FUNC`. The full minified runtime grew from
   41935 to 43762 bytes; a chunk's pruned runtime carries a handler only when
   the chunk uses its opcode. Direct eval and `with` still decline.
+
+- Array destructuring now closes an unfinished iterator, as IteratorClose
+  does, in declarations, assignments, nested patterns, parameters, catch
+  parameters and `for...of` and `for...in` heads. Before, no pattern called
+  `return()`, an elision read the result's `value`, a pattern kept calling
+  `next` after the iterator finished, and a member target such as
+  `[o.p.x] = it` evaluated its object after the step instead of before it.
+  A `for...of` head whose setter, reference or pattern threw left the loop's
+  iterator open. `delete super.x` and `delete super[k]` declined and now
+  throw V8's ReferenceError after a computed key evaluates. A sync `yield*`
+  read the delegate's `next` on every step, copied each result (reading its
+  `value`), and threw a non-iterable operand out of the generator instead of
+  at the yield*, where a `try` around it catches it. Three opcodes were
+  appended after `DEFINE_GLOBAL_FUNC`: `ITER_SKIP` for an elision,
+  `ITER_CLOSE` for the end of an array pattern, and `DELETE_SUPER`. The full
+  minified runtime grew from 44252 to 44609 bytes.
+  `tests/vm_iterator_close_parity.rs` compares 143 programs against native
+  Node 24, logging every `Symbol.iterator`, `next`, `done`, `value` and
+  `return` read and call, including the built-in Array, String, Map and Set
+  iterators, spread and `Array.from`, and fails on any decline.
 
 ### Verified Astro module scope
 
