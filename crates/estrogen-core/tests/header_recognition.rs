@@ -118,18 +118,85 @@ fn decoder_text_in_strings_does_not_skip_javascript_or_inline_scripts() {
     );
 }
 
-#[test]
-fn legacy_decoder_names_stay_skipped_and_canary_scanned_on_repeat_runs() {
-    let dir = TestDir::new();
-    let path = dir.path().join("legacy.cjs");
-    let modern = headerless_chunk(b"legacy-decoder", "legacy body plaintext");
+/// A chunk with Fracital's `__frx$` decoder name in place of estrogen's own,
+/// the shape Fracital's `obfuscate-build.mjs` writes.
+fn fracital_chunk(seed: &[u8], plaintext: &str) -> String {
+    let modern = headerless_chunk(seed, plaintext);
     let equals = modern.find("=(function(){").unwrap();
     let modern_name = &modern["var ".len()..equals];
     assert_eq!(modern_name.len(), 5);
     assert!(modern_name.starts_with('$'));
-    let legacy = modern.replace(modern_name, "__frx$abc123");
+    modern.replace(modern_name, "__frx$abc123")
+}
+
+fn node_globals(path: &Path) -> String {
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            "require(process.argv[1]);\
+             console.log(JSON.stringify([globalThis.message, globalThis.plain]))",
+        )
+        .arg(path)
+        .output()
+        .expect("node runs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn a_fracital_decoder_without_a_header_is_input_and_goes_into_the_vm() {
+    // Fracital's pipeline runs its own literal pass first, which leaves an
+    // `__frx$` decoder and no header, and some literals plain. estrogen must
+    // compile that file to the VM, not skip it as its own earlier output.
+    let dir = TestDir::new();
+    let path = dir.path().join("vendor.cjs");
+    let source = format!(
+        "{}\nglobalThis.plain = 'BareClient';\n",
+        fracital_chunk(b"fracital-pass", "hidden by fracital")
+    );
+    fs::write(&path, &source).unwrap();
+    let native = node_globals(&path);
+    assert_eq!(native.trim(), r#"["hidden by fracital","BareClient"]"#);
+
+    let report = Obfuscator::new(Options {
+        vm: true,
+        require_vm: true,
+        canaries: vec![Canary {
+            value: "BareClient".to_string(),
+            reason: String::new(),
+            word: false,
+        }],
+        ..options(b"fracital-vm")
+    })
+    .unwrap()
+    .obfuscate_dir(dir.path())
+    .unwrap();
+    let file = &report.files[0];
+    assert_eq!(file.status, FileStatus::Obfuscated, "{file:#?}");
+    assert!(
+        file.protection.as_ref().is_some_and(|p| p.is_vm()),
+        "{file:#?}"
+    );
+    assert!(report.not_vm().is_empty());
+    let output = fs::read_to_string(&path).unwrap();
+    assert!(!output.contains("BareClient"));
+    assert!(!output.contains("hidden by fracital"));
+    assert_eq!(node_globals(&path), native);
+}
+
+#[test]
+fn legacy_output_is_skipped_while_its_header_is_there() {
+    let dir = TestDir::new();
+    let path = dir.path().join("legacy.cjs");
+    let legacy = fracital_chunk(b"legacy-decoder", "legacy body plaintext");
     fs::write(&path, format!("/* __FRX_OBF__ */{legacy}")).unwrap();
 
+    // The legacy header marks finished output. A no-header run skips the file
+    // and drops the header, which names the tool that wrote it.
     let run_options = options(b"legacy-repeat");
     let first = Obfuscator::new(run_options.clone())
         .unwrap()
@@ -141,18 +208,28 @@ fn legacy_decoder_names_stay_skipped_and_canary_scanned_on_repeat_runs() {
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
 
+    // With the header gone the file is a plain `__frx$` chunk, which is what
+    // Fracital's pipeline hands estrogen, so the next run protects it once
+    // more. The result is estrogen's own and stays skipped from then on.
     let second = Obfuscator::new(run_options.clone())
         .unwrap()
         .obfuscate_dir(dir.path())
         .unwrap();
+    assert_eq!(second.files[0].status, FileStatus::Obfuscated);
+    let rewrapped = fs::read_to_string(&path).unwrap();
+    assert_ne!(rewrapped, legacy);
+    let third = Obfuscator::new(run_options.clone())
+        .unwrap()
+        .obfuscate_dir(dir.path())
+        .unwrap();
     assert!(matches!(
-        second.files[0].status,
+        third.files[0].status,
         FileStatus::Skipped(SkipReason::AlreadyProcessed)
     ));
-    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
-    assert_eq!(legacy.matches("=(function(){").count(), 1);
+    assert_eq!(fs::read_to_string(&path).unwrap(), rewrapped);
 
-    let with_canary = format!("{legacy}\nglobalThis.leak = 'late legacy canary';");
+    // A skipped file is still scanned for canaries.
+    let with_canary = format!("/* __FRX_OBF__ */{legacy}\nglobalThis.leak = 'late legacy canary';");
     fs::write(&path, &with_canary).unwrap();
     let error = Obfuscator::new(Options {
         canaries: vec![Canary {

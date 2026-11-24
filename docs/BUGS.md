@@ -11,7 +11,30 @@ npm), `released`.
 
 ## Open
 
-No open engine bugs.
+### 55. `--require-vm` passes a JS file skipped as already obfuscated
+
+- Found by: Fracital, 0.5.7 re-gate on b8ad71a, 2026-11-24.
+- Symptom: with bug 54, 14 Fracital vendor files were skipped with the reason
+  `already obfuscated` and never reached the VM, and `--require-vm` still
+  exited 0. Only Fracital's canary list caught the plain strings.
+- Cause: `Report::not_vm` counts only files a pass protected. A skipped file
+  has no protection, so the gate never sees it, whether the earlier run left a
+  VM chunk or a literal pool.
+- Plan: under `--require-vm`, fail a skipped JS file unless its text is a VM
+  chunk or the shared runtime. That needs a detector for the VM's output shape,
+  which waits on the VM work in progress.
+- State: open.
+
+### 56. The proxy and wasm passes trail the Fracital reference
+
+- Found by: estrogen `cargo test` after the Fracital checkout moved to
+  7be9e2c, 2026-11-24.
+- Symptom: `wasm::tests::ranges_match_the_reference_walker` and
+  `proxy::tests::markup_wasm_and_text_mapping_match_the_reference_script`
+  fail. The reference now tags import and export names as `interface` and
+  renames the relay name `wisp` inside `__wbg_` glue names and in wasm data and
+  custom sections; estrogen keeps `wisp`.
+- State: in progress.
 
 ## Release and infrastructure
 
@@ -666,6 +689,9 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Symptom: legacy Fracital output with an `__frx$...` decoder is stripped and
   skipped once, then wrapped again on the next no-header run.
 - Fix: ships in 0.5.6. Recognition accepts legacy `__frx$...` names alongside current `$xxxx` names. Two-run legacy tests prove unchanged output and canary scanning on the skipped file.
+- Reverted by bug 54: an `__frx$` decoder without a header is Fracital's
+  pre-pass output, which must reach the VM. The second no-header run now
+  protects such a file once more, and the result is skipped after that.
 
 ### 50. Header changes leave source-map columns stale
 
@@ -702,3 +728,24 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Fix: ships in 0.5.6. `"word": true` keeps a canary out of the substring scan.
   `decoder_name` is redrawn until none of its identifier parts equals a canary.
   The split matches website2: camelCase, then `_`, `$` and digits.
+
+### 54. Fracital's own decoder makes estrogen skip its vendor files
+
+- Found by: Fracital, 0.5.7 re-gate on b8ad71a, 2026-11-24.
+- Symptom: `npm run build` fails in `run-estrogen.mjs` with exit 3: 5 canaries
+  survive in `sw.js`, `vendor/ctl`, `vendor/mx` and `vendor/pk`. 14 vendor
+  files come back `skipped: already obfuscated`, so 225 of 239 scripts are VM.
+  0.5.5 compiles all 239 from the same input.
+- Cause: the bug 49 fix taught repeat-run recognition to accept `__frx$...`
+  decoder names. Fracital's `obfuscate-build.mjs --leave-app-chunks` writes
+  exactly that decoder, with no header, and its pipeline then runs estrogen to
+  put those files in the VM. estrogen read them as its own earlier output.
+- Fix: on main, not yet on npm. Only estrogen's own `$` plus four character
+  decoder names count. Finished legacy output still carries the `__FRX_OBF__`
+  header, which is recognized as before. A no-header run that drops that
+  header leaves a plain `__frx$` chunk, which the next run protects once more;
+  that output is estrogen's own and stays skipped. `header_recognition.rs`
+  covers the Fracital pre-pass shape (VM chunk, no plaintext, the same globals
+  in Node) and the legacy header sequence. Fracital's real `npm run build` on
+  b8ad71a passes every gate with the fixed CLI: 239/239 VM, 0 leaks across 71
+  canaries, every reference resolves.

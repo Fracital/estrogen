@@ -177,16 +177,19 @@ pub(crate) fn has_generated_decoder(source: &str) -> bool {
     false
 }
 
+/// Whether `name` is a decoder name estrogen itself draws: `$` and four name
+/// characters. Fracital's `obfuscate-build.mjs` writes the same decoder shape
+/// under `__frx$...` names, and its pipeline runs estrogen over that output to
+/// put the file in the VM, so an `__frx$` decoder is input, not a repeat run.
+/// Finished legacy output carries the `__FRX_OBF__` header, which
+/// [`crate::watermark::marked_js`] recognizes on its own.
 fn generated_decoder_name(name: &str) -> bool {
-    let suffix = |text: &str| {
-        !text.is_empty()
-            && text
+    name.strip_prefix('$').is_some_and(|rest| {
+        rest.len() == 4
+            && rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'$' | b'_'))
-    };
-    name.strip_prefix('$')
-        .is_some_and(|rest| rest.len() == 4 && suffix(rest))
-        || name.strip_prefix("__frx$").is_some_and(suffix)
+    })
 }
 
 fn generated_decoder_at(
@@ -523,8 +526,8 @@ mod tests {
             key_b64: STANDARD.encode([0u8; 32]),
             entries: vec![STANDARD.encode([0u8; 12])],
         };
-        for name in ["$a1_b", "__frx$abc123"] {
-            let source = pool.emit_decoder(name);
+        {
+            let source = pool.emit_decoder("$a1_b");
             assert!(has_generated_decoder(&source));
             let minified = crate::minify::minify_js(std::path::Path::new("decoder.js"), &source)
                 .unwrap()
@@ -545,6 +548,8 @@ mod tests {
         assert!(!has_generated_decoder("var $a1_b=(function(){});"));
         assert!(!has_generated_decoder(&pool.emit_decoder("$abcde")));
         assert!(!has_generated_decoder(&pool.emit_decoder("other$abc123")));
+        // Fracital's own pass writes this shape before estrogen runs.
+        assert!(!has_generated_decoder(&pool.emit_decoder("__frx$abc123")));
     }
 
     #[test]
