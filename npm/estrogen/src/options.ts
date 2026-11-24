@@ -217,7 +217,8 @@ export interface Options {
 
 	/**
 	 * Fail the run (exit 4) when any JS chunk is protected by something other
-	 * than the VM (`--require-vm`).
+	 * than the VM (`--require-vm`). A chunk skipped as already obfuscated fails
+	 * too unless its code is VM output; through 0.5.7 it always passed.
 	 */
 	requireVm?: boolean;
 

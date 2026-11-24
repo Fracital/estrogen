@@ -113,7 +113,8 @@ since Fracital 7be9e2c): `{ wisp: url }` and a plain export `wisp_frame` keep
 `wisp gone` get the same substitute in the wasm and in its JS glue. Matching
 ignores case and the substitute keeps the case of each letter, so `Wisp` and
 `WISP` in a data string are renamed too. `wasm_names = []` turns it off. Markup
-outside scripts is not touched by it.
+outside scripts is not touched by it. Changed in 0.5.8: through 0.5.7 the
+default was `[]`, and an embedded base64 module took the text rule only.
 
 `store_names` and `store_tokens`
 : The IndexedDB and Cache Storage names that take a fixed substitute

@@ -138,7 +138,8 @@ already obfuscated is read by its code, so a repeat run over a literal pool
 fails as well. Each such file is listed on stderr with the reason, such as
 `dist/a.js  (literals: decorated class)` or
 `dist/b.js  (skipped as already obfuscated, not VM output)`. The config
-equivalent is `[options] require_vm = true`.
+equivalent is `[options] require_vm = true`. Changed in 0.5.8: through 0.5.7 a
+skipped chunk passed the gate whatever it held.
 
 `--max-function-source <n>`
 : Added in 0.5.5. Exit 5 when the VM chunks turn more than `n` functions into
