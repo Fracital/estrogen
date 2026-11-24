@@ -54,18 +54,19 @@ const SCENARIOS: &[(&str, &str)] = &[
     ),
 ];
 
-#[test]
-fn super_property_writes_match_native() {
+/// Run each `(name, body)` natively and as VM output and compare what the
+/// body logs. Every scenario must compile.
+fn check(scenarios: &[(&str, &str)], seed: &[u8]) {
     if Command::new("node").arg("--version").output().is_err() {
         eprintln!("SKIP: Node unavailable");
         return;
     }
     let options = Options {
-        seed: Some(b"super-set-native-parity".to_vec()),
+        seed: Some(seed.to_vec()),
         ..Options::default()
     };
     let tail = "\nconsole.log(JSON.stringify(globalThis.__observed));\n";
-    for (name, body) in SCENARIOS {
+    for (name, body) in scenarios {
         let source = format!(
             "globalThis.__observed=(function(){{const events=[];const log=(...a)=>events.push(a.map(String).join(' '));{body};return events}})();"
         );
@@ -80,60 +81,67 @@ fn super_property_writes_match_native() {
     }
 }
 
-/// An object literal method has no home object in the runtime yet, so any
-/// `super` in one, read or write, falls back instead of failing at run time.
 #[test]
-fn object_literal_super_declines() {
-    let options = Options {
-        seed: Some(b"super-object-literal".to_vec()),
-        ..Options::default()
-    };
-    for body in [
-        "const o={__proto__:p,m(){return super.x}}",
-        "const o={__proto__:p,m(){super.x=1}}",
-        "const o={__proto__:p,get g(){return super.x}}",
-        "const o={__proto__:p,m(a=super.x){return a}}",
-        "const o={__proto__:p,m(){return()=>super.x}}",
-    ] {
-        let source = format!("(function(p){{{body};return o}})({{}});");
-        assert!(
-            try_compile_chunk(&source, &options)
-                .expect("compile error")
-                .is_none(),
-            "expected a fallback for {body}"
-        );
-    }
-    // A class method nested in an object literal method keeps its own home.
-    let nested = "(function(){class A{get x(){return 4}}const o={m(){return class extends A{y(){return super.x}}}};return new(o.m())().y()})();";
-    assert!(
-        try_compile_chunk(nested, &options)
-            .expect("compile error")
-            .is_some(),
-        "a nested class method's super should still compile"
+fn super_property_writes_match_native() {
+    check(SCENARIOS, b"super-set-native-parity");
+}
+
+/// `super` in an object literal method, getter, setter, default parameter or
+/// nested arrow takes the literal as its home object, read or write.
+#[test]
+fn object_literal_super_matches_native() {
+    check(
+        &[
+            ("read", "const p={x:1};const o={__proto__:p,m(){return super.x}};log(o.m())"),
+            (
+                "write",
+                "const p={x:1};const o={__proto__:p,m(){super.x=2;return this.x}};log(o.m(),p.x)",
+            ),
+            (
+                "getter",
+                "const p={x:3};const o={__proto__:p,get g(){return super.x}};log(o.g)",
+            ),
+            (
+                "default-param",
+                "const p={x:4};const o={__proto__:p,m(a=super.x){return a}};log(o.m())",
+            ),
+            (
+                "arrow",
+                "const p={x:5};const o={__proto__:p,m(){return()=>super.x}};log(o.m()())",
+            ),
+            (
+                "nested-class",
+                "class A{get x(){return 4}}const o={m(){return class extends A{y(){return super.x}}}};log(new(o.m())().y())",
+            ),
+        ],
+        b"super-object-literal",
     );
 }
 
-/// Forms this change does not lower still fall back rather than miscompile.
+/// Computed, compound, logical, update and destructuring writes through
+/// `super` compile and write the receiver.
 #[test]
-fn computed_and_compound_super_writes_decline() {
-    let options = Options {
-        seed: Some(b"super-set-decline".to_vec()),
-        ..Options::default()
-    };
-    for body in [
+fn computed_and_compound_super_writes_match_native() {
+    let scenarios: Vec<(String, String)> = [
         "super['x']=1",
         "super.x+=1",
         "super.x++",
         "super.x||=1",
         "[super.x]=[1]",
-    ] {
-        let source =
-            format!("(function(){{class A{{}}class B extends A{{m(){{{body}}}}}return B}})();");
-        assert!(
-            try_compile_chunk(&source, &options)
-                .expect("compile error")
-                .is_none(),
-            "expected a fallback for {body}"
-        );
-    }
+    ]
+    .iter()
+    .map(|body| {
+        (
+            body.to_string(),
+            format!(
+                "class A{{}}A.prototype.x=0;class B extends A{{m(){{{body};return[this.x,A.prototype.x].join()}}}}log(new B().m())"
+            ),
+        )
+    })
+    .collect();
+    let refs: Vec<(&str, &str)> = scenarios
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_str()))
+        .collect();
+    check(&refs, b"super-set-compound");
 }

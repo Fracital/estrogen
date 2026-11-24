@@ -503,8 +503,11 @@
 			keyName = description === undefined ? '' : `[${description}]`;
 		}
 		const prefix = kind === 1 ? 'get ' : kind === 2 ? 'set ' : '';
+		// Non-writable even over a class's static `name` method, as
+		// SetFunctionName defines it.
 		Object.defineProperty(fn, 'name', {
 			value: prefix + keyName,
+			writable: false,
 			configurable: true,
 		});
 		setNativeSource(fn);
@@ -622,7 +625,8 @@
 			OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++, OP_GET_ASYNC_ITERATOR = _n++,
 				OP_DEBUGGER = _n++, OP_SET_FUNCTION_NAME = _n++,
 				OP_TO_PROPERTY_KEY = _n++, OP_STORE_GLOBAL_STRICT = _n++,
-				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++, OP_REQUIRE_OBJECT = _n++;
+				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++, OP_REQUIRE_OBJECT = _n++,
+				OP_MAKE_METHOD = _n++, OP_SUPER_SET_DYN_SLOPPY = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -756,6 +760,99 @@
 				throw error;
 			}
 		throw siteError(frame, consts, back, ctor, 1);
+	};
+
+	// `super` reads and writes go through the prototype of the method's home
+	// object, read at the access as V8 does, with `this` as the receiver. Each
+	// helper goes with the handlers its marker names when a chunk uses none.
+	// Pruned with SUPER_BASE SUPER_GET
+	const superThis = () => {
+		return new ReferenceError(
+			"Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+		);
+	};
+	// Pruned with SUPER_GET SUPER_GET_DYN SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	const superBase = (home, key, reading) => {
+		const base = getPrototypeOf(home);
+		if (base === null)
+			throw new TypeError(
+				(reading
+					? 'Cannot read properties of null (reading '
+					: 'Cannot set properties of null (setting ') +
+					"'" +
+					String(key) +
+					"')",
+			);
+		return base;
+	};
+	// An object as V8 prints it in a failed write: `#<Ctor>` when it keeps the
+	// default toString and has a named constructor, else its `[object Tag]`.
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	const dataOf = (o, key) => {
+		for (; o !== null; o = getPrototypeOf(o)) {
+			const d = getOwnDescriptor(o, key);
+			if (d) return d.value;
+		}
+	};
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	const objectText = (o) => {
+		const ctor = dataOf(o, 'constructor');
+		return dataOf(o, 'toString') === OBJECT_PROTO.toString &&
+			typeof ctor === 'function' &&
+			ctor.name
+			? '#<' + ctor.name + '>'
+			: OBJECT_PROTO.toString.call(o);
+	};
+	// The write itself, and V8's TypeError when it fails in strict code: a
+	// getter-only accessor on the chain names its holder; otherwise the
+	// receiver's own property or its extensibility decides the text.
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	const superPut = (frame, home, key, value, strict) => {
+		const base = superBase(home, key, 0);
+		const receiver = frame.thisVal;
+		if (Reflect.set(base, key, value, receiver) || !strict) return;
+		const name = String(key);
+		let found;
+		for (let o = base; o !== null && !found; o = getPrototypeOf(o)) {
+			found = getOwnDescriptor(o, key);
+			if (found && !('value' in found) && !found.set)
+				throw new TypeError(
+					'Cannot set property ' +
+						name +
+						' of ' +
+						objectText(o) +
+						' which has only a getter',
+				);
+		}
+		const kind = typeof receiver;
+		const isObject =
+			receiver !== null && (kind === 'object' || kind === 'function');
+		const own = isObject ? getOwnDescriptor(receiver, key) : undefined;
+		throw new TypeError(
+			(found && found.writable === false) ||
+				!isObject ||
+				(own && 'value' in own)
+				? "Cannot assign to read only property '" +
+						name +
+						"' of " +
+						kind +
+						" '" +
+						(isObject && kind === 'object'
+							? objectText(receiver)
+							: String(receiver)) +
+						"'"
+				: own
+					? 'Cannot redefine property: ' + name
+					: 'Cannot add property ' + name + ', object is not extensible',
+		);
+	};
+	// Pruned with SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	const superPutDyn = (frame, strict) => {
+		const s = frame.stack;
+		const value = s.pop();
+		const key = computedPropertyKey(s.pop());
+		superPut(frame, s.pop(), key, value, strict);
+		s.push(value);
 	};
 
 	// Opcode handlers, indexed by stable opcode index. Each receives
@@ -1510,6 +1607,29 @@
 			}),
 		);
 	};
+	// An object literal method, getter or setter that uses `super`: V8 makes
+	// the literal its [[HomeObject]], so `super` reads the literal's prototype
+	// at each access. The literal is on top of the stack, or under the
+	// computed key when the low operand bit is set.
+	HANDLERS[OP_MAKE_METHOD] = function (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+	) {
+		const s = frame.stack;
+		s.push(
+			createClosure(functions[arg >>> 1], {
+				scope: frame.scope,
+				arrowThis: frame.thisVal,
+				privs: frame.privs,
+				home: s[s.length - 1 - (arg & 1)],
+				newTarget: frame.newTarget,
+			}),
+		);
+	};
 	HANDLERS[OP_BUILD_CLASS] = function (
 		frame,
 		arg,
@@ -1523,8 +1643,18 @@
 	) {
 		// The compiler pushes the superclass value (null for a non-derived class)
 		// right before BUILD_CLASS, so it is on top of the stack here.
-		const superClass = frame.stack.pop();
-		frame.stack.push(buildClass(consts[arg], frame.scope, superClass));
+		const s = frame.stack;
+		const superClass = s.pop();
+		const desc = consts[arg];
+		s.push(
+			buildClass(
+				desc,
+				frame.scope,
+				superClass,
+				undefined,
+				desc.nk ? s[s.length - 1] : undefined,
+			),
+		);
 	};
 	HANDLERS[OP_BUILD_CLASS_DYN] = function (
 		frame,
@@ -1540,10 +1670,18 @@
 		// A class with computed member keys: the keys were evaluated in source
 		// order into an array on top of the superclass, so pop the array, then the
 		// superclass, and pass the keys to buildClass.
-		const computedKeys = frame.stack.pop();
-		const superClass = frame.stack.pop();
-		frame.stack.push(
-			buildClass(consts[arg], frame.scope, superClass, computedKeys),
+		const s = frame.stack;
+		const computedKeys = s.pop();
+		const superClass = s.pop();
+		const desc = consts[arg];
+		s.push(
+			buildClass(
+				desc,
+				frame.scope,
+				superClass,
+				computedKeys,
+				desc.nk ? s[s.length - 1] : undefined,
+			),
 		);
 	};
 	// `new.target` in the active frame.
@@ -1561,26 +1699,38 @@
 	// index with a low strict bit: a failed write throws in strict code and is
 	// silent in sloppy code.
 	HANDLERS[OP_SUPER_BASE] = (frame) => {
-		if (frame.thisVal === THIS_TDZ)
-			throw new ReferenceError(
-				"Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
-			);
+		if (frame.thisVal === THIS_TDZ) throw superThis();
 		frame.stack.push(frame.home);
 	};
 	HANDLERS[OP_SUPER_SET] = (frame, arg, consts) => {
 		const s = frame.stack;
 		const value = s.pop();
-		const base = Object.getPrototypeOf(s.pop());
-		const key = consts[arg >>> 1];
-		if (!Reflect.set(base, key, value, frame.thisVal) && arg & 1)
-			throw new TypeError(
-				`Cannot assign to read only property '${String(key)}' of object`,
-			);
+		superPut(frame, s.pop(), consts[arg >>> 1], value, arg & 1);
 		s.push(value);
 	};
+	// `super[k] = v`: the home and the raw key were pushed before the right
+	// side. V8 converts the key after the right side runs, then reads the
+	// base, so both happen here. The sloppy form differs only in a failed
+	// write being silent.
+	HANDLERS[OP_SUPER_SET_DYN] = (frame) => {
+		superPutDyn(frame, 1);
+	};
+	HANDLERS[OP_SUPER_SET_DYN_SLOPPY] = (frame) => {
+		superPutDyn(frame, 0);
+	};
 	HANDLERS[OP_SUPER_GET] = (frame, arg, consts) => {
-		const proto = Object.getPrototypeOf(frame.home);
-		frame.stack.push(Reflect.get(proto, consts[arg], frame.thisVal));
+		if (frame.thisVal === THIS_TDZ) throw superThis();
+		const key = consts[arg];
+		frame.stack.push(
+			Reflect.get(superBase(frame.home, key, 1), key, frame.thisVal),
+		);
+	};
+	// `super[k]`: SUPER_BASE checked `this` and pushed the home before the key
+	// evaluated. The key converts to a property key before the base is read.
+	HANDLERS[OP_SUPER_GET_DYN] = (frame) => {
+		const s = frame.stack;
+		const key = computedPropertyKey(s.pop());
+		s.push(Reflect.get(superBase(s.pop(), key, 1), key, frame.thisVal));
 	};
 	// `super(...)` in a derived constructor: construct the superclass with the
 	// active new.target and bind the result as `this`.
@@ -2266,7 +2416,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'0000000100000111111111111111111111111111000000000000000000000000000001010101111111111100010000001001110010000011001101010101011111110000000001000101011';
+			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -2553,7 +2703,9 @@
 			return setFunctionKind(fn, def);
 		}
 
-		function buildClass(desc, classScope, superClass, computedKeys) {
+		// `keyName` is the property key an anonymous class under a computed
+		// key takes as its name.
+		function buildClass(desc, classScope, superClass, computedKeys, keyName) {
 			'use strict';
 			const hasSuper = !!desc.hasSuper;
 			// A member with a computed key reads its key from the evaluated array
@@ -2609,8 +2761,12 @@
 									functions[field.fn],
 									classScope,
 									receiver,
-									[],
-									proto,
+									// A computed key's anonymous function or
+									// class value is named from this argument.
+									[memberKey(field)],
+									// A static field's `super` looks up through the
+									// class, an instance field's through the prototype.
+									field.static ? Class : proto,
 									undefined,
 									privEnv,
 								),
@@ -2835,6 +2991,10 @@
 				slot.v = Class;
 				slot.init = true;
 			}
+			// V8 names a class under a computed key after its methods are
+			// defined, replacing a static `name` method, and before its static
+			// fields and blocks run.
+			if (keyName !== undefined) setComputedFunctionName(Class, keyName, 0);
 			// Brand the class with its static private methods and accessors before
 			// the static field initializers run, so a static field initializer may
 			// call a static private method.

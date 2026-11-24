@@ -792,7 +792,7 @@ impl Compiler {
                     let slot = self.add_local(id.name.as_str());
                     self.emit1("DECLARE_SLOT", (slot as i64) << 2);
                     self.emit1("LOAD_ARG", i as i64);
-                    self.apply_default(init)?;
+                    self.apply_default(init, Some(id.name.as_str()))?;
                     self.emit1("INIT_SLOT", pack_addr(0, slot));
                 }
                 // Destructured parameter. A destructured param without a default
@@ -806,7 +806,7 @@ impl Compiler {
                     self.declare_pattern_slots(pattern, 0)?;
                     self.emit1("LOAD_ARG", i as i64);
                     if let Some(init) = initializer {
-                        self.apply_default(init)?;
+                        self.apply_default(init, None)?;
                     }
                     let source = PatternSource::parameter(initializer.as_deref());
                     self.destructure_binding(pattern, BindMode::Lexical, &source)?;
@@ -885,15 +885,19 @@ impl Compiler {
         let Some(keys) = keys.filter(|keys: &Vec<String>| !keys.is_empty()) else {
             return Ok(false);
         };
+        // A method that uses `super` needs the literal as its home object
+        // while it is made, which this path builds only at the end.
+        let uses_super = obj.properties.iter().any(|prop| {
+            matches!(prop, ObjectPropertyKind::ObjectProperty(p)
+                if p.method && method_uses_super(&p.value))
+        });
+        if uses_super {
+            return Ok(false);
+        }
         for (prop, key) in obj.properties.iter().zip(&keys) {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 unreachable!("every property was checked above");
             };
-            // As in the general path: an object literal method has no home
-            // object, so `super` in one declines.
-            if p.method && method_uses_super(&p.value) {
-                return Err(Unsupported("super in an object literal method"));
-            }
             self.compile_named_expr(&p.value, key)?;
             if p.method {
                 self.mark_last_function_method();
@@ -913,10 +917,37 @@ impl Compiler {
         }
     }
 
+    /// Make an object literal method, getter or setter that uses `super`, with
+    /// the literal under construction as its home object. `keyed` says a
+    /// computed key sits above the literal on the stack.
+    fn compile_object_method(
+        &mut self,
+        value: &Expression<'_>,
+        name: Option<String>,
+        keyed: bool,
+    ) -> R<()> {
+        let Expression::FunctionExpression(func) = value else {
+            return Err(Unsupported("object literal method value"));
+        };
+        let body = func.body.as_ref().ok_or(Unsupported("function body"))?;
+        let index = self.compile_function(
+            &func.params,
+            FnBody::Block(body),
+            name,
+            false,
+            func.r#async,
+            func.generator,
+        )?;
+        self.emit1("MAKE_METHOD", ((index as i64) << 1) | i64::from(keyed));
+        Ok(())
+    }
+
     /// A directly initialized binding or field gives an anonymous function,
     /// arrow, or class its own name. Other expressions retain their own names.
     fn compile_named_expr(&mut self, value: &Expression<'_>, name: &str) -> R<()> {
-        match value {
+        // Named evaluation sees through parentheses: `const k = (class {})`
+        // names the class `k`.
+        match strip_parens(value) {
             Expression::ClassExpression(class) if class.id.is_none() => {
                 self.compile_class(class, Some(name), None)
             }
@@ -953,10 +984,42 @@ impl Compiler {
         }
     }
 
+    /// The value of a field with a computed key. An anonymous function, arrow
+    /// or class value takes the key as its name, as V8's named evaluation
+    /// does: the key is the initializer's first argument, loaded under the
+    /// value so SET_FUNCTION_NAME or a keyed BUILD_CLASS reads it. A chunk
+    /// that drops names keeps the empty name.
+    fn compile_computed_field_value(&mut self, value: &Expression<'_>) -> R<()> {
+        let inner = strip_parens(value);
+        let anonymous_fn = matches!(inner, Expression::FunctionExpression(f) if f.id.is_none())
+            || matches!(inner, Expression::ArrowFunctionExpression(_));
+        let class = anonymous_class(inner);
+        if !self.keep_names || !(anonymous_fn || class.is_some()) {
+            return self.compile_named_expr(value, "");
+        }
+        self.emit1("LOAD_ARG", 0);
+        match class {
+            Some(class) => self.compile_class_named(class, None, None, true)?,
+            None => {
+                self.compile_expr(inner)?;
+                self.emit1("SET_FUNCTION_NAME", 0);
+            }
+        }
+        self.emit0("SWAP");
+        self.emit0("POP");
+        Ok(())
+    }
+
     /// A field initializer is run with its receiver as `this` when the class is
     /// defined (static) or when an instance is allocated. Compiling it as its
     /// own function preserves closure capture, evaluation order and early TDZ.
-    fn compile_field_initializer(&mut self, value: &Expression<'_>, name: &str) -> R<usize> {
+    /// `name` is `None` for a computed key, which the runtime passes as the
+    /// initializer's first argument.
+    fn compile_field_initializer(
+        &mut self,
+        value: &Expression<'_>,
+        name: Option<&str>,
+    ) -> R<usize> {
         self.fns.push(FnState {
             code: Vec::new(),
             error_sites: Vec::new(),
@@ -971,7 +1034,10 @@ impl Compiler {
             pending_labels: Vec::new(),
         });
         self.scopes.push(Scope::default());
-        self.compile_named_expr(value, name)?;
+        match name {
+            Some(name) => self.compile_named_expr(value, name)?,
+            None => self.compile_computed_field_value(value)?,
+        }
         self.emit0("RETURN");
         self.scopes.pop();
         let state = self.fns.pop().expect("field frame");
@@ -1036,11 +1102,24 @@ impl Compiler {
         inferred_name: Option<&str>,
         bind: Option<i64>,
     ) -> R<()> {
+        self.compile_class_named(class, inferred_name, bind, false)
+    }
+
+    /// Compile a class. `keyed` marks an anonymous class whose name is the
+    /// property key on top of the stack, as under a computed object key: the
+    /// runtime names it from that key before any static member runs.
+    fn compile_class_named(
+        &mut self,
+        class: &Class<'_>,
+        inferred_name: Option<&str>,
+        bind: Option<i64>,
+        keyed: bool,
+    ) -> R<()> {
         // Every part of a class body is strict code, whatever the chunk is, so a
         // method called without a receiver keeps `this` undefined.
         let saved_strict = self.strict;
         self.strict = true;
-        let result = self.compile_class_body(class, inferred_name, bind);
+        let result = self.compile_class_body(class, inferred_name, bind, keyed);
         self.strict = saved_strict;
         result
     }
@@ -1050,6 +1129,7 @@ impl Compiler {
         class: &Class<'_>,
         inferred_name: Option<&str>,
         bind: Option<i64>,
+        keyed: bool,
     ) -> R<()> {
         if !class.decorators.is_empty() {
             return Err(Unsupported("decorated class"));
@@ -1168,7 +1248,7 @@ impl Compiler {
                     if let PropertyKey::PrivateIdentifier(id) = &field.key {
                         let pn = format!("#{}", id.name);
                         let initializer = match &field.value {
-                            Some(value) => Some(self.compile_field_initializer(value, &pn)?),
+                            Some(value) => Some(self.compile_field_initializer(value, Some(&pn))?),
                             None => None,
                         };
                         priv_names.push(pn.clone());
@@ -1187,18 +1267,19 @@ impl Compiler {
                             .ok_or(Unsupported("class field key expression"))?;
                         let idx = computed_keys.len();
                         computed_keys.push(ke);
-                        // The initializer's inferred name would be the computed
-                        // key, not known statically. An anonymous function value
-                        // then names as the empty string; the chunk drops names
-                        // anyway unless it observes one.
-                        (serde_json::Value::Null, Some(idx), String::new())
+                        // An anonymous function or class value takes the
+                        // evaluated key as its name; the runtime passes the key
+                        // to the initializer.
+                        (serde_json::Value::Null, Some(idx), None)
                     } else {
                         let k = static_key(&field.key)
                             .ok_or(Unsupported("non-static class field key"))?;
-                        (serde_json::Value::String(k.clone()), None, k)
+                        (serde_json::Value::String(k.clone()), None, Some(k))
                     };
                     let initializer = match &field.value {
-                        Some(value) => Some(self.compile_field_initializer(value, &init_name)?),
+                        Some(value) => {
+                            Some(self.compile_field_initializer(value, init_name.as_deref())?)
+                        }
                         None => None,
                     };
                     let mut entry =
@@ -1218,7 +1299,7 @@ impl Compiler {
         // Drop the class name too when nothing in the chunk observes a callable
         // name, so the decoded descriptor carries no original identifier and
         // `constructor.name` reads as the empty string.
-        let descriptor = json!({
+        let mut descriptor = json!({
             "name": if self.keep_names { name } else { "" },
             "bind": bind,
             "ctor": constructor,
@@ -1227,6 +1308,9 @@ impl Compiler {
             "hasSuper": has_super,
             "privNames": priv_names,
         });
+        if keyed && self.keep_names {
+            descriptor["nk"] = json!(1);
+        }
         let index = self.consts.add_class(descriptor);
         // Push the superclass value (null for a non-derived class) first, since a
         // class heritage evaluates before the body's computed keys, for
@@ -2994,11 +3078,15 @@ impl Compiler {
                     return Err(Unsupported("optional member access"));
                 }
                 if matches!(&m.object, Expression::Super(_)) {
-                    return Err(Unsupported("computed super member access"));
+                    // super[k]: `this` is checked, then the key evaluates.
+                    self.emit0("SUPER_BASE");
+                    self.compile_expr(&m.expression)?;
+                    self.emit0("SUPER_GET_DYN");
+                } else {
+                    self.compile_expr(&m.object)?;
+                    self.compile_expr(&m.expression)?;
+                    self.emit0("GET_PROP_DYN");
                 }
-                self.compile_expr(&m.object)?;
-                self.compile_expr(&m.expression)?;
-                self.emit0("GET_PROP_DYN");
             }
             Expression::PrivateFieldExpression(m) => {
                 // `obj.#x`: read the private field through the class private env,
@@ -3072,14 +3160,12 @@ impl Compiler {
                             continue;
                         }
                     };
-                    // An object literal method gets no home object in the
-                    // runtime, so its `super` would have no base. Fall back
-                    // until object literal home objects are modeled.
-                    if (p.method || matches!(p.kind, PropertyKind::Get | PropertyKind::Set))
-                        && method_uses_super(&p.value)
-                    {
-                        return Err(Unsupported("super in an object literal method"));
-                    }
+                    // An object literal method, getter or setter that uses
+                    // `super` takes the literal as its home object, the way V8
+                    // sets [[HomeObject]], through MAKE_METHOD.
+                    let home = (p.method
+                        || matches!(p.kind, PropertyKind::Get | PropertyKind::Set))
+                        && method_uses_super(&p.value);
                     if matches!(p.kind, PropertyKind::Get | PropertyKind::Set) {
                         // A getter or setter defines an accessor. Two accessors
                         // on the same configurable key merge, so `get`/`set`
@@ -3093,7 +3179,11 @@ impl Compiler {
                             } else {
                                 format!("set {key}")
                             };
-                            self.compile_named_expr(&p.value, &name)?;
+                            if home {
+                                self.compile_object_method(&p.value, Some(name), false)?;
+                            } else {
+                                self.compile_named_expr(&p.value, &name)?;
+                            }
                             self.mark_last_function_method();
                             let i = self.consts.add_str(&key);
                             let op = if p.kind == PropertyKind::Get {
@@ -3109,7 +3199,11 @@ impl Compiler {
                                 .ok_or(Unsupported("object accessor key expression"))?;
                             self.compile_expr(key)?;
                             self.emit0("TO_PROPERTY_KEY");
-                            self.compile_expr(&p.value)?;
+                            if home {
+                                self.compile_object_method(&p.value, None, true)?;
+                            } else {
+                                self.compile_expr(&p.value)?;
+                            }
                             self.mark_last_function_method();
                             self.emit1(
                                 "SET_FUNCTION_NAME",
@@ -3127,8 +3221,11 @@ impl Compiler {
                     // A method shorthand (`{ foo() {} }`) is an Init property
                     // whose value is a function, so it takes the path below.
                     let static_key = if p.computed { None } else { static_key(&p.key) };
+                    // `{ __proto__ }` and `{ __proto__() {} }` define an own
+                    // property; only `__proto__: v` sets the prototype.
                     let computed_key = static_key.is_none()
-                        || (p.shorthand && static_key.as_deref() == Some("__proto__"));
+                        || ((p.shorthand || p.method)
+                            && static_key.as_deref() == Some("__proto__"));
                     if computed_key {
                         if p.computed || static_key.is_none() {
                             let key = p
@@ -3144,16 +3241,19 @@ impl Compiler {
                         }
                     }
                     if computed_key {
-                        // Computed classes may evaluate a heritage expression
-                        // while the key still awaits ToPropertyKey; that needs
-                        // earlier key normalization, so retain the safe fallback.
-                        if self.keep_names && is_anonymous_class(&p.value) {
-                            return Err(Unsupported("anonymous class under a computed key"));
-                        }
                         let infer_name = p.method
                             || matches!(&p.value, Expression::FunctionExpression(f) if f.id.is_none())
                             || matches!(&p.value, Expression::ArrowFunctionExpression(_));
-                        self.compile_expr(&p.value)?;
+                        if home {
+                            self.compile_object_method(&p.value, None, true)?;
+                        } else if let Some(class) = anonymous_class(&p.value) {
+                            // The key was converted by TO_PROPERTY_KEY before the
+                            // heritage runs; an anonymous class takes it as its
+                            // name from the stack.
+                            self.compile_class_named(class, None, None, true)?;
+                        } else {
+                            self.compile_expr(&p.value)?;
+                        }
                         if p.method {
                             self.mark_last_function_method();
                         }
@@ -3166,7 +3266,9 @@ impl Compiler {
                         // A static-key data property names an anonymous class or
                         // function value after its key. `__proto__:` sets the
                         // prototype and triggers no named evaluation.
-                        if key == "__proto__" {
+                        if home {
+                            self.compile_object_method(&p.value, Some(key.to_string()), false)?;
+                        } else if key == "__proto__" {
                             self.compile_expr(&p.value)?;
                         } else {
                             self.compile_named_expr(&p.value, key)?;
@@ -3326,6 +3428,9 @@ impl Compiler {
         bin: &'static str,
         rhs: &Expression<'_>,
     ) -> R<()> {
+        if is_super_member(me) {
+            return self.compile_super_compound(me, bin, rhs);
+        }
         match me {
             MemberExpression::StaticMemberExpression(m) => {
                 if m.optional {
@@ -3394,6 +3499,9 @@ impl Compiler {
         keep_jump: &'static str,
         rhs: &Expression<'_>,
     ) -> R<()> {
+        if is_super_member(me) {
+            return self.compile_super_logical(me, keep_jump, rhs);
+        }
         match me {
             MemberExpression::StaticMemberExpression(m) => {
                 if m.optional {
@@ -3517,10 +3625,7 @@ impl Compiler {
                                 // receiver. The low
                                 // operand bit marks strict code, where a failed
                                 // write throws.
-                                self.emit0("SUPER_BASE");
-                                self.compile_expr(&node.right)?;
-                                let i = self.consts.add_str(m.property.name.as_str());
-                                self.emit1("SUPER_SET", ((i as i64) << 1) | i64::from(self.strict));
+                                self.compile_super_assign(me, &node.right)?;
                             } else {
                                 self.compile_expr(&m.object)?;
                                 self.compile_expr(&node.right)?;
@@ -3532,10 +3637,16 @@ impl Compiler {
                             if m.optional {
                                 return Err(Unsupported("optional assignment target"));
                             }
-                            self.compile_expr(&m.object)?;
-                            self.compile_expr(&m.expression)?;
-                            self.compile_expr(&node.right)?;
-                            self.emit0("SET_PROP_DYN");
+                            if matches!(&m.object, Expression::Super(_)) {
+                                // `super[k] = v`: the key converts after the
+                                // right side, at SUPER_SET_DYN.
+                                self.compile_super_assign(me, &node.right)?;
+                            } else {
+                                self.compile_expr(&m.object)?;
+                                self.compile_expr(&m.expression)?;
+                                self.compile_expr(&node.right)?;
+                                self.emit0("SET_PROP_DYN");
+                            }
                         }
                         MemberExpression::PrivateFieldExpression(m) => {
                             // `obj.#x = v`: write through the class private env,
@@ -3645,6 +3756,9 @@ impl Compiler {
         delta: f64,
         prefix: bool,
     ) -> R<()> {
+        if is_super_member(me) {
+            return self.compile_super_update(me, delta, prefix);
+        }
         match me {
             MemberExpression::StaticMemberExpression(m) => {
                 if m.optional {
@@ -3750,6 +3864,241 @@ impl Compiler {
         Ok(())
     }
 
+    // ---- super property references ----
+    //
+    // V8's order for a reference through `super`: `this` is checked first
+    // (SUPER_BASE or SUPER_GET throw before a derived constructor's `super()`),
+    // then a computed key evaluates. A read converts the key and reads the home
+    // object's prototype at the get. A write runs the right side first, then
+    // converts the key and reads the prototype at the put. A compound, logical
+    // or update form reads the prototype and converts a computed key again for
+    // the put, so it keeps the raw key in a temp.
+
+    /// The opcode for `super[k] = v` in the current mode.
+    fn super_set_dyn(&self) -> &'static str {
+        if self.strict {
+            "SUPER_SET_DYN"
+        } else {
+            "SUPER_SET_DYN_SLOPPY"
+        }
+    }
+
+    /// The SUPER_SET operand for a static key: the const index with the strict
+    /// bit low.
+    fn super_set_operand(&mut self, name: &str) -> i64 {
+        let i = self.consts.add_str(name);
+        ((i as i64) << 1) | i64::from(self.strict)
+    }
+
+    /// Push the value of `super.x` or `super[x]`.
+    fn compile_super_get(&mut self, me: &MemberExpression<'_>) -> R<()> {
+        match me {
+            MemberExpression::StaticMemberExpression(m) => {
+                let i = self.consts.add_str(m.property.name.as_str());
+                self.emit1("SUPER_GET", i as i64);
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                self.emit0("SUPER_BASE");
+                self.compile_expr(&m.expression)?;
+                self.emit0("SUPER_GET_DYN");
+            }
+            MemberExpression::PrivateFieldExpression(_) => {
+                return Err(Unsupported("private name on super"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate the parts of a `super` reference that come before its value:
+    /// the `this` check and, for a computed key, the key into a temp. A
+    /// destructuring target does this before the iterator step or property
+    /// read that produces its value, as V8 does.
+    fn prepare_super_target(&mut self, me: &MemberExpression<'_>) -> R<SuperRef> {
+        self.emit0("SUPER_BASE");
+        self.emit0("POP");
+        match me {
+            MemberExpression::StaticMemberExpression(m) => {
+                Ok(SuperRef::Static(m.property.name.as_str().to_string()))
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                let t_k = self.declare_temp();
+                self.compile_expr(&m.expression)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_k));
+                Ok(SuperRef::Computed(t_k))
+            }
+            MemberExpression::PrivateFieldExpression(_) => {
+                Err(Unsupported("private name on super"))
+            }
+        }
+    }
+
+    /// Store the value on top of the stack through a prepared `super`
+    /// reference, consuming it.
+    fn store_super_target(&mut self, r: SuperRef) {
+        match r {
+            SuperRef::Static(name) => {
+                self.emit0("SUPER_BASE");
+                self.emit0("SWAP");
+                let op = self.super_set_operand(&name);
+                self.emit1("SUPER_SET", op);
+            }
+            SuperRef::Computed(t_k) => {
+                let t_v = self.declare_temp();
+                self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                self.emit0("SUPER_BASE");
+                self.emit1("LOAD_SLOT", pack_addr(0, t_k));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                let op = self.super_set_dyn();
+                self.emit0(op);
+            }
+        }
+        self.emit0("POP");
+    }
+
+    /// `super.x = v` and `super[k] = v`.
+    fn compile_super_assign(&mut self, me: &MemberExpression<'_>, rhs: &Expression<'_>) -> R<()> {
+        self.emit0("SUPER_BASE");
+        match me {
+            MemberExpression::StaticMemberExpression(m) => {
+                self.compile_expr(rhs)?;
+                let op = self.super_set_operand(m.property.name.as_str());
+                self.emit1("SUPER_SET", op);
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                self.compile_expr(&m.expression)?;
+                self.compile_expr(rhs)?;
+                let op = self.super_set_dyn();
+                self.emit0(op);
+            }
+            MemberExpression::PrivateFieldExpression(_) => {
+                return Err(Unsupported("private name on super"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a `super` reference for a compound, logical or update form,
+    /// leaving `[home, value]` for a static key, or `[value]` with the raw key
+    /// in the returned temp for a computed one.
+    fn compile_super_read_for_write(&mut self, me: &MemberExpression<'_>) -> R<Option<usize>> {
+        self.emit0("SUPER_BASE");
+        match me {
+            MemberExpression::StaticMemberExpression(m) => {
+                let i = self.consts.add_str(m.property.name.as_str());
+                self.emit1("SUPER_GET", i as i64);
+                Ok(None)
+            }
+            MemberExpression::ComputedMemberExpression(m) => {
+                let t_k = self.declare_temp();
+                self.compile_expr(&m.expression)?;
+                self.emit1("INIT_SLOT", pack_addr(0, t_k));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_k));
+                self.emit0("SUPER_GET_DYN");
+                Ok(Some(t_k))
+            }
+            MemberExpression::PrivateFieldExpression(_) => {
+                Err(Unsupported("private name on super"))
+            }
+        }
+    }
+
+    /// Write the new value on top of the stack back through the reference
+    /// [`Self::compile_super_read_for_write`] read, leaving the value.
+    fn compile_super_write_back(&mut self, me: &MemberExpression<'_>, t_k: Option<usize>) {
+        match (me, t_k) {
+            (MemberExpression::StaticMemberExpression(m), _) => {
+                let op = self.super_set_operand(m.property.name.as_str());
+                self.emit1("SUPER_SET", op);
+            }
+            (_, Some(t_k)) => {
+                let t_v = self.declare_temp();
+                self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                self.emit0("SUPER_BASE");
+                self.emit1("LOAD_SLOT", pack_addr(0, t_k));
+                self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                let op = self.super_set_dyn();
+                self.emit0(op);
+            }
+            _ => unreachable!("a computed super read keeps its key"),
+        }
+    }
+
+    /// `super.x += v` and the other compound operators.
+    fn compile_super_compound(
+        &mut self,
+        me: &MemberExpression<'_>,
+        bin: &'static str,
+        rhs: &Expression<'_>,
+    ) -> R<()> {
+        let t_k = self.compile_super_read_for_write(me)?;
+        self.compile_expr(rhs)?;
+        self.emit0(bin);
+        self.compile_super_write_back(me, t_k);
+        Ok(())
+    }
+
+    /// `super.x ??= v` and the other logical assignments: the right side and
+    /// the write run only when the short circuit fails.
+    fn compile_super_logical(
+        &mut self,
+        me: &MemberExpression<'_>,
+        keep_jump: &'static str,
+        rhs: &Expression<'_>,
+    ) -> R<()> {
+        let t_k = self.compile_super_read_for_write(me)?;
+        let keep = self.emit_jump(keep_jump);
+        self.compile_expr(rhs)?;
+        self.compile_super_write_back(me, t_k);
+        let to_end = self.emit_jump("JMP");
+        self.patch_here(keep);
+        if t_k.is_none() {
+            // Drop the home under the kept value.
+            self.emit0("SWAP");
+            self.emit0("POP");
+        }
+        self.patch_here(to_end);
+        Ok(())
+    }
+
+    /// `super.x++`, `--super[k]` and friends, coerced with `POS` like the
+    /// other update forms.
+    fn compile_super_update(
+        &mut self,
+        me: &MemberExpression<'_>,
+        delta: f64,
+        prefix: bool,
+    ) -> R<()> {
+        let t_k = self.compile_super_read_for_write(me)?;
+        self.emit0("POS");
+        let t_old = if prefix {
+            None
+        } else {
+            let t_old = self.declare_temp();
+            self.emit1("INIT_SLOT", pack_addr(0, t_old));
+            self.emit1("LOAD_SLOT", pack_addr(0, t_old));
+            Some(t_old)
+        };
+        let d = self.consts.add_num(delta);
+        self.emit1("PUSH_CONST", d as i64);
+        self.emit0("ADD");
+        self.compile_super_write_back(me, t_k);
+        if let Some(t_old) = t_old {
+            self.emit0("POP");
+            self.emit1("LOAD_SLOT", pack_addr(0, t_old));
+        }
+        Ok(())
+    }
+
+    /// Push `[this, method]` for a call or tagged template through `super`.
+    /// SUPER_GET or SUPER_BASE checks `this` before PUSH_THIS reads it, so a
+    /// derived constructor throws V8's `super` message.
+    fn compile_super_callee(&mut self, me: &MemberExpression<'_>) -> R<()> {
+        self.compile_super_get(me)?;
+        self.emit0("PUSH_THIS");
+        self.emit0("SWAP");
+        Ok(())
+    }
+
     fn compile_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>) -> R<()> {
         // Taken first, so a call nested in the callee or arguments never sees it.
         let site = self.call_label(&call.callee, TAIL_CALL);
@@ -3784,14 +4133,14 @@ impl Compiler {
                     self.emit1("SUPER_CALL", argc as i64);
                 }
             }
-            // super.method(args): the receiver is `this`, but the method comes
-            // from the prototype of the method's home object.
-            Expression::StaticMemberExpression(m)
-                if !m.optional && matches!(&m.object, Expression::Super(_)) =>
+            // super.method(args) and super[k](args): the receiver is `this`, but
+            // the method comes from the prototype of the method's home object.
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+                if callee
+                    .as_member_expression()
+                    .is_some_and(|me| !me.optional() && is_super_member(me)) =>
             {
-                self.emit0("PUSH_THIS");
-                let i = self.consts.add_str(m.property.name.as_str());
-                self.emit1("SUPER_GET", i as i64);
+                self.compile_super_callee(callee.as_member_expression().expect("a member callee"))?;
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
                     // The args were gathered into one array. With the receiver
@@ -3818,11 +4167,6 @@ impl Compiler {
                     self.note_call(&site);
                     self.emit1("CALL_METHOD", argc as i64);
                 }
-            }
-            Expression::ComputedMemberExpression(m)
-                if !m.optional && matches!(&m.object, Expression::Super(_)) =>
-            {
-                return Err(Unsupported("computed super member call"));
             }
             Expression::ComputedMemberExpression(m) if !m.optional => {
                 self.compile_expr(&m.object)?;
@@ -3903,6 +4247,12 @@ impl Compiler {
         let strings = self.consts.add_template(&cooked, &raw);
         let site = self.call_label(tag, TAIL_CALL);
         let is_method = match tag {
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_)
+                if tag.as_member_expression().is_some_and(is_super_member) =>
+            {
+                self.compile_super_callee(tag.as_member_expression().expect("a member tag"))?;
+                true
+            }
             Expression::StaticMemberExpression(m) if !m.optional => {
                 self.compile_expr(&m.object)?;
                 self.emit0("DUP");
@@ -3998,6 +4348,14 @@ impl Compiler {
         member: &StaticMemberExpression<'_>,
         exits: &mut Vec<usize>,
     ) -> R<()> {
+        if matches!(&member.object, Expression::Super(_)) {
+            // `super.x?.y`, `super.m?.()`: the pair is `[this, super.x]`.
+            let i = self.consts.add_str(member.property.name.as_str());
+            self.emit1("SUPER_GET", i as i64);
+            self.emit0("PUSH_THIS");
+            self.emit0("SWAP");
+            return Ok(());
+        }
         self.compile_chain_inner(&member.object, exits)?;
         if member.optional {
             self.optional_chain_guard(exits);
@@ -4015,6 +4373,15 @@ impl Compiler {
         member: &ComputedMemberExpression<'_>,
         exits: &mut Vec<usize>,
     ) -> R<()> {
+        if matches!(&member.object, Expression::Super(_)) {
+            // `super[k]?.y`: the pair is `[this, super[k]]`.
+            self.emit0("SUPER_BASE");
+            self.compile_expr(&member.expression)?;
+            self.emit0("SUPER_GET_DYN");
+            self.emit0("PUSH_THIS");
+            self.emit0("SWAP");
+            return Ok(());
+        }
         self.compile_chain_inner(&member.object, exits)?;
         if member.optional {
             self.optional_chain_guard(exits);
@@ -4161,19 +4528,19 @@ impl Compiler {
     /// Value on top of the stack: if it is `undefined`, replace it with the
     /// default. This is the per-leaf default of `{ a = 1 }` and `[a = 2]`, which
     /// applies only to `undefined`, not to `null` or other falsy values.
-    fn apply_default(&mut self, default: &Expression<'_>) -> R<()> {
-        // A default value names an anonymous class after its binding, which this
-        // path does not know here, so an observed name declines rather than ship
-        // the empty string. A dropped-name chunk compiles it with no name.
-        if self.keep_names && is_anonymous_class(default) {
-            return Err(Unsupported("anonymous class as a default value"));
-        }
+    /// `name` is the identifier the default initializes, if any: an anonymous
+    /// function, arrow or class default takes it as its name, as V8's named
+    /// evaluation does. A default for a member or pattern target keeps none.
+    fn apply_default(&mut self, default: &Expression<'_>, name: Option<&str>) -> R<()> {
         self.emit0("DUP");
         self.emit0("PUSH_UNDEF");
         self.emit0("SEQ");
         let have = self.emit_jump("JMP_IF_FALSE");
         self.emit0("POP");
-        self.compile_expr(default)?;
+        match name {
+            Some(name) => self.compile_named_expr(default, name)?,
+            None => self.compile_expr(default)?,
+        }
         self.patch_here(have);
         Ok(())
     }
@@ -4316,7 +4683,11 @@ impl Compiler {
                 self.bind_leaf(id.name.as_str(), mode);
             }
             BindingPattern::AssignmentPattern(ap) => {
-                self.apply_default(&ap.right)?;
+                let name = match &ap.left {
+                    BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                };
+                self.apply_default(&ap.right, name)?;
                 self.destructure_binding(&ap.left, mode, &PatternSource::defaulted(&ap.right))?;
             }
             BindingPattern::ArrayPattern(arr) => {
@@ -4459,14 +4830,24 @@ impl Compiler {
                             self.emit0("POP");
                         }
                         Some(target) => {
+                            let prepared = self.prepare_element_target(target)?;
                             self.emit0("ITER_NEXT_PUSH");
-                            self.assign_maybe_default(target, &element)?;
+                            self.assign_maybe_default(target, &element, prepared)?;
                         }
                     }
                 }
                 if let Some(rest) = &arr.rest {
-                    self.emit0("ITER_REST_PUSH");
-                    self.assign_leaf(&rest.target, &element)?;
+                    match super_member(&rest.target) {
+                        Some(me) => {
+                            let prepared = self.prepare_super_target(me)?;
+                            self.emit0("ITER_REST_PUSH");
+                            self.store_super_target(prepared);
+                        }
+                        None => {
+                            self.emit0("ITER_REST_PUSH");
+                            self.assign_leaf(&rest.target, &element)?;
+                        }
+                    }
                 }
                 self.emit0("POP");
             }
@@ -4508,7 +4889,7 @@ impl Compiler {
                             let index = self.consts.add_str(&name);
                             self.emit1("GET_PROP", index as i64);
                             if let Some(init) = &id.init {
-                                self.apply_default(init)?;
+                                self.apply_default(init, Some(&name))?;
                             }
                             self.emit_store_name(&name);
                             self.emit0("POP");
@@ -4516,31 +4897,52 @@ impl Compiler {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             self.emit0("DUP");
-                            let key = if pp.computed {
+                            // A `super` target is evaluated after the key and
+                            // before the property read; the key converts first.
+                            let is_super = maybe_default_super(&pp.binding).is_some();
+                            let (key, prepared) = if pp.computed {
                                 let key = pp
                                     .name
                                     .as_expression()
                                     .ok_or(Unsupported("object assign computed key"))?;
                                 self.compile_expr(key)?;
+                                if is_super {
+                                    self.emit0("TO_PROPERTY_KEY");
+                                }
+                                let prepared = self.prepare_element_target(&pp.binding)?;
                                 self.emit0("GET_PROP_DYN");
-                                None
+                                (None, prepared)
                             } else {
                                 let key =
                                     static_key(&pp.name).ok_or(Unsupported("object assign key"))?;
                                 let index = self.consts.add_str(&key);
                                 excluded.push(key.clone());
+                                let prepared = self.prepare_element_target(&pp.binding)?;
                                 self.emit1("GET_PROP", index as i64);
-                                Some(key)
+                                (Some(key), prepared)
                             };
-                            self.assign_maybe_default(&pp.binding, &source.property(key))?;
+                            self.assign_maybe_default(
+                                &pp.binding,
+                                &source.property(key),
+                                prepared,
+                            )?;
                         }
                     }
                 }
                 if let Some(rest) = &obj.rest {
                     let json = serde_json::to_string(&excluded).expect("string list serializes");
                     let index = self.consts.add_str(&json);
-                    self.emit1("OBJ_REST", index as i64);
-                    self.assign_leaf(&rest.target, &PatternSource::plain())?;
+                    match super_member(&rest.target) {
+                        Some(me) => {
+                            let prepared = self.prepare_super_target(me)?;
+                            self.emit1("OBJ_REST", index as i64);
+                            self.store_super_target(prepared);
+                        }
+                        None => {
+                            self.emit1("OBJ_REST", index as i64);
+                            self.assign_leaf(&rest.target, &PatternSource::plain())?;
+                        }
+                    }
                 } else {
                     self.emit0("POP");
                 }
@@ -4552,14 +4954,28 @@ impl Compiler {
 
     /// One array or object element target, which may carry a default and may
     /// itself be a nested pattern. Value on top of the stack, consumed.
+    /// `prepared` is the `super` reference [`Self::prepare_element_target`]
+    /// evaluated before the value was read, which the value is stored through.
     fn assign_maybe_default(
         &mut self,
         mb: &AssignmentTargetMaybeDefault<'_>,
         source: &PatternSource,
+        prepared: Option<SuperRef>,
     ) -> R<()> {
+        if let Some(prepared) = prepared {
+            if let AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) = mb {
+                self.apply_default(&wd.init, None)?;
+            }
+            self.store_super_target(prepared);
+            return Ok(());
+        }
         match mb {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => {
-                self.apply_default(&wd.init)?;
+                let name = match &wd.binding {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                };
+                self.apply_default(&wd.init, name)?;
                 self.assign_leaf(&wd.binding, &PatternSource::defaulted(&wd.init))
             }
             other => {
@@ -4571,11 +4987,41 @@ impl Compiler {
         }
     }
 
+    /// Run the `this` check and computed key of a `super` element target
+    /// before its value is read, as V8 evaluates a destructuring target's
+    /// reference first. Any other target returns `None` and is evaluated at
+    /// the store, as before.
+    fn prepare_element_target(
+        &mut self,
+        mb: &AssignmentTargetMaybeDefault<'_>,
+    ) -> R<Option<SuperRef>> {
+        match maybe_default_super(mb) {
+            Some(me) => Ok(Some(self.prepare_super_target(me)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Store the value on top of the stack into an assignment target, consuming
     /// it. A nested pattern recurses with `source`; an identifier stores by
     /// name; a member stashes the value, rebuilds the reference, and sets the
-    /// property.
+    /// property. A `super` member, as a `for`/`of` head, checks `this` and
+    /// evaluates its key after the value, as V8 does there.
     fn assign_leaf(&mut self, target: &AssignmentTarget<'_>, source: &PatternSource) -> R<()> {
+        if let Some(me) = super_member(target) {
+            match me {
+                MemberExpression::StaticMemberExpression(m) => {
+                    self.store_super_target(SuperRef::Static(m.property.name.as_str().to_string()));
+                }
+                _ => {
+                    let t_v = self.declare_temp();
+                    self.emit1("INIT_SLOT", pack_addr(0, t_v));
+                    let prepared = self.prepare_super_target(me)?;
+                    self.emit1("LOAD_SLOT", pack_addr(0, t_v));
+                    self.store_super_target(prepared);
+                }
+            }
+            return Ok(());
+        }
         match target {
             AssignmentTarget::ArrayAssignmentTarget(_)
             | AssignmentTarget::ObjectAssignmentTarget(_) => {
@@ -5203,12 +5649,42 @@ fn module_export_name<'a>(name: &'a ModuleExportName<'a>) -> R<&'a str> {
 /// destructuring bindings. A `const` is never reassigned, so the wrapper can re-export its
 /// final value after the module runs without missing a later mutation. Every
 /// other export declaration, and `export { ... }` specifiers, decline.
-/// Whether an expression is an anonymous class expression, whose `.name` a
-/// named-evaluation position would set to its binding or key. In a position that
-/// cannot supply that name here, an observed-name chunk declines instead of
-/// shipping the empty string.
-fn is_anonymous_class(expr: &Expression<'_>) -> bool {
-    matches!(expr, Expression::ClassExpression(class) if class.id.is_none())
+/// A `super` assignment target whose `this` check and computed key already
+/// ran: the static key, or the temp slot holding the raw computed key.
+enum SuperRef {
+    Static(String),
+    Computed(usize),
+}
+
+/// The `super.x` or `super[x]` member a target names, if it is one.
+fn super_member<'b, 'a>(target: &'b AssignmentTarget<'a>) -> Option<&'b MemberExpression<'a>> {
+    target
+        .as_member_expression()
+        .filter(|me| matches!(me.object(), Expression::Super(_)))
+}
+
+/// The `super` member an element target names, under any default.
+fn maybe_default_super<'b, 'a>(
+    mb: &'b AssignmentTargetMaybeDefault<'a>,
+) -> Option<&'b MemberExpression<'a>> {
+    match mb {
+        AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => super_member(&wd.binding),
+        other => other.as_assignment_target().and_then(super_member),
+    }
+}
+
+/// Whether a member reads through `super`.
+fn is_super_member(me: &MemberExpression<'_>) -> bool {
+    matches!(me.object(), Expression::Super(_))
+}
+
+/// The class of an anonymous class expression, whose `.name` a
+/// named-evaluation position sets to its binding or key.
+fn anonymous_class<'b, 'a>(expr: &'b Expression<'a>) -> Option<&'b Class<'a>> {
+    match expr {
+        Expression::ClassExpression(class) if class.id.is_none() => Some(class),
+        _ => None,
+    }
 }
 
 fn export_const_declaration<'a, 'b>(

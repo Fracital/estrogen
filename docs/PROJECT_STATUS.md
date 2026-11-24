@@ -177,6 +177,26 @@ as finished without testing the actual framework integrations.
   `?` characters. Node 20 treated the first as a URL query delimiter and
   truncated the source. The test now encodes them as `%3F` and passes under
   Node 20 along with the complete Rust suite.
+- The class and `super` forms that declined now compile: computed `super`
+  members (`super[k]`, `super[k]()`), compound, logical, update and
+  destructuring writes through `super` (including `for (super.x of ...)`
+  heads), optional chains and tagged templates on a `super` member, `super`
+  in object literal methods, getters and setters, and an anonymous class or
+  function named from a computed object key, a computed class field key, or a
+  default value. `tests/vm_super_class_parity.rs` compares 40 programs
+  against native Node, logging each key conversion, getter, setter and
+  iterator step, in strict and sloppy code, with symbol keys, getters and
+  setters on the base, null prototypes and thrown errors, and fails on any
+  decline. Two opcodes were added at the end of the list: `MAKE_METHOD`, which
+  gives an object literal method the literal as its home object, and
+  `SUPER_SET_DYN_SLOPPY`, the sloppy form of the existing `SUPER_SET_DYN`.
+  The shield's `SUPER_GET_DYN` and `SUPER_SET_DYN` now have handlers. A
+  static field initializer now looks up `super` through the class instead of
+  the prototype, and `super.x` before `super()` throws V8's ReferenceError.
+  Decorators stay out of scope, since Node 24 rejects them, and
+  `delete super.x` still declines. Array destructuring and `for...of` heads
+  in the VM do not call an unfinished iterator's `return()`, for any target;
+  that gap predates this work and the fixtures avoid it.
 
 ### Verified Astro module scope
 

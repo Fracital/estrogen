@@ -222,7 +222,11 @@ the chunk actually uses; `prune_handlers` removes the assignment for every other
 opcode from the runtime source before `mangle_minify`. This is safe because the
 dispatch table fills a byte only when its handler is defined
 (`if (handler) handlers[byte] = handler`), so a removed handler leaves a trap
-slot, and a trap byte never appears in a code this program runs. A small chunk
+slot, and a trap byte never appears in a code this program runs. A helper
+statement that only some handlers call follows a `// Pruned with <opcodes>`
+line and is removed with them when the chunk uses none of the named opcodes;
+the `super` helpers (`superBase`, `superPut` and the failed-write text) work
+this way. A small chunk
 keeps a handful of handlers instead of all of them; `a_small_chunk_ships_a_pruned_runtime`
 asserts a tiny chunk's whole output is smaller than the full runtime alone and
 still runs in node.
@@ -373,6 +377,37 @@ falls back. The subset:
   `super()` binds `this`: the constructor frame carries the field initializers
   and `SUPER_CALL` runs them on the new receiver, and an implicit derived
   constructor runs them on the `Reflect.construct` result.
+- Every other `super` reference follows V8's order, checked against native
+  Node in `crates/estrogen-core/tests/vm_super_class_parity.rs`. `this` is
+  checked first, so a reference before `super()` throws V8's ReferenceError
+  without evaluating its key. `super[k]` and `super[k](...)` push the home
+  (SUPER_BASE), evaluate the key, and SUPER_GET_DYN converts it to a property
+  key, then reads the home object's prototype. `super[k] = v` evaluates the
+  key, then the right side, and SUPER_SET_DYN (SUPER_SET_DYN_SLOPPY in sloppy
+  code) converts the key and reads the prototype at the write. A compound,
+  logical or update form (`super.x += 1`, `super[k] ??= v`, `super.x++`) reads
+  the prototype once for the get and again for the put, and converts a
+  computed key at both, as V8 does; the raw key waits in a temp. A
+  destructuring target (`[super.x] = a`, `({ a: super[k] } = o)`, a rest
+  element) checks `this` and evaluates its key before the iterator step or
+  property read that produces its value; a `for (super.x of ...)` head does
+  both after each `next`. `super.m?.()`, `super[k]?.x` and a tagged template
+  on a `super` member keep `this` as the receiver. A read of a null prototype
+  throws "Cannot read properties of null", a write "Cannot set properties of
+  null". A failed strict write throws V8's text for the cause: a read-only
+  property ("of object '#<C>'"), a getter-only accessor (naming its holder),
+  a non-extensible receiver, or a receiver's own accessor. A static field's
+  initializer looks up `super` through the class, an instance field's
+  through the prototype.
+- Object literal `super`: a method, getter or setter that uses `super` is made
+  by MAKE_METHOD, which sets its home object to the literal under
+  construction, as V8 sets [[HomeObject]]. The operand is the function index
+  times 2, plus 1 when a computed key sits above the literal on the stack.
+  `super` reads the literal's current prototype at each access, so
+  `__proto__: base` and a later `Object.setPrototypeOf` both work, and a
+  borrowed method keeps the literal as its home. A literal with such a method
+  takes the general path, not OBJ_LITERAL. `{ __proto__() {} }` defines an
+  own property and does not set the prototype.
 - Class accessors: a `get` or `set`, instance or static, installs a merged
   accessor descriptor (`enumerable` false, `configurable` true) on the prototype
   or the class. A plain method still installs a value property.
@@ -517,10 +552,9 @@ falls back. The subset:
 
 Falls back (declines, so the literal and name passes run instead):
 
-- A decorated class, a computed super member (`super[x]`), a compound or
-  destructuring write through `super` (`super.x += 1`, `super.x++`,
-  `[super.x] = a`), and any `super` in an object literal method, getter or
-  setter, which has no home object in the runtime yet. A computed method, field, getter, or setter
+- A decorated class. Node 24 rejects decorators, so there is no native
+  behavior to match. `delete super.x` also declines; V8 throws a
+  ReferenceError for it. A computed method, field, getter, or setter
   key compiles, each key expression evaluated and converted to a property key
   (TO_PROPERTY_KEY) in source order into the array BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
   including a symbol key, whose `get <key>`/`set <key>` name renders a symbol as
@@ -531,10 +565,18 @@ Falls back (declines, so the literal and name passes run instead):
   call through CALL_METHOD_APPLY, and an anonymous class expression
   compiles, taking its name from an identifier assignment, a declarator, or a
   static object-property key, and the empty string in a bare position, the way a
-  function does. An anonymous class under a computed key or as a default value
-  declines when the chunk observes a name, since the name is set at run time.
-  Sync and async generator methods with a handler across a suspension
-  compile. Native
+  function does. Named evaluation sees through parentheses. A default value
+  (`const { a = class {} } = o`, `[b = () => {}] = []`,
+  `function f(c = function () {}) {}`) names an anonymous function, arrow or
+  class after the identifier it initializes. An anonymous class under a
+  computed object key
+  (`{ [k]: class {} }`) gets a `nk` flag in its descriptor: BUILD_CLASS reads
+  the converted key under the class operands and names the class after its
+  methods are defined and before its static fields and blocks run, so it
+  replaces a static `name` method, as V8 does. A computed class field
+  (`[k] = class {}`, `[k] = () => {}`) passes the key to its initializer as
+  the first argument, which names the value the same way. Sync and async
+  generator methods with a handler across a suspension compile. Native
   static imports and reexports work. Local `export const` declarations
   (including destructuring), an `export { a as b }` list, `export default`, and
   declaration-form `export function`/`export class` compile through the hybrid
@@ -805,11 +847,13 @@ does, is still a large amount of further work. In rough dependency order:
    still needs a port. A real Vite graph also has
    third-party code with unsupported syntax, so the main estro.help editor
    bundle still uses literal-pool fallback.
-4. The rest of the class surface: a computed super member. Private members
+4. The rest of the class surface: `delete super.x`. Private members
    (fields, methods, accessors, static members, `#x in obj`), computed method,
    field, getter, and setter keys, `async` and
-   generator methods, a spread in `super()`, and an anonymous class expression
-   now compile. The common derived
+   generator methods, a spread in `super()`, an anonymous class expression
+   under any key or default, computed `super` members, compound and
+   destructuring writes through `super`, and `super` in object literal
+   methods now compile. The common derived
    case (`extends`, `super(...)`, `super.method()`/`super.prop`, `new.target`,
    instance fields, getters and setters, the prototype chain) compiles.
 5. The soundness fixpoint the shield computes (no native chunk may import a VM

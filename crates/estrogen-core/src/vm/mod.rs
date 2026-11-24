@@ -1028,13 +1028,29 @@ fn runtime_iife_pruned(used_opcodes: &HashSet<&'static str>) -> String {
 /// tab of indentation: a single-line form (`\tHANDLERS[OP_X] = ...;`) and a
 /// block form that opens with `{` and closes on a line that is exactly `\t};`,
 /// because a handler body is indented deeper. Nothing else in the runtime
-/// matches `\tHANDLERS[OP_`, so this touches only handler assignments.
+/// matches `\tHANDLERS[OP_`, so this touches only handler assignments and the
+/// helpers marked `\t// Pruned with <opcodes>`, which go with their handlers.
 fn prune_handlers(src: &str, used_opcodes: &HashSet<&'static str>) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        // A helper only some handlers call follows a `\t// Pruned with A B`
+        // line naming them, and goes when none of them is used. It is one
+        // statement in the same single-line or `\t};` block form.
+        if let Some(names) = line.strip_prefix("\t// Pruned with ") {
+            if !names.split(' ').any(|name| used_opcodes.contains(name)) {
+                i += 1;
+                if i < lines.len() && !lines[i].trim_end().ends_with("};") {
+                    while i < lines.len() && lines[i] != "\t};" {
+                        i += 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
         match handler_opcode(line) {
             Some(name) if !used_opcodes.contains(name) => {
                 if line.trim_end().ends_with("};") {

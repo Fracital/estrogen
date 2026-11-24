@@ -196,6 +196,10 @@ const FUNCTIONS: &[&str] = &[
 /// Non-derived class definitions run through BUILD_CLASS. The same source is
 /// evaluated natively and by the VM, including descriptors and error types.
 const CLASSES: &[&str] = &[
+    // an anonymous class under a computed key or as a default value takes the
+    // key or binding as its name at run time
+    "const k = 'C'; const object = { [k]: class {} }; object.C.name",
+    "function f(C = class {}) { return C.name; } f()",
     "class Box { constructor(x) { this.x = x; } get() { return this.x; } } new Box(7).get()",
     "class Counter { constructor(x) { this.x = x; } add(n) { return this.x + n; } static make(n) { return new Counter(n); } } [Counter.make(4).add(3), new Counter(4) instanceof Counter]",
     "class Empty {} const x = new Empty(); [x instanceof Empty, Empty.name, Empty.length, typeof Empty]",
@@ -944,11 +948,6 @@ fn unsupported_constructs_decline() {
         // separate classic-script test below verifies that the public
         // try_compile_chunk API still declines that global-binding form.
         "import x from './y.js'; x",
-        // an anonymous class under a computed key, or as a default value, names
-        // itself after the key/binding at run time; this path cannot name it, so
-        // an observed name still declines rather than ship the empty string
-        "const k = 'C'; const object = { [k]: class {} }; object.C.name",
-        "function f(C = class {}) { return C.name; } f()",
         "const o = { value: 7, get: function () { return this.value; } }; (o?.get)()",
         "function f() { const x = 7; return eval('x'); } f()",
         // A break or continue out of a finally body, and a labeled jump to a

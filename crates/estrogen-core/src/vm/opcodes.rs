@@ -178,6 +178,14 @@ pub const OP_NAMES: &[&str] = &[
     // on top of the stack is null or undefined, before any key evaluates. The
     // operand is a message constant index times 4 plus its form.
     "REQUIRE_OBJECT",
+    // Estrogen extension: make an object literal method, getter or setter
+    // whose home object, the base of its `super`, is the literal under
+    // construction on the stack. The operand is the function index times 2
+    // plus 1 when a computed key sits above the literal.
+    "MAKE_METHOD",
+    // Estrogen extension: the sloppy-mode form of SUPER_SET_DYN, where a
+    // failed `super[k] = v` write is silent instead of a TypeError.
+    "SUPER_SET_DYN_SLOPPY",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -256,7 +264,9 @@ pub fn arity(name: &str) -> usize {
         | "IMPORT_BINDING"
         | "EXPORT_BINDING"
         | "SET_FUNCTION_NAME"
-        | "STORE_GLOBAL_STRICT" => 1,
+        | "STORE_GLOBAL_STRICT"
+        // Function index times 2 plus the home object's depth flag.
+        | "MAKE_METHOD" => 1,
         // nullary.
         "HALT"
         | "NOP"
@@ -344,7 +354,9 @@ pub fn arity(name: &str) -> usize {
         // Replaces the top value with its property key; no operand.
         | "TO_PROPERTY_KEY"
         // Pushes the home object prototype for a super write; no operand.
-        | "SUPER_BASE" => 0,
+        | "SUPER_BASE"
+        // Pops home, key and value for a sloppy super write; no operand.
+        | "SUPER_SET_DYN_SLOPPY" => 0,
         other => panic!("estrogen vm: unknown opcode {other}"),
     }
 }
