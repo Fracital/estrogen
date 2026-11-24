@@ -7,7 +7,7 @@
 #
 # Nightly: once a night and on manual dispatch, from main only. The version is
 # Cargo.toml's with the UTC time and the commit as its prerelease, for example
-# 0.5.6-nightly.202611230643.g1a2b3c4, and it goes out under the dist-tag
+# 0.5.7-nightly.202611230643.g1a2b3c4, and it goes out under the dist-tag
 # nightly. Cargo.toml is set to that string before the build, so
 # `estrogen --version` names the nightly. Nothing here bumps the number in
 # Cargo.toml: a release bumps it by hand to the next version right after

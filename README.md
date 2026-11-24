@@ -48,7 +48,7 @@ an optional dependency. Supported targets: linux x64 and arm64, darwin x64 and
 arm64, win32 x64.
 
 A nightly build of `main` is published under the `nightly` dist-tag, versioned
-like `0.5.6-nightly.202611230617.g1a2b3c4` (UTC time and commit), once a day
+like `0.5.7-nightly.202611230617.g1a2b3c4` (UTC time and commit), once a day
 when `main` has a new commit that passed CI:
 
 ```sh

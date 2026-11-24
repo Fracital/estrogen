@@ -38,7 +38,7 @@ trusted publisher names one workflow file per package.
   it goes out under the npm dist-tag `latest`.
 - Nightly: daily at 06:17 UTC and on manual dispatch, from `main` only. The
   version is `Cargo.toml`'s with the UTC time and the short commit as its
-  prerelease, such as `0.5.6-nightly.202611230617.g1a2b3c4`, under the dist-tag
+  prerelease, such as `0.5.7-nightly.202611230617.g1a2b3c4`, under the dist-tag
   `nightly`. A commit some nightly already carries is skipped, and ci.yml must
   have passed on the commit (the gate waits up to 45 minutes for a running
   one).
