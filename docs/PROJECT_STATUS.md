@@ -127,6 +127,16 @@ as finished without testing the actual framework integrations.
   and asynchronous delegates, forwarding `next`, `throw` and `return` through
   the native async iterator protocol. Async generator yields and returns await
   promise values. The Node parity fixtures exercise these cases.
+- For 0.5.8, async generators and `for await` no longer decline anywhere:
+  `yield*` runs the spec's async delegation loop in the driver instead of a
+  native helper generator, which removes an extra microtask per step; a
+  top-level `for await` in a module compiles; and `for await` reads `next`
+  once, rejects a result that is not an object with V8's message, closes
+  through GetMethod, and wraps sync iterables per
+  %AsyncFromSyncIteratorPrototype%, closing them on a rejected value.
+  `tests/vm_async_generator_parity.rs` compares 163 cases with native Node 24,
+  logging every `next`, `throw` and `return` call, every finally entry and a
+  chain of microtask ticks, and asserts none declines.
 - Orphan `.map` assets are removed from served builds, and `--check` detects
   leftover maps. Private source maps must be outside the dist directory; that
   path is validated before rewriting any files. Filenames with spaces already

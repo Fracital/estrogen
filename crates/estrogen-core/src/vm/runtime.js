@@ -1887,10 +1887,153 @@
 			},
 		});
 	};
-	// GetIterator(obj, async): the async iterator, or a sync iterator wrapped as
-	// async-from-sync so `await it.next()`/`it.return()` give {value, done} with
-	// the value awaited. for-await-of calls .next()/.return() on the pushed object
-	// directly and awaits each result.
+	// The async iterator protocol, shared by for-await-of and async yield*.
+	const isObject = (v) =>
+		v !== null && (typeof v === 'object' || typeof v === 'function');
+	const resultError = (v) =>
+		new TypeError('Iterator result ' + String(v) + ' is not an object');
+	const NO_THROW_METHOD = "The iterator does not provide a 'throw' method.";
+	const notCallable = (v) => new TypeError(callSite(v) + ' is not a function');
+	// GetMethod: undefined for null or undefined, a TypeError when not callable.
+	const getMethod = (obj, key) => {
+		const method = obj[key];
+		if (method == null) return undefined;
+		if (typeof method !== 'function') throw notCallable(method);
+		return method;
+	};
+	// Await(value): PromiseResolve, which throws at once for a promise whose
+	// `constructor` getter throws, then a reaction a tick later.
+	const awaitValue = (value, onFulfilled, onRejected) => {
+		let promise;
+		try {
+			promise = Promise.resolve(value);
+		} catch (error) {
+			onRejected(error);
+			return;
+		}
+		promise.then(onFulfilled, onRejected);
+	};
+	// CreateAsyncFromSyncIterator: the %AsyncFromSyncIteratorPrototype% methods
+	// over a sync iterator and its next method. Each result's value is awaited
+	// before the promise settles. A rejected value from next() or throw() that
+	// is not done closes the sync iterator (AsyncFromSyncIteratorContinuation's
+	// closeOnRejection); return() leaves it be. A method called with no
+	// argument calls the sync method with none, as the spec's "if present" does.
+	const asyncFromSync = (sync, syncNext) => {
+		// IteratorClose with a throw completion: the pending error wins.
+		const closeOnThrow = () => {
+			try {
+				const method = sync.return;
+				if (method != null) nativeReflectApply(method, sync, []);
+			} catch (_) {}
+		};
+		const continuation = (result, closeOnRejection) => {
+			let done;
+			let wrapper;
+			try {
+				done = !!result.done;
+				const value = result.value;
+				try {
+					wrapper = Promise.resolve(value);
+				} catch (error) {
+					if (!done && closeOnRejection) closeOnThrow();
+					throw error;
+				}
+			} catch (error) {
+				return Promise.reject(error);
+			}
+			return wrapper.then(
+				(value) => ({ value, done }),
+				done || !closeOnRejection
+					? undefined
+					: (error) => {
+							closeOnThrow();
+							throw error;
+						},
+			);
+		};
+		const call = (method, args, value) => {
+			const result = nativeReflectApply(
+				method,
+				sync,
+				args.length ? [value] : [],
+			);
+			if (!isObject(result)) throw resultError(result);
+			return result;
+		};
+		return {
+			next(value) {
+				let result;
+				try {
+					result = call(syncNext, arguments, value);
+				} catch (error) {
+					return Promise.reject(error);
+				}
+				return continuation(result, true);
+			},
+			return(value) {
+				let result;
+				try {
+					const method = getMethod(sync, 'return');
+					if (method === undefined)
+						return Promise.resolve({ value, done: true });
+					result = call(method, arguments, value);
+				} catch (error) {
+					return Promise.reject(error);
+				}
+				return continuation(result, false);
+			},
+			throw(value) {
+				let result;
+				try {
+					const method = getMethod(sync, 'throw');
+					if (method === undefined) {
+						// Close with a normal completion, whose errors propagate,
+						// then reject for the missing method.
+						const closer = getMethod(sync, 'return');
+						if (closer !== undefined) call(closer, [], undefined);
+						throw new TypeError(NO_THROW_METHOD);
+					}
+					result = call(method, arguments, value);
+				} catch (error) {
+					return Promise.reject(error);
+				}
+				return continuation(result, true);
+			},
+		};
+	};
+	// GetIterator(value, async): the async iterator and its next method, read
+	// once, or a sync iterator wrapped as async-from-sync. A missing or
+	// uncallable method throws V8's message for the opcode site.
+	const asyncIteratorRecord = (frame, consts, value) => {
+		const method = value[Symbol.asyncIterator];
+		if (method == null) {
+			const sync = nativeReflectApply(
+				callee(frame, consts, 1, value[Symbol.iterator]),
+				value,
+				[],
+			);
+			if (!isObject(sync))
+				throw new TypeError(
+					'Result of the Symbol.iterator method is not an object',
+				);
+			const iterator = asyncFromSync(sync, sync.next);
+			return { iterator, next: iterator.next };
+		}
+		const iterator = nativeReflectApply(
+			callee(frame, consts, 1, method),
+			value,
+			[],
+		);
+		if (!isObject(iterator))
+			throw new TypeError(
+				'Result of the Symbol.asyncIterator method is not an object',
+			);
+		return { iterator, next: iterator.next };
+	};
+	// The for-await-of iterator record. The compiled loop awaits `next()`,
+	// passes each result through `check`, and on an abrupt exit reads the
+	// `return` getter (GetMethod) and awaits its call, as AsyncIteratorClose.
 	HANDLERS[OP_GET_ASYNC_ITERATOR] = (frame, arg, consts) => {
 		const obj = frame.stack.pop();
 		if (obj == null)
@@ -1899,46 +2042,19 @@
 					String(obj) +
 					" (reading 'Symbol(Symbol.asyncIterator)')",
 			);
-		const asyncMethod = obj[Symbol.asyncIterator];
-		if (asyncMethod != null) {
-			const it = nativeReflectApply(
-				callee(frame, consts, 1, asyncMethod),
-				obj,
-				[],
-			);
-			if (it == null || (typeof it !== 'object' && typeof it !== 'function'))
-				throw new TypeError(
-					'Result of the Symbol.asyncIterator method is not an object',
-				);
-			frame.stack.push(it);
-			return;
-		}
-		const sync = nativeReflectApply(
-			callee(frame, consts, 1, obj[Symbol.iterator]),
-			obj,
-			[],
-		);
-		if (
-			sync == null ||
-			(typeof sync !== 'object' && typeof sync !== 'function')
-		)
-			throw new TypeError(
-				'Result of the Symbol.iterator method is not an object',
-			);
-		const wrap = (r) => {
-			if (r == null || (typeof r !== 'object' && typeof r !== 'function'))
-				throw new TypeError('Iterator result must be an object');
-			const done = !!r.done;
-			return Promise.resolve(r.value).then((v) => ({ value: v, done }));
-		};
+		const { iterator, next } = asyncIteratorRecord(frame, consts, obj);
 		frame.stack.push({
 			next() {
-				return wrap(nativeReflectApply(sync.next, sync, []));
+				if (typeof next !== 'function') throw notCallable(next);
+				return nativeReflectApply(next, iterator, []);
 			},
-			return(value) {
-				const method = sync.return;
-				if (method == null) return Promise.resolve({ value, done: true });
-				return wrap(nativeReflectApply(method, sync, []));
+			check(result) {
+				if (!isObject(result)) throw resultError(result);
+				return result;
+			},
+			get return() {
+				const method = getMethod(iterator, 'return');
+				return method && (() => nativeReflectApply(method, iterator, []));
 			},
 		});
 	};
@@ -3361,54 +3477,17 @@
 		// { value, done: true }), or throws (rejects). A return request at
 		// a suspended yield unwinds pending try/finally and synchronous for-of
 		// handlers, potentially awaiting/yielding in finally before settling.
-		// Async yield* uses the native delegation algorithm through a tiny
-		// adapter so it handles sync/async iterators and return/throw correctly.
+		// Each await is one PromiseResolve and one reaction, the same ticks the
+		// spec's Await takes, so settlements interleave with other microtasks
+		// as a native async generator's do.
 		function makeAsyncGenerator(frame, fn) {
 			let done = false;
 			let started = false;
 			let running = false;
+			// The iterator record of an active yield*, or null. While set, each
+			// resumption goes to the delegate instead of the frame.
 			let delegate = null;
 			const queue = [];
-
-			async function* nativeAsyncDelegate(iterable) {
-				return yield* iterable;
-			}
-
-			function driveDelegate(value, mode) {
-				let pending;
-				try {
-					pending = delegate[mode](value);
-				} catch (error) {
-					delegate = null;
-					advance(error, 'throw');
-					return;
-				}
-				Promise.resolve(pending).then(
-					function (result) {
-						if (!result.done) {
-							const req = queue.shift();
-							running = false;
-							req.resolve(result);
-							pump();
-							return;
-						}
-						delegate = null;
-						// Normal next/throw completion resumes the yield*
-						// expression. Return completion leaves the expression and
-						// routes through any outer finally handlers first.
-						// The delegate already awaited the returned value.
-						if (mode === 'return') {
-							advance(result.value, 'unwind');
-						} else {
-							advance(result.value, 'next');
-						}
-					},
-					function (error) {
-						delegate = null;
-						advance(error, 'throw');
-					},
-				);
-			}
 
 			function enqueue(value, mode) {
 				return new Promise(function (resolve, reject) {
@@ -3422,41 +3501,145 @@
 				});
 			}
 
+			// AsyncGeneratorCompleteStep: settle the oldest request, then take
+			// the next one at once, as AsyncGeneratorYield does with a non-empty
+			// queue and AsyncGeneratorDrainQueue does after the body ends.
+			function settle(ok, value) {
+				const req = queue.shift();
+				running = false;
+				if (ok) req.resolve(value);
+				else req.reject(value);
+				pump();
+			}
+
+			function yielded(value) {
+				settle(true, { value: value, done: false });
+			}
+
+			// AsyncGeneratorAwaitReturn: a return request on a generator that has
+			// finished or never started awaits its value, then settles.
+			function awaitReturn(value) {
+				running = true;
+				awaitValue(
+					value,
+					(v) => settle(true, { value: v, done: true }),
+					(e) => settle(false, e),
+				);
+			}
+
 			function pump() {
 				if (running || queue.length === 0) return;
 				const req = queue[0];
 				if (done) {
-					queue.shift();
-					if (req.mode === 'throw') {
-						req.reject(req.value);
-						pump();
-					} else if (req.mode === 'return') {
-						// AsyncGeneratorResumeNext awaits return values even when
-						// the generator body has already finished.
-						running = true;
-						Promise.resolve(req.value)
-							.then(
-								(v) => req.resolve({ value: v, done: true }),
-								(e) => req.reject(e),
-							)
-							.then(() => {
-								running = false;
-								pump();
-							});
-					} else {
-						req.resolve({ value: undefined, done: true });
-						pump();
-					}
+					if (req.mode === 'return') awaitReturn(req.value);
+					else if (req.mode === 'throw') settle(false, req.value);
+					else settle(true, { value: undefined, done: true });
 					return;
 				}
 				running = true;
 				advance(req.value, req.mode);
 			}
 
+			// One turn of the yield* loop for an async generator. `mode` is the
+			// resumption the yield* received: next and throw call the delegate's
+			// method, and return (whose value was already awaited at the yield*)
+			// calls its return method. The result is awaited and checked; a done
+			// result leaves the yield* with its value, as a normal completion
+			// (next, throw) or a return completion (return). Otherwise the value
+			// is yielded as is, without the await a plain yield adds.
+			function forward(value, mode) {
+				const iterator = delegate.iterator;
+				let result;
+				try {
+					if (mode === 'next') {
+						const next = delegate.next;
+						if (typeof next !== 'function') throw notCallable(next);
+						result = nativeReflectApply(next, iterator, [value]);
+					} else if (mode === 'throw') {
+						const thrower = getMethod(iterator, 'throw');
+						if (thrower === undefined) {
+							// AsyncIteratorClose with a normal completion, whose
+							// errors win, then the protocol TypeError.
+							delegate = null;
+							const closer = getMethod(iterator, 'return');
+							if (closer === undefined)
+								return advance(new TypeError(NO_THROW_METHOD), 'throw');
+							return awaitValue(
+								nativeReflectApply(closer, iterator, []),
+								(r) =>
+									advance(
+										isObject(r)
+											? new TypeError(NO_THROW_METHOD)
+											: resultError(r),
+										'throw',
+									),
+								(e) => advance(e, 'throw'),
+							);
+						}
+						result = nativeReflectApply(thrower, iterator, [value]);
+					} else {
+						const closer = getMethod(iterator, 'return');
+						if (closer === undefined) {
+							// No return method: await the value again and return.
+							delegate = null;
+							return awaitValue(
+								value,
+								(v) => advance(v, 'unwind'),
+								(e) => advance(e, 'throw'),
+							);
+						}
+						result = nativeReflectApply(closer, iterator, [value]);
+					}
+				} catch (error) {
+					delegate = null;
+					return advance(error, 'throw');
+				}
+				awaitValue(
+					result,
+					function (r) {
+						let finished;
+						let v;
+						try {
+							if (!isObject(r)) throw resultError(r);
+							finished = !!r.done;
+							v = r.value;
+						} catch (error) {
+							delegate = null;
+							return advance(error, 'throw');
+						}
+						if (!finished) return yielded(v);
+						delegate = null;
+						advance(v, mode === 'return' ? 'unwind' : 'next');
+					},
+					function (error) {
+						delegate = null;
+						advance(error, 'throw');
+					},
+				);
+			}
+
 			// Resume the frame, then react to how it suspends. Called first for the
 			// queued request, then again after each awaited value settles.
 			function advance(value, mode) {
-				if (delegate) return driveDelegate(value, mode);
+				if (delegate) {
+					// A return request awaits its value at the yield* first
+					// (AsyncGeneratorUnwrapYieldResumption). A PromiseResolve that
+					// throws reaches the delegate as a throw. V8 resumes its yield*
+					// with a rejection's reason as a plain value, so the delegate's
+					// next() receives it, not throw(); this matches V8.
+					if (mode !== 'return') return forward(value, mode);
+					let settled;
+					try {
+						settled = Promise.resolve(value);
+					} catch (error) {
+						return forward(error, 'throw');
+					}
+					settled.then(
+						(v) => forward(v, 'return'),
+						(e) => forward(e, 'next'),
+					);
+					return;
+				}
 				let sig;
 				try {
 					if (!started) {
@@ -3472,21 +3655,11 @@
 						// the generator first (AsyncGeneratorUnwrapYieldResumption):
 						// pending finally blocks run after it settles, and a
 						// rejection throws at the yield, where a catch can take it.
-						let settled;
-						try {
-							settled = Promise.resolve(value);
-						} catch (error) {
-							return advance(error, 'throw');
-						}
-						settled.then(
-							function (v) {
-								advance(v, 'unwind');
-							},
-							function (e) {
-								advance(e, 'throw');
-							},
+						return awaitValue(
+							value,
+							(v) => advance(v, 'unwind'),
+							(e) => advance(e, 'throw'),
 						);
-						return;
 					} else if (mode === 'unwind') {
 						let returned;
 						try {
@@ -3512,85 +3685,45 @@
 
 			function react(sig) {
 				if (sig.type === SIG_AWAIT) {
-					Promise.resolve(sig.value).then(
-						function (v) {
-							advance(v, 'next');
-						},
-						function (e) {
-							advance(e, 'throw');
-						},
+					awaitValue(
+						sig.value,
+						(v) => advance(v, 'next'),
+						(e) => advance(e, 'throw'),
 					);
 					return;
 				}
 				if (sig.type === SIG_YIELD) {
-					// AsyncYield awaits the yielded value. A rejected thenable
-					// throws at the suspended yield expression, so an enclosing
-					// try/catch in the generator can handle that rejection.
-					Promise.resolve(sig.value).then(
-						function (value) {
-							const req = queue.shift();
-							running = false;
-							req.resolve({ value, done: false });
-							pump();
-						},
-						function (error) {
-							advance(error, 'throw');
-						},
-					);
+					// Yield awaits the yielded value. A rejected thenable throws at
+					// the suspended yield expression, so an enclosing try/catch in
+					// the generator can handle that rejection.
+					awaitValue(sig.value, yielded, (e) => advance(e, 'throw'));
 					return;
 				}
 				if (sig.type === SIG_YIELD_STAR) {
-					// The adapter's getter makes GetIterator's reads of the value
-					// once each, so a missing or uncallable method throws V8's
-					// message for this site from inside the native delegation.
-					const value = sig.value;
-					let syncMethod;
-					delegate = nativeAsyncDelegate({
-						get [Symbol.asyncIterator]() {
-							const method = value[Symbol.asyncIterator];
-							if (method == null) {
-								syncMethod = callee(frame, consts, 1, value[Symbol.iterator]);
-								return;
-							}
-							callee(frame, consts, 1, method);
-							return () => nativeReflectApply(method, value, []);
-						},
-						[Symbol.iterator]: () => nativeReflectApply(syncMethod, value, []),
-					});
-					driveDelegate(undefined, 'next');
+					let record;
+					try {
+						record = asyncIteratorRecord(frame, consts, sig.value);
+					} catch (error) {
+						return advance(error, 'throw');
+					}
+					delegate = record;
+					forward(undefined, 'next');
 					return;
 				}
 				reactFinish('return', sig.value, true);
 			}
 
-			// End the generator: resolve the current request done, or reject it.
+			// End the generator: settle the current request done, or reject it.
 			// A return whose value the generator already awaited (a `return`
 			// statement, which compiles to an await, or a return request that
-			// was awaited at its yield) resolves the request directly, as
+			// was awaited at its yield) settles the request directly, as
 			// AsyncGeneratorCompleteStep does. A return request before the body
 			// starts still awaits its value (AsyncGeneratorAwaitReturn).
 			function reactFinish(mode, value, awaited) {
 				done = true;
-				const req = queue.shift();
-				if (mode === 'throw') {
-					running = false;
-					req.reject(value);
-					pump();
-				} else if (awaited) {
-					running = false;
-					req.resolve({ value: value, done: true });
-					pump();
-				} else {
-					Promise.resolve(value)
-						.then(
-							(v) => req.resolve({ value: v, done: true }),
-							(e) => req.reject(e),
-						)
-						.then(() => {
-							running = false;
-							pump();
-						});
-				}
+				if (mode === 'throw') settle(false, value);
+				else if (awaited) settle(true, { value: value, done: true });
+				else awaitReturn(value);
 			}
 
 			// Defined, not assigned: the inherited next and the rest may be

@@ -2380,14 +2380,21 @@ impl Compiler {
 
     /// Lower `for await (left of right) body`. The async iterator close lives in a
     /// `finally`, whose `await` the async driver already drives, so the unwind
-    /// core needs no change. Equivalent to:
+    /// core needs no change. `it` is the runtime's iterator record from
+    /// GET_ASYNC_ITERATOR: `next()` calls the next method read once at
+    /// GetIterator, `check(r)` throws V8's TypeError for a result that is not
+    /// an object, and the `return` getter is GetMethod(iterator, "return").
+    /// Equivalent to:
     /// `const it = GetAsyncIterator(right); let abrupt=false, didErr=false, errVal;
-    ///  try { for(;;){ abrupt=false; const step=await it.next(); if(step.done) break;
-    ///  abrupt=true; <bind step.value>; <body> } } catch(e){ didErr=true; errVal=e }
-    ///  finally { if(abrupt && it.return){ try{ await it.return() }catch(ce){ if(!didErr) throw ce } }
-    ///  if(didErr) throw errVal }`. Binding and assignment heads reuse the same
-    ///  destructuring paths as ordinary for-of; each lexical iteration gets a
-    ///  fresh scope, and member targets are evaluated once per yielded value.
+    ///  try { for(;;){ abrupt=false; let step=it.check(await it.next()); if(step.done) break;
+    ///  step=step.value; abrupt=true; <bind step>; <body> } } catch(e){ didErr=true; errVal=e }
+    ///  finally { if(abrupt){ try{ const ret=it.return; if(ret) it.check(await ret()) }
+    ///  catch(ce){ if(!didErr) throw ce } } if(didErr) throw errVal }`. A failed
+    ///  `next`, `done` or `value` read leaves the iterator open, as the spec's
+    ///  `?` steps do, and a failed close never replaces a pending throw. Binding
+    ///  and assignment heads reuse the same destructuring paths as ordinary
+    ///  for-of; each lexical iteration gets a fresh scope, and member targets
+    ///  are evaluated once per yielded value, after the value is read.
     fn compile_for_await(
         &mut self,
         left: &ForStatementLeft<'_>,
@@ -2395,7 +2402,14 @@ impl Compiler {
         body: &Statement<'_>,
         label: Option<&str>,
     ) -> R<()> {
-        if !self.fns.last().expect("frame").is_async {
+        // A module main awaits at its top level, so a top-level `for await`
+        // makes it async the way a top-level `await` does. A classic script
+        // cannot hold one: compile_main declines an async classic main.
+        let frame = self.fns.last_mut().expect("frame");
+        if frame.is_module_main {
+            frame.is_async = true;
+        }
+        if !frame.is_async {
             return Err(Unsupported("for-await-of outside an async frame"));
         }
         // Validate the declaration form before emitting any code. Assignment
@@ -2475,11 +2489,21 @@ impl Compiler {
         self.emit_await();
         self.emit1("STORE_SLOT", pack_addr(0, step));
         self.emit0("POP");
-        // if step.done: break
+        // step = it.check(step); if step.done: break; step = step.value
+        let check_i = self.consts.add_str("check");
+        self.emit1("LOAD_SLOT", pack_addr(0, it));
+        self.emit0("DUP");
+        self.emit1("GET_PROP", check_i as i64);
         self.emit1("LOAD_SLOT", pack_addr(0, step));
+        self.emit1("CALL_METHOD", 1);
         let done_i = self.consts.add_str("done");
         self.emit1("GET_PROP", done_i as i64);
         let done_exit = self.emit_jump("JMP_IF_TRUE");
+        self.emit1("LOAD_SLOT", pack_addr(0, step));
+        let value_i = self.consts.add_str("value");
+        self.emit1("GET_PROP", value_i as i64);
+        self.emit1("STORE_SLOT", pack_addr(0, step));
+        self.emit0("POP");
         // abrupt = true
         self.emit0("PUSH_TRUE");
         self.emit1("STORE_SLOT", pack_addr(0, abrupt));
@@ -2507,8 +2531,6 @@ impl Compiler {
                 None
             };
             self.emit1("LOAD_SLOT", pack_addr(1, step));
-            let value_i = self.consts.add_str("value");
-            self.emit1("GET_PROP", value_i as i64);
             if let Some(slot) = identifier_slot {
                 self.emit1("INIT_SLOT", pack_addr(0, slot));
             } else {
@@ -2517,8 +2539,6 @@ impl Compiler {
             }
         } else {
             self.emit1("LOAD_SLOT", pack_addr(0, step));
-            let value_i = self.consts.add_str("value");
-            self.emit1("GET_PROP", value_i as i64);
             if is_var_decl {
                 let head = match left {
                     ForStatementLeft::VariableDeclaration(decl) => &decl.declarations[0].id,
@@ -2579,9 +2599,14 @@ impl Compiler {
             .finally_floors
             .push(floor);
 
-        // if (abrupt && it.return != null) { try { await it.return() } catch (ce) { if (!didErr) throw ce } }
+        // if (abrupt) { try { const ret = it.return; if (ret) it.check(await ret()) }
+        // catch (ce) { if (!didErr) throw ce } }. The getter is GetMethod, so a
+        // non-callable `return` throws inside the try, where a pending throw
+        // still wins; a missing one skips the await entirely.
         self.emit1("LOAD_SLOT", pack_addr(0, abrupt));
         let skip_close = self.emit_jump("JMP_IF_FALSE");
+        let close_catch = self.emit_jump("PUSH_HANDLER");
+        self.push_handler(HandlerKind::Catch);
         self.emit1("LOAD_SLOT", pack_addr(0, it));
         let return_i = self.consts.add_str("return");
         self.emit1("GET_PROP", return_i as i64);
@@ -2589,14 +2614,19 @@ impl Compiler {
         self.emit0("POP");
         self.emit1("LOAD_SLOT", pack_addr(0, ret));
         let no_return = self.emit_jump("JMP_IF_FALSE");
-        // try { await it.return() } catch (ce) { if (!didErr) throw ce }
-        let close_catch = self.emit_jump("PUSH_HANDLER");
-        self.push_handler(HandlerKind::Catch);
         self.emit1("LOAD_SLOT", pack_addr(0, it));
         self.emit1("LOAD_SLOT", pack_addr(0, ret));
         self.emit1("CALL_METHOD", 0);
         self.emit_await();
+        self.emit1("STORE_SLOT", pack_addr(0, ret));
         self.emit0("POP");
+        self.emit1("LOAD_SLOT", pack_addr(0, it));
+        self.emit0("DUP");
+        self.emit1("GET_PROP", check_i as i64);
+        self.emit1("LOAD_SLOT", pack_addr(0, ret));
+        self.emit1("CALL_METHOD", 1);
+        self.emit0("POP");
+        self.patch_here(no_return);
         self.emit0("POP_HANDLER");
         self.pop_handler();
         let after_close = self.emit_jump("JMP");
@@ -2608,7 +2638,6 @@ impl Compiler {
         self.patch_here(swallow);
         self.emit0("POP");
         self.patch_here(after_close);
-        self.patch_here(no_return);
         self.patch_here(skip_close);
 
         // if (didErr) throw errVal
@@ -3170,8 +3199,8 @@ impl Compiler {
                 // delegates: the driver drives its iterator, forwarding
                 // next/throw/return, and leaves the delegate's return value here.
                 // The sync and async generator drivers both support yield*.
-                // Async delegation uses a native async generator adapter in
-                // the runtime, preserving AsyncFromSyncIterator semantics.
+                // The async driver runs the spec's async delegation loop
+                // itself, wrapping a sync delegate as async-from-sync.
                 match &y.argument {
                     Some(arg) if y.delegate => {
                         // V8 reports a failed delegation, and a failed call or

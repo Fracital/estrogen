@@ -481,17 +481,39 @@ falls back. The subset:
   driver. Calling it returns an async iterator whose `next`/`throw`/`return`
   return promises of `{ value, done }`, queued so they settle in order. The body
   may both `await` and `yield`; an awaited rejection propagates out of the
-  pending `next`. A `for await (x of obj)` loop in an async function (or at a
-  module top level) compiles: it lowers to a `try`/`catch`/`finally` around a
-  loop whose finally runs `await it.return()` on an abrupt exit, so the async
-  close rides the finally the async driver already drives, with no change to the
-  unwind core. A `GET_ASYNC_ITERATOR` op gets `obj[Symbol.asyncIterator]()`, or
-  wraps a sync iterator as async-from-sync. Only an identifier head (lexical,
-  `var`, or an assignment target) is supported; a destructuring or member head
-  declines. `yield*` in an async generator is not ported, and a `try`, `for`/`of`,
-  `for`/`in`, or `for await` whose handler is live across an `await` or `yield` in
-  an async generator still declines, since its return and throw would settle a
-  promise through an async close that is not ported.
+  pending `next`. Every await in the driver is one `Promise.resolve` and one
+  reaction, the ticks the spec's Await takes, and a request queued behind a
+  `yield`, a finished body, or a return before the start settles in the same
+  microtask the spec settles it in, so settlements interleave with other
+  microtasks as a native async generator's do. A `try`, `for`/`of`, `for`/`in`
+  or `for await` whose handler is live across an `await` or `yield` compiles,
+  and so do async generator methods in object literals and classes.
+- `for await (x of obj)` compiles in an async function, in an async
+  generator, and at a module top level, which makes the module main async the
+  way a top-level `await` does. It lowers to a `try`/`catch`/`finally` around
+  a loop whose finally awaits the iterator's `return()` on an abrupt exit, so
+  the async close rides the finally the async driver already drives. The head
+  can be a `let`, `const` or `var` binding or pattern
+  (`for await (const [a, b] of x)`), or an existing target: a name, a member
+  (`for await (o.p of x)`) or a destructuring pattern over targets.
+  `GET_ASYNC_ITERATOR` pushes an iterator record that reads `next` once, as
+  GetIterator does, checks each result is an object (V8's message is
+  `Iterator result 3 is not an object`), and reads `return` through GetMethod
+  at close time. A
+  failed `next`, `done` or `value` read leaves the iterator open, and a failed
+  close never replaces a pending throw. A sync iterable is wrapped as
+  async-from-sync per %AsyncFromSyncIteratorPrototype%: each value is
+  awaited, a rejected value closes the sync iterator, and a missing `return`
+  or `throw` behaves as the spec says.
+- `yield*` in an async generator runs the spec's loop in the driver, with no
+  native helper generator: `next`, `throw` and `return` forward to the
+  delegate (the `next` method read once), each result is awaited and checked,
+  and a value is yielded without the extra await a plain `yield` adds. A
+  delegate with no `throw` is closed and the yield* throws
+  `The iterator does not provide a 'throw' method.`; one with no `return`
+  awaits the return value and returns. A return request awaits its value at
+  the yield* first. V8 passes the reason of a rejected return value to the
+  delegate's `next`, not its `throw`, and the driver does the same.
 
 Falls back (declines, so the literal and name passes run instead):
 
@@ -510,11 +532,9 @@ Falls back (declines, so the literal and name passes run instead):
   compiles, taking its name from an identifier assignment, a declarator, or a
   static object-property key, and the empty string in a bare position, the way a
   function does. An anonymous class under a computed key or as a default value
-  declines when the chunk observes a name, since the name is set at run time. An
-  async generator method whose own body
-  holds a handler across a suspension declines the same way a standalone async
-  generator does; a sync generator method with a handler across a `yield`
-  compiles. Native
+  declines when the chunk observes a name, since the name is set at run time.
+  Sync and async generator methods with a handler across a suspension
+  compile. Native
   static imports and reexports work. Local `export const` declarations
   (including destructuring), an `export { a as b }` list, `export default`, and
   declaration-form `export function`/`export class` compile through the hybrid
@@ -528,10 +548,6 @@ Falls back (declines, so the literal and name passes run instead):
   while the outer module binding stays mutable. Imported bindings remain live.
   A `let` export reassigned after an importer reads it reflects only that final
   value, since the full live-binding loader for local exports is not ported.
-- An async generator whose own `try`, `for`/`of`, or `for`/`in` can suspend
-  inside it on an `await` or `yield`, where the async return or throw would settle
-  a promise through an async close; `yield*` inside an async generator; and a
-  `for await` loop. A sync generator with such a handler now compiles.
 - A `for (let ...)` whose update makes a closure. A test or body closure compiles:
   each iteration opens a fresh scope, the loop bindings are copied in, the test
   and body run there so a closure captures that iteration's value, any mutation is
@@ -772,9 +788,11 @@ generators now compile (see the subset above). Reaching the point where the VM
 compiles a real app bundle, the way the shield's 25-of-25 integration proof
 does, is still a large amount of further work. In rough dependency order:
 
-1. The rest of generators: a `try`, `for`/`of`, or `for`/`in` inside a generator
-   body, `yield*` inside an async generator, and a `for await` consumer, which
-   the completion-record and iterator-close machinery can extend to.
+1. Generators are done: handlers across `yield` and `await`, `yield*` in sync
+   and async generators, and `for await` with any head now compile.
+   `crates/estrogen-core/tests/vm_async_generator_parity.rs` compares 163
+   async generator and `for await` cases with native Node, microtask order
+   included.
 2. The rest of control flow: the conservative closure check that makes a
    `for (let ...)` whose update makes a closure decline. Abrupt completions
    across finally blocks and iterators now compile, with native parity in
