@@ -143,8 +143,11 @@ as finished without testing the actual framework integrations.
   messages match V8 for literals, identifiers and static members, including
   null/undefined async operands. Opcode bytes, arities and stack behavior did
   not change. Error labels for calls, computed keys, array destructuring and
-  yield delegation are not yet fully matched. Direct eval and unsupported
-  abrupt completions still decline to the literal-pool pass. The default
+  yield delegation are not yet fully matched. Direct eval still declines to
+  the literal-pool pass. Every `break`, `continue` and `return` that crosses
+  finally blocks or open iterators, or leaves a finally body, now compiles;
+  `tests/vm_abrupt_completion_parity.rs` checks 110 such programs against
+  native Node, including `return()` call order and finally order. The default
   name/base64 behavior of WASM rewriting remains a separate audit item.
   A `data:` module import in the VM parity fixtures contained two raw ternary
   `?` characters. Node 20 treated the first as a URL query delimiter and

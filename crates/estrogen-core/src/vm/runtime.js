@@ -535,11 +535,21 @@
 	const DONE_RETURN = 2;
 	const DONE_JUMP = 3;
 
-	// A break or continue that crosses one or more finally blocks. Pop the
-	// handler stack down to `stop` (the handler depth at the target loop); for
-	// each finally crossed, restore its try scope and stack and route a jump
-	// completion through it, so END_FINALLY re-enters here for the next finally.
-	// When no finally remains before `stop`, land at `target`, where the compiler
+	// A return or throw that lands in a handler leaves every finally body
+	// entered since that handler was pushed. Their pending completions are
+	// above its recorded height; drop them. A jump that already dropped them
+	// leaves the stack lower, which this keeps.
+	function dropCompletions(frame, handler) {
+		if (frame.completions.length > handler.completionLength)
+			frame.completions.length = handler.completionLength;
+	}
+
+	// A break or continue that crosses finally blocks or iterators. Pop the
+	// handler stack down to `stop` (the handler depth at the target loop),
+	// discarding each catch and closing each iterator in order; for each
+	// finally crossed, restore its try scope and stack and route a jump
+	// completion through it, so END_FINALLY re-enters here for the next one.
+	// When no handler remains above `stop`, land at `target`, where the compiler
 	// placed a trampoline that exits the leftover scopes and jumps to the loop.
 	function doJump(frame, target, stop) {
 		const handlers = frame.handlers;
@@ -1196,12 +1206,16 @@
 	HANDLERS[OP_THROW] = (frame) => {
 		throw frame.stack.pop();
 	};
+	// Each catch and finally handler also records the completion stack height,
+	// so a throw that lands in it drops the pending completions of the finally
+	// bodies it left.
 	HANDLERS[OP_PUSH_HANDLER] = (frame, target) => {
 		frame.handlers.push({
 			type: HANDLER_CATCH,
 			pc: target,
 			scope: frame.scope,
 			stackLength: frame.stack.length,
+			completionLength: frame.completions.length,
 		});
 	};
 	HANDLERS[OP_POP_HANDLER] = (frame) => {
@@ -1226,6 +1240,7 @@
 			pc: target,
 			scope: frame.scope,
 			stackLength: frame.stack.length,
+			completionLength: frame.completions.length,
 		});
 	};
 	// Normal completion of a try: the finally runs and then falls through to the
@@ -1255,10 +1270,14 @@
 		if (record.kind === DONE_JUMP) return doJump(frame, record.t, record.s);
 		return doReturn(frame, record.value);
 	};
-	// A break or continue that crosses a finally. The const holds the trampoline
-	// target and the handler depth to unwind down to.
+	// A break or continue that crosses a finally or an iterator, or leaves a
+	// finally body. The const holds the trampoline target, the handler depth to
+	// unwind down to, and how many finally bodies the jump leaves: their pending
+	// completions sit on top of the completion stack, and the jump replaces
+	// them, so they are dropped before the unwind.
 	HANDLERS[OP_ABRUPT_JUMP] = (frame, arg, consts) => {
 		const record = consts[arg];
+		if (record.d) frame.completions.length -= record.d;
 		return doJump(frame, record.t, record.s);
 	};
 	// Suspend the frame with the value on top of the stack. The async driver
@@ -2667,6 +2686,7 @@
 				if (handler.type === HANDLER_FINALLY) {
 					frame.scope = handler.scope;
 					frame.stack.length = handler.stackLength;
+					dropCompletions(frame, handler);
 					frame.completions.push({ kind: DONE_RETURN, value });
 					frame.pc = handler.pc;
 					return null;
@@ -2700,6 +2720,7 @@
 				}
 				frame.scope = handler.scope;
 				frame.stack.length = handler.stackLength;
+				dropCompletions(frame, handler);
 				if (handler.type === HANDLER_FINALLY) {
 					frame.completions.push({ kind: DONE_THROW, value: error });
 				} else {
@@ -3047,10 +3068,9 @@
 
 		// Drive a generator frame. Calling the generator function returns this
 		// object; each next(v) runs the frame from where the last yield left it
-		// until the next yield or the end. The compiler only emits a generator
-		// whose body has no try or for-of/in, so the frame never holds a handler
-		// across a yield: throw(e) with no handler propagates and return(v) stops
-		// the generator, which is the correct behavior without a pending finally.
+		// until the next yield or the end. The frame keeps its handler stack
+		// across a yield: throw(e) unwinds it from the yield, and return(v) runs
+		// the pending finally blocks and iterator closes before it completes.
 		function makeGenerator(frame, fn) {
 			let done = false;
 			let started = false;
@@ -3121,8 +3141,7 @@
 						const closer = delegate.return;
 						if (closer == null) {
 							delegate = null;
-							done = true;
-							return { value: value, done: true };
+							return returnFromFrame(value);
 						}
 						result = nativeReflectApply(closer, delegate, [value]);
 					} else {
@@ -3135,14 +3154,20 @@
 				if (
 					result == null ||
 					(typeof result !== 'object' && typeof result !== 'function')
-				)
-					throw new TypeError('Iterator result must be an object');
+				) {
+					// The TypeError is thrown at the yield*, inside the body.
+					delegate = null;
+					return resumeFrame(
+						new TypeError('Iterator result must be an object'),
+						'throw',
+					);
+				}
 				if (result.done) {
 					delegate = null;
-					if (mode === 'return') {
-						done = true;
-						return { value: result.value, done: true };
-					}
+					// A delegate that finished a return leaves the yield* with a
+					// return completion, which runs this frame's pending finally
+					// blocks and iterator closes on the way out.
+					if (mode === 'return') return returnFromFrame(result.value);
 					return resumeFrame(result.value, 'next');
 				}
 				return { value: result.value, done: false };
@@ -3164,26 +3189,27 @@
 					started = true;
 					return runStep();
 				}
-				if (mode === 'return') {
-					// A return at a suspension runs the frame's pending finally
-					// blocks and closes any open for-of iterator before the
-					// generator completes. doReturn unwinds the handler stack: it
-					// returns a signal when nothing is pending, or jumps into a
-					// finally (which may itself yield) and returns null, so the
-					// frame is stepped until it settles. An iterator close that
-					// throws ends the generator and propagates.
-					let sig;
-					try {
-						sig = doReturn(frame, value);
-					} catch (error) {
-						done = true;
-						throw error;
-					}
-					if (!sig) return runStep();
-					done = true;
-					return { value: sig.value, done: true };
-				}
+				if (mode === 'return') return returnFromFrame(value);
 				return resumeFrame(value, mode);
+			}
+
+			// A return at a suspension runs the frame's pending finally blocks
+			// and closes any open for-of iterator before the generator
+			// completes. doReturn unwinds the handler stack: it returns a signal
+			// when nothing is pending, or jumps into a finally (which may itself
+			// yield) and returns null, so the frame is stepped until it settles.
+			// An iterator close that throws turns the return into that throw,
+			// which the handlers still below can catch.
+			function returnFromFrame(value) {
+				let sig;
+				try {
+					sig = doReturn(frame, value);
+				} catch (error) {
+					return resumeFrame(error, 'throw');
+				}
+				if (!sig) return runStep();
+				done = true;
+				return { value: sig.value, done: true };
 			}
 			// Defined, not assigned: the inherited next and the rest may be
 			// read-only under frozen intrinsics.
@@ -3287,8 +3313,9 @@
 						// Normal next/throw completion resumes the yield*
 						// expression. Return completion leaves the expression and
 						// routes through any outer finally handlers first.
+						// The delegate already awaited the returned value.
 						if (mode === 'return') {
-							advance(result.value, 'return');
+							advance(result.value, 'unwind');
 						} else {
 							advance(result.value, 'next');
 						}
@@ -3358,8 +3385,35 @@
 						if (!unwindFrame(frame, value)) return reactFinish('throw', value);
 						sig = runFrame(frame);
 					} else if (mode === 'return') {
-						const returned = doReturn(frame, value);
-						if (returned) return reactFinish('return', returned.value);
+						// A return request at a yield awaits its value inside
+						// the generator first (AsyncGeneratorUnwrapYieldResumption):
+						// pending finally blocks run after it settles, and a
+						// rejection throws at the yield, where a catch can take it.
+						let settled;
+						try {
+							settled = Promise.resolve(value);
+						} catch (error) {
+							return advance(error, 'throw');
+						}
+						settled.then(
+							function (v) {
+								advance(v, 'unwind');
+							},
+							function (e) {
+								advance(e, 'throw');
+							},
+						);
+						return;
+					} else if (mode === 'unwind') {
+						let returned;
+						try {
+							returned = doReturn(frame, value);
+						} catch (error) {
+							// An iterator close threw: the return becomes that
+							// throw, which the handlers still below can catch.
+							return advance(error, 'throw');
+						}
+						if (returned) return reactFinish('return', returned.value, true);
 						// A finally was entered. It may yield or await, so the
 						// current request runs until its next suspension.
 						sig = runFrame(frame);
@@ -3407,16 +3461,25 @@
 					driveDelegate(undefined, 'next');
 					return;
 				}
-				reactFinish('return', sig.value);
+				reactFinish('return', sig.value, true);
 			}
 
 			// End the generator: resolve the current request done, or reject it.
-			function reactFinish(mode, value) {
+			// A return whose value the generator already awaited (a `return`
+			// statement, which compiles to an await, or a return request that
+			// was awaited at its yield) resolves the request directly, as
+			// AsyncGeneratorCompleteStep does. A return request before the body
+			// starts still awaits its value (AsyncGeneratorAwaitReturn).
+			function reactFinish(mode, value, awaited) {
 				done = true;
 				const req = queue.shift();
 				if (mode === 'throw') {
 					running = false;
 					req.reject(value);
+					pump();
+				} else if (awaited) {
+					running = false;
+					req.resolve({ value: value, done: true });
 					pump();
 				} else {
 					Promise.resolve(value)

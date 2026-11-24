@@ -397,9 +397,23 @@ falls back. The subset:
   block pushes a runtime scope (`ENTER_SCOPE`/`EXIT_SCOPE`); a block with no
   lexical declaration is elided. A `break` or `continue` that jumps out of blocks
   emits the `EXIT_SCOPE`s it skips, so the scope chain is at the depth its
-  landing site expects. A labeled jump also closes any one `for`/`of` iterator it
-  leaves. A `switch` holds its discriminant in a temp slot, not on the operand
-  stack, so a jump out of it never leaves a stray value.
+  landing site expects. A `switch` holds its discriminant in a temp slot, not on
+  the operand stack, so a jump out of it never leaves a stray value.
+- Abrupt completions: every `break`, `continue` and `return`, labeled or not,
+  compiles. A jump that crosses only catch handlers pops them and jumps. Any
+  other jump runs `ABRUPT_JUMP`, which unwinds the runtime handler stack in
+  order down to the target loop: a catch is dropped, a `for`/`of` iterator is
+  closed, and a finally runs with the jump as its pending completion before
+  `END_FINALLY` resumes the unwind. Inner finallys and iterators therefore run
+  before outer ones, and a `return()` that throws turns the jump into that throw,
+  which the outer iterators then see as a throw completion. A `break` out of a
+  `for`/`of` closes its iterator last; a `continue` keeps it open. A `break`,
+  `continue` or `return` inside a `finally` replaces the pending completion:
+  the jump record's `d` field counts the finally bodies it leaves, and their
+  records are dropped from the completion stack first. Catch and finally
+  handlers also record the completion stack height, so a throw out of a finally
+  body drops its record too. A label chain (`a: b: for (...)`) names one loop,
+  and a labeled `for await` takes `continue label`.
 - Literals: number, string, boolean, null, BigInt, and templates with or without
   substitutions. Template substitutions use a runtime string conversion with
   the string hint, including the correct Symbol error behavior.
@@ -448,9 +462,15 @@ falls back. The subset:
   return. The body may use `try`, `for`/`of`, or `for`/`in`, including with a
   `yield` inside: the frame persists across the yield, so its handler stack
   survives intact. A consumer `return()` at a suspension runs the pending
-  `finally` (which may itself yield) and closes an open for-of iterator through
-  the handler unwind before the generator completes, and a `throw()` routes to a
-  catch or finally. An iterator close that throws ends the generator.
+  `finally` (which may itself yield, or `break` and override the return) and
+  closes an open for-of iterator through the handler unwind before the
+  generator completes, and a `throw()` routes to a catch or finally. An
+  iterator close that throws becomes a throw at that point, so a catch further
+  out in the body can take it. A `return()` forwarded to a `yield*` delegate
+  that finishes also runs the outer frame's finallys. In an async generator a
+  `return()` request awaits its value at the yield first (a rejection throws
+  there), and `return expr` awaits `expr` before any finally runs, as native
+  async generators do.
 - Async generators: an `async function*` runs on the runtime's async-generator
   driver. Calling it returns an async iterator whose `next`/`throw`/`return`
   return promises of `{ value, done }`, queued so they settle in order. The body
@@ -502,24 +522,6 @@ Falls back (declines, so the literal and name passes run instead):
   while the outer module binding stays mutable. Imported bindings remain live.
   A `let` export reassigned after an importer reads it reflects only that final
   value, since the full live-binding loader for local exports is not ported.
-- A `break`/`continue` inside a `finally` that leaves it (which would abandon the
-  pending completion) still declines. An unlabeled `break`/`continue` that escapes
-  a plain loop through a `try`/`catch` or `try`/`finally` compiles: a crossed
-  catch is popped and a crossed finally runs first, through `ABRUPT_JUMP`. An
-  unlabeled `break`/`continue` that leaves a `for`/`of` from inside a `try` also
-  compiles: the finallys run through the trampoline, then the loop's iterator
-  handler (just below the loop base) is handled in stack order, a `break` closing
-  it and a `continue` leaving it open for the next iteration. A labeled
-  `break`/`continue` compiles the same way when it crosses a finally without also
-  crossing or targeting a `for`/`of`; a labeled jump across a bare catch, one that
-  crosses a `for`/`of`, or one whose target is a `for`/`of`, still declines.
-  A `return` that leaves a `try`/`finally` while a `for`/`of` iterator is still
-  open compiles: the iterator is a handler on the runtime stack, so the finally
-  runs and the iterator closes in stack order. Still declining: a `switch` case
-  that declares a lexical binding; and a labeled jump that would close more than
-  one `for`/`of` iterator at once. A `return` that leaves more than one open
-  `for`/`of` compiles: each iterator is closed innermost first, and a `return()`
-  that throws propagates while the outer iterators still close.
 - An async generator whose own `try`, `for`/`of`, or `for`/`in` can suspend
   inside it on an `await` or `yield`, where the async return or throw would settle
   a promise through an async close; `yield*` inside an async generator; and a
@@ -767,11 +769,10 @@ does, is still a large amount of further work. In rough dependency order:
 1. The rest of generators: a `try`, `for`/`of`, or `for`/`in` inside a generator
    body, `yield*` inside an async generator, and a `for await` consumer, which
    the completion-record and iterator-close machinery can extend to.
-2. The rest of control flow: a labeled jump across a `try`, an escaping jump out
-   of a `for`/`of` (routing the iterator close through the finally chain), a
-   `break`/`continue` that leaves a `finally`, a `switch` case that declares a
-   lexical binding, and the conservative closure check that makes a
-   `for (let ...)` containing a `for`/`of`, `try`, or labeled statement decline.
+2. The rest of control flow: the conservative closure check that makes a
+   `for (let ...)` whose update makes a closure decline. Abrupt completions
+   across finally blocks and iterators now compile, with native parity in
+   `crates/estrogen-core/tests/vm_abrupt_completion_parity.rs`.
 3. ES modules and the loader: static imports and native reexports have a hybrid
    wrapper now, and local export declarations, `export { a as b }` lists, and
    `export default` re-export their final values through it. The full

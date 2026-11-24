@@ -65,10 +65,6 @@ fn labeled_break_iterator_close_matches_native() {
         let (ok, expected, error) = node(&format!("{source}{tail}"), &format!("native-{name}"));
         assert!(ok, "native {name} failed: {error}");
         let candidate = try_compile_chunk(&source, &options).expect("compile error");
-        if matches!(name, "with-finally" | "with-catch") {
-            assert!(candidate.is_none(), "crossed try must fall back: {name}");
-            continue;
-        }
         let vm = candidate.unwrap_or_else(|| panic!("VM fallback {name}"));
         let (ok, actual, error) = node(&format!("{vm}{tail}"), &format!("vm-{name}"));
         assert!(ok, "VM {name} failed: {error}");

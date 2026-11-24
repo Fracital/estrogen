@@ -41,13 +41,6 @@ fn labeled_continue_iterator_close_parity() {
         let (ok, expected, error) = node(&format!("{source}{observe}"), &format!("native-{name}"));
         assert!(ok, "native {name} failed: {error}");
         let candidate = try_compile_chunk(&source, &opts).expect("compile error");
-        if name == "with-finally" || name == "with-catch" {
-            assert!(
-                candidate.is_none(),
-                "crossed try must retain fallback: {name}"
-            );
-            continue;
-        }
         let vm = candidate.unwrap_or_else(|| panic!("VM fallback {name}"));
         let (ok, actual, error) = node(&format!("{vm}{observe}"), &format!("vm-{name}"));
         assert!(ok, "VM {name} failed: {error}");

@@ -16,8 +16,10 @@
 //! iterator protocol, while the surrounding function still runs in bytecode.
 //!
 //! The compiler declines constructs for which its model cannot guarantee
-//! native behavior. Direct eval (lexical scope), `with`, decorators and a few
-//! specialized abrupt-completion cases remain on the literal-pool fallback.
+//! native behavior. Direct eval (lexical scope), `with` and decorators remain
+//! on the literal-pool fallback. Every `break`, `continue` and `return`
+//! compiles, including one that crosses finally blocks and open iterators or
+//! leaves a finally body: the runtime unwinds its handler stack in order.
 //! A classic script's top-level declarations are page globals: the compiler
 //! records them for the native wrapper to declare (see [`ClassicGlobals`]) and
 //! reaches them, like every free name, through native accessors. A sloppy
@@ -236,18 +238,22 @@ struct FnState {
     /// also raised by a top-level `await` in a module main so top-level await
     /// drives the module as a promise.
     is_async: bool,
-    /// The frame is a generator body. `try`, `for`/`of`, and `for`/`in` decline
-    /// inside it (they push handlers that complicate yield resume), and `yield`
-    /// compiles only here.
+    /// The frame is a generator body, the only place `yield` compiles. Its
+    /// handlers stay live across a yield, and the drivers unwind them on a
+    /// consumer `throw` or `return`.
     is_generator: bool,
     /// The live runtime handler stack (catch, finally, iterator), mirrored at
     /// compile time so an escaping `break`/`continue` knows what it crosses.
     handlers: Vec<HandlerKind>,
     /// The loop-stack length at the start of each finally body being compiled. A
     /// `break`/`continue` inside a finally that targets a loop below this escapes
-    /// the finally and would abandon its pending completion record, which is not
-    /// ported, so it declines. A `return` is fine: the frame leaves.
+    /// the finally and replaces its pending completion, so the jump drops that
+    /// record from the runtime completion stack (see `emit_loop_jump`).
     finally_floors: Vec<usize>,
+    /// Labels of a `a: b: for (...)` chain waiting for the loop or block they
+    /// name. The next `push_loop` in this frame takes them, so a jump to any
+    /// label in the chain targets the same construct.
+    pending_labels: Vec<String>,
 }
 
 /// One open loop or `switch`. Collects the jump operand indices to patch once the
@@ -260,11 +266,11 @@ struct LoopState {
     continue_depth: usize,
     is_switch: bool,
     iterator: Option<IteratorLoop>,
-    // The source label on the construct, if it was written `label: for (...)`.
-    // `break label`/`continue label` resolve to the matching entry; `is_switch`
-    // (true for a `switch` and for a labeled non-loop block) marks an entry that
-    // `continue` cannot target.
-    label: Option<String>,
+    // The source labels on the construct, written `label: for (...)` or as a
+    // chain `a: b: for (...)`. `break label`/`continue label` resolve to the
+    // matching entry; `is_switch` (true for a `switch` and for a labeled
+    // non-loop block) marks an entry that `continue` cannot target.
+    labels: Vec<String>,
     // The handler-stack depth when the loop body starts (a for-of sets it after
     // its own iterator handler). A jump out of the loop crosses the handlers
     // above this.
@@ -483,6 +489,7 @@ impl Compiler {
             is_generator: false,
             handlers: Vec::new(),
             finally_floors: Vec::new(),
+            pending_labels: Vec::new(),
         });
         self.scopes.push(Scope::default());
         if allow_module_var {
@@ -543,6 +550,7 @@ impl Compiler {
             is_generator,
             handlers: Vec::new(),
             finally_floors: Vec::new(),
+            pending_labels: Vec::new(),
         });
         self.scopes.push(Scope::default());
         // Strictness propagates: a function is strict if its enclosing scope is,
@@ -810,6 +818,7 @@ impl Compiler {
             is_generator: false,
             handlers: Vec::new(),
             finally_floors: Vec::new(),
+            pending_labels: Vec::new(),
         });
         self.scopes.push(Scope::default());
         self.compile_named_expr(value, name)?;
@@ -841,6 +850,7 @@ impl Compiler {
             loops: Vec::new(),
             handlers: Vec::new(),
             finally_floors: Vec::new(),
+            pending_labels: Vec::new(),
             is_module_main: false,
             base_scope_index: self.scopes.len(),
             var_slots: Vec::new(),
@@ -1591,7 +1601,16 @@ impl Compiler {
                     return Err(Unsupported("return at the top level"));
                 }
                 match &s.argument {
-                    Some(arg) => self.compile_expr(arg)?,
+                    Some(arg) => {
+                        self.compile_expr(arg)?;
+                        // An async generator awaits `return expr` in its body,
+                        // before any finally runs, so a rejection is catchable
+                        // there; the driver then settles the request directly.
+                        let frame = self.fns.last().expect("frame");
+                        if frame.is_async && frame.is_generator {
+                            self.emit_await();
+                        }
+                    }
                     None => self.emit0("PUSH_UNDEF"),
                 }
                 // The runtime's doReturn closes every open for-of iterator as it
@@ -2315,7 +2334,7 @@ impl Compiler {
 
         // A break/continue in the body targets this loop. break lands after the
         // loop (still inside the try, so its abrupt=true reaches the finally);
-        // continue lands at l_cont (closing a per-iteration scope first).
+        // continue exits the per-iteration scope and lands at l_cont.
         let loop_base = self.scopes.len();
         self.push_loop(loop_base, loop_base, false, label);
 
@@ -2363,10 +2382,12 @@ impl Compiler {
         }
 
         self.compile_statement(body, false)?;
-        let l_cont = self.code_len();
         if lexical_kind.is_some() {
             self.close_scope();
         }
+        // A continue exits the iteration scope itself (its depth is the loop
+        // base), so it lands after this iteration's EXIT_SCOPE.
+        let l_cont = self.code_len();
         self.emit1("JMP", l_top as i64);
 
         let loop_end = self.code_len();
@@ -2550,10 +2571,23 @@ impl Compiler {
             Statement::ForOfStatement(f) if !f.r#await => {
                 self.compile_iterated(&f.left, &f.right, &f.body, false, Some(label))
             }
+            Statement::ForOfStatement(f) => {
+                self.compile_for_await(&f.left, &f.right, &f.body, Some(label))
+            }
             Statement::ForInStatement(f) => {
                 self.compile_iterated(&f.left, &f.right, &f.body, true, Some(label))
             }
             Statement::SwitchStatement(sw) => self.compile_switch(sw, Some(label)),
+            // `a: b: for (...)`: every label in the chain names the inner
+            // construct, so `continue a` continues that loop.
+            Statement::LabeledStatement(_) => {
+                self.fns
+                    .last_mut()
+                    .expect("frame")
+                    .pending_labels
+                    .push(label.to_string());
+                self.compile_statement(&s.body, false)
+            }
             other => {
                 let depth = self.scopes.len();
                 self.push_loop(depth, depth, true, Some(label));
@@ -4272,15 +4306,18 @@ impl Compiler {
         is_switch: bool,
         label: Option<&str>,
     ) {
-        let handler_base = self.fns.last().expect("frame").handlers.len();
-        self.fns.last_mut().expect("frame").loops.push(LoopState {
+        let frame = self.fns.last_mut().expect("frame");
+        let handler_base = frame.handlers.len();
+        let mut labels = std::mem::take(&mut frame.pending_labels);
+        labels.extend(label.map(str::to_string));
+        frame.loops.push(LoopState {
             break_sites: Vec::new(),
             continue_sites: Vec::new(),
             break_depth,
             continue_depth,
             is_switch,
             iterator: None,
-            label: label.map(str::to_string),
+            labels,
             handler_base,
         });
     }
@@ -4312,18 +4349,6 @@ impl Compiler {
         self.fns.last_mut().expect("frame").handlers.pop();
     }
 
-    /// A `break`/`continue` that leaves the finally body currently being
-    /// compiled (its target loop is below the finally's floor) would abandon the
-    /// pending completion record, which is not ported. Decline it.
-    fn check_finally_escape(&self, idx: usize) -> R<()> {
-        if let Some(&floor) = self.fns.last().expect("frame").finally_floors.last() {
-            if idx < floor {
-                return Err(Unsupported("break or continue out of a finally"));
-            }
-        }
-        Ok(())
-    }
-
     /// The handlers a jump out to `loops[idx]` crosses, innermost first.
     fn crossed_handlers(&self, idx: usize) -> Vec<HandlerKind> {
         let frame = self.fns.last().expect("frame");
@@ -4331,80 +4356,98 @@ impl Compiler {
         frame.handlers[base..].iter().rev().copied().collect()
     }
 
-    /// Emit the handler cleanup for a `break`/`continue` out to `loops[idx]`:
-    /// pop a crossed catch, and for a crossed finally route the jump through the
-    /// finally chain with ABRUPT_JUMP so it runs before the loop is left. Returns
-    /// `Some(site)` when it emitted an ABRUPT_JUMP trampoline that ends in a JMP
-    /// the caller patches to the loop target (the caller must not emit its own
-    /// unwind or JMP), `None` for the simple path (caller emits the unwind + JMP).
-    /// When the target loop is a for-of, the trampoline also handles its iterator:
-    /// a `break` closes it (its handler, which sits just below the loop base, is
-    /// included in the unwind so doJump closes it after the finallys run), a
-    /// `continue` leaves it open (the handler stays and the trampoline pops it
-    /// with no close, so the next iteration advances it).
-    fn emit_escape_cleanup(
-        &mut self,
-        idx: usize,
-        target_depth: usize,
-        kind: JumpKind,
-    ) -> R<Option<usize>> {
+    /// How many finally bodies a jump out to `loops[idx]` leaves. Each one is
+    /// running with its pending completion record on top of the runtime's
+    /// completion stack, innermost on top, and the jump replaces that
+    /// completion, so the records are dropped before the jump unwinds.
+    fn escaped_finally_bodies(&self, idx: usize) -> usize {
+        self.fns
+            .last()
+            .expect("frame")
+            .finally_floors
+            .iter()
+            .filter(|&&floor| idx < floor)
+            .count()
+    }
+
+    /// Emit a `break` or `continue` out to `loops[idx]`.
+    ///
+    /// When the jump crosses nothing but catch handlers and leaves no finally
+    /// body, it pops those handlers, closes or drops the target for-of's own
+    /// iterator handler, exits the block scopes and jumps. Every other jump
+    /// goes through ABRUPT_JUMP, which unwinds the runtime handler stack in
+    /// order: a crossed catch is dropped, a crossed iterator is closed (a
+    /// throwing `return()` turns the jump into that throw), and a crossed
+    /// finally runs with the jump as its pending completion, then END_FINALLY
+    /// resumes the unwind. The unwind ends at a trampoline that exits the
+    /// scopes left over and jumps to the loop. A `break` out of a for-of
+    /// includes the target's iterator handler, one below the loop base, so the
+    /// unwind closes it after the inner finallys and iterators. A `continue`
+    /// leaves that handler on the stack, and the trampoline pops it with no
+    /// close so the next iteration advances the same iterator.
+    fn emit_loop_jump(&mut self, idx: usize, kind: JumpKind) {
         let crossed = self.crossed_handlers(idx);
-        if crossed.is_empty() {
-            return Ok(None);
-        }
-        if crossed.iter().any(|h| matches!(h, HandlerKind::Iterator)) {
-            return Err(Unsupported("break or continue across a for-of and a try"));
-        }
-        // Outermost crossed finally, if any: its try-scope is where the runtime
-        // lands after the finally chain, so the trampoline exits from there.
-        let outer_finally = crossed.iter().rev().find_map(|h| match h {
-            HandlerKind::Finally { scope_depth } => Some(*scope_depth),
-            HandlerKind::Catch => None,
-            HandlerKind::Iterator => None,
-        });
-        match outer_finally {
-            None => {
-                // All crossed handlers are catch: pop each, then the caller
-                // emits the scope unwind, the for-of iterator close/pop, and the
-                // plain jump.
-                for _ in &crossed {
-                    self.emit0("POP_HANDLER");
-                }
-                Ok(None)
+        let escaped = self.escaped_finally_bodies(idx);
+        let (target_depth, base, target_iterator) = {
+            let lp = &self.fns.last().expect("frame").loops[idx];
+            let depth = match kind {
+                JumpKind::Break => lp.break_depth,
+                JumpKind::Continue => lp.continue_depth,
+            };
+            (
+                depth,
+                lp.handler_base,
+                lp.iterator.filter(|i| i.handler_active),
+            )
+        };
+        let site = if escaped == 0 && crossed.iter().all(|h| matches!(h, HandlerKind::Catch)) {
+            for _ in &crossed {
+                self.emit0("POP_HANDLER");
             }
-            Some(finally_scope) => {
-                // Route through the finally chain: ABRUPT_JUMP unwinds the
-                // runtime handlers down to `stop`, running each crossed finally,
-                // then lands at a trampoline that exits the scopes left over down
-                // to the loop target and jumps to it.
-                let base = self.fns.last().expect("frame").loops[idx].handler_base;
-                let target_for_of = self.fns.last().expect("frame").loops[idx]
-                    .iterator
-                    .is_some_and(|i| i.handler_active);
-                // A `break` out of a for-of includes the iterator handler (one
-                // below the loop base) in the unwind so doJump closes it after the
-                // finallys. Every other jump stops at the loop base.
-                let stop = if target_for_of && kind == JumpKind::Break {
-                    base - 1
-                } else {
-                    base
-                };
-                let op_site = self.emit_jump("ABRUPT_JUMP");
-                let tramp = self.code_len();
-                // A `continue` out of a for-of keeps the iterator open: its
-                // handler stayed on the stack (stop is the loop base), so pop it
-                // here with no close before the next iteration advances it.
-                if target_for_of && kind == JumpKind::Continue {
-                    self.emit0("POP_HANDLER");
+            if let Some(iterator) = target_iterator {
+                self.emit0("POP_HANDLER");
+                if kind == JumpKind::Break {
+                    self.emit_close_iterator(iterator);
                 }
-                for _ in target_depth..finally_scope {
-                    self.emit0("EXIT_SCOPE");
-                }
-                let jump_site = self.emit_jump("JMP");
-                let cidx = self.consts.add_jump_record(tramp as i64, stop as i64);
-                self.patch_to(op_site, cidx);
-                Ok(Some(jump_site))
             }
+            self.unwind_scopes(target_depth);
+            self.emit_jump("JMP")
+        } else {
+            // A crossed finally restores its try scope before its body runs, so
+            // after the outermost one the trampoline starts at that depth.
+            // Catch and iterator handlers leave the scope chain alone.
+            let landing_depth = crossed
+                .iter()
+                .rev()
+                .find_map(|h| match h {
+                    HandlerKind::Finally { scope_depth } => Some(*scope_depth),
+                    HandlerKind::Catch | HandlerKind::Iterator => None,
+                })
+                .unwrap_or(self.scopes.len());
+            let stop = if target_iterator.is_some() && kind == JumpKind::Break {
+                base - 1
+            } else {
+                base
+            };
+            let op_site = self.emit_jump("ABRUPT_JUMP");
+            let trampoline = self.code_len();
+            if target_iterator.is_some() && kind == JumpKind::Continue {
+                self.emit0("POP_HANDLER");
+            }
+            for _ in target_depth..landing_depth {
+                self.emit0("EXIT_SCOPE");
+            }
+            let jump_site = self.emit_jump("JMP");
+            let record =
+                self.consts
+                    .add_jump_record(trampoline as i64, stop as i64, escaped as i64);
+            self.patch_to(op_site, record);
+            jump_site
+        };
+        let lp = &mut self.fns.last_mut().expect("frame").loops[idx];
+        match kind {
+            JumpKind::Break => lp.break_sites.push(site),
+            JumpKind::Continue => lp.continue_sites.push(site),
         }
     }
 
@@ -4417,26 +4460,7 @@ impl Compiler {
             .len()
             .checked_sub(1)
             .ok_or(Unsupported("break outside a loop or switch"))?;
-        self.check_finally_escape(idx)?;
-        let target = self.fns.last().expect("frame").loops[idx].break_depth;
-        // A try crossed on the way out runs its finally and pops its catch. A
-        // finally reroute already jumps to the loop exit, so record that site.
-        if let Some(site) = self.emit_escape_cleanup(idx, target, JumpKind::Break)? {
-            self.fns.last_mut().expect("frame").loops[idx]
-                .break_sites
-                .push(site);
-            return Ok(());
-        }
-        let iterator = self.fns.last().expect("frame").loops[idx].iterator;
-        if let Some(iterator) = iterator.filter(|i| i.handler_active) {
-            self.emit0("POP_HANDLER");
-            self.emit_close_iterator(iterator);
-        }
-        self.unwind_scopes(target);
-        let site = self.emit_jump("JMP");
-        self.fns.last_mut().expect("frame").loops[idx]
-            .break_sites
-            .push(site);
+        self.emit_loop_jump(idx, JumpKind::Break);
         Ok(())
     }
 
@@ -4449,23 +4473,7 @@ impl Compiler {
             .iter()
             .rposition(|l| !l.is_switch)
             .ok_or(Unsupported("continue outside a loop"))?;
-        self.check_finally_escape(idx)?;
-        let target = self.fns.last().expect("frame").loops[idx].continue_depth;
-        if let Some(site) = self.emit_escape_cleanup(idx, target, JumpKind::Continue)? {
-            self.fns.last_mut().expect("frame").loops[idx]
-                .continue_sites
-                .push(site);
-            return Ok(());
-        }
-        let iterator = self.fns.last().expect("frame").loops[idx].iterator;
-        if iterator.is_some_and(|i| i.handler_active) {
-            self.emit0("POP_HANDLER");
-        }
-        self.unwind_scopes(target);
-        let site = self.emit_jump("JMP");
-        self.fns.last_mut().expect("frame").loops[idx]
-            .continue_sites
-            .push(site);
+        self.emit_loop_jump(idx, JumpKind::Continue);
         Ok(())
     }
 
@@ -4476,94 +4484,9 @@ impl Compiler {
             .expect("frame")
             .loops
             .iter()
-            .rposition(|l| l.label.as_deref() == Some(label))
+            .rposition(|l| l.labels.iter().any(|l| l == label))
             .ok_or(Unsupported("labeled break target not found"))?;
-        self.check_finally_escape(idx)?;
-        let crossed = self.crossed_handlers(idx);
-        let crosses_finally = crossed
-            .iter()
-            .any(|h| matches!(h, HandlerKind::Finally { .. }));
-        let crosses_iterator = crossed.iter().any(|h| matches!(h, HandlerKind::Iterator));
-        let target_is_for_of = self.fns.last().expect("frame").loops[idx]
-            .iterator
-            .is_some_and(|i| i.handler_active);
-        // A labeled break closes each exited iterator, including the target
-        // loop when it is a for-of. Do that through the runtime handler stack,
-        // rather than closing nested iterators one at a time in generated code:
-        // a return() that throws must still close the outer iterators.
-        // Mixed catch/finally unwinds retain the existing fallback.
-        if crosses_iterator
-            && !crossed
-                .iter()
-                .any(|h| matches!(h, HandlerKind::Catch | HandlerKind::Finally { .. }))
-        {
-            let frame = self.fns.last().expect("frame");
-            let target = frame.loops[idx].break_depth;
-            let base = frame.loops[idx].handler_base;
-            let stop = if target_is_for_of { base - 1 } else { base };
-            let abrupt = self.emit_jump("ABRUPT_JUMP");
-            let trampoline = self.code_len();
-            self.unwind_scopes(target);
-            let jump = self.emit_jump("JMP");
-            let record = self.consts.add_jump_record(trampoline as i64, stop as i64);
-            self.patch_to(abrupt, record);
-            self.fns.last_mut().expect("frame").loops[idx]
-                .break_sites
-                .push(jump);
-            return Ok(());
-        }
-        // A labeled break that crosses a finally, with no for-of iterator crossed
-        // and a non-for-of target, routes through the same finally trampoline the
-        // unlabeled break uses: ABRUPT_JUMP runs each crossed finally, then a
-        // trampoline exits the leftover scopes and jumps to the loop exit.
-        if crosses_finally && !crosses_iterator && !target_is_for_of {
-            let target = self.fns.last().expect("frame").loops[idx].break_depth;
-            let site = self
-                .emit_escape_cleanup(idx, target, JumpKind::Break)?
-                .expect("a crossed finally yields a trampoline jump");
-            self.fns.last_mut().expect("frame").loops[idx]
-                .break_sites
-                .push(site);
-            return Ok(());
-        }
-        // A labeled jump crossing only bare catch handlers needs to discard
-        // them before leaving the scopes. No finally is pending in this case.
-        // Mixed nested iterator/catch unwinds still decline until the ordered
-        // multi-handler close path is available.
-        if crossed
-            .iter()
-            .any(|h| matches!(h, HandlerKind::Finally { .. }))
-            || (crossed.iter().any(|h| matches!(h, HandlerKind::Catch))
-                && crossed.iter().any(|h| matches!(h, HandlerKind::Iterator)))
-        {
-            return Err(Unsupported("labeled break across a try"));
-        }
-        for handler in &crossed {
-            if matches!(handler, HandlerKind::Catch) {
-                self.emit0("POP_HANDLER");
-            }
-        }
-        // Close every active iterator of a loop this break fully exits, innermost
-        // first. More than one would need atomic multi-iterator unwinding, the
-        // same hazard `return across nested iterators` declines, so decline that.
-        let to_close: Vec<IteratorLoop> = self.fns.last().expect("frame").loops[idx..]
-            .iter()
-            .rev()
-            .filter_map(|l| l.iterator.filter(|i| i.handler_active))
-            .collect();
-        if to_close.len() > 1 {
-            return Err(Unsupported("labeled break across nested iterators"));
-        }
-        for iterator in to_close {
-            self.emit0("POP_HANDLER");
-            self.emit_close_iterator(iterator);
-        }
-        let target = self.fns.last().expect("frame").loops[idx].break_depth;
-        self.unwind_scopes(target);
-        let site = self.emit_jump("JMP");
-        self.fns.last_mut().expect("frame").loops[idx]
-            .break_sites
-            .push(site);
+        self.emit_loop_jump(idx, JumpKind::Break);
         Ok(())
     }
 
@@ -4574,100 +4497,15 @@ impl Compiler {
             .expect("frame")
             .loops
             .iter()
-            .rposition(|l| l.label.as_deref() == Some(label))
+            .rposition(|l| l.labels.iter().any(|l| l == label))
             .ok_or(Unsupported("labeled continue target not found"))?;
-        self.check_finally_escape(idx)?;
         if self.fns.last().expect("frame").loops[idx].is_switch {
             // `continue` to a `switch` or a labeled block is a syntax error the
             // parser rejects; decline rather than emit a bad jump if it reaches
             // here.
             return Err(Unsupported("continue to a non-loop label"));
         }
-        let crossed = self.crossed_handlers(idx);
-        let crosses_finally = crossed
-            .iter()
-            .any(|h| matches!(h, HandlerKind::Finally { .. }));
-        let crosses_iterator = crossed.iter().any(|h| matches!(h, HandlerKind::Iterator));
-        let target_is_for_of = self.fns.last().expect("frame").loops[idx]
-            .iterator
-            .is_some_and(|i| i.handler_active);
-        // Close crossed for-of iterators through the handler stack, in order.
-        // The target iterator remains live until the next iteration; drop only
-        // its current body handler after the jump unwinds inner handlers.
-        if crosses_iterator
-            && !crossed
-                .iter()
-                .any(|h| matches!(h, HandlerKind::Catch | HandlerKind::Finally { .. }))
-        {
-            let target = self.fns.last().expect("frame").loops[idx].continue_depth;
-            let stop = self.fns.last().expect("frame").loops[idx].handler_base;
-            let abrupt = self.emit_jump("ABRUPT_JUMP");
-            let trampoline = self.code_len();
-            if target_is_for_of {
-                self.emit0("POP_HANDLER");
-            }
-            self.unwind_scopes(target);
-            let jump = self.emit_jump("JMP");
-            let record = self.consts.add_jump_record(trampoline as i64, stop as i64);
-            self.patch_to(abrupt, record);
-            self.fns.last_mut().expect("frame").loops[idx]
-                .continue_sites
-                .push(jump);
-            return Ok(());
-        }
-        // A labeled continue that crosses a finally, with no for-of iterator
-        // crossed and a non-for-of target, routes through the finally trampoline
-        // like the unlabeled continue, landing at the loop's continue target.
-        if crosses_finally && !crosses_iterator && !target_is_for_of {
-            let target = self.fns.last().expect("frame").loops[idx].continue_depth;
-            let site = self
-                .emit_escape_cleanup(idx, target, JumpKind::Continue)?
-                .expect("a crossed finally yields a trampoline jump");
-            self.fns.last_mut().expect("frame").loops[idx]
-                .continue_sites
-                .push(site);
-            return Ok(());
-        }
-        if crossed
-            .iter()
-            .any(|h| matches!(h, HandlerKind::Finally { .. }))
-            || (crossed.iter().any(|h| matches!(h, HandlerKind::Catch))
-                && crossed.iter().any(|h| matches!(h, HandlerKind::Iterator)))
-        {
-            return Err(Unsupported("labeled continue across a try"));
-        }
-        for handler in &crossed {
-            if matches!(handler, HandlerKind::Catch) {
-                self.emit0("POP_HANDLER");
-            }
-        }
-        // Inner loops this continue fully exits have their iterators closed; the
-        // target loop keeps iterating, so its handler is only popped (the loop
-        // top re-pushes it). Crossing more than one handler would need atomic
-        // multi-iterator unwinding, so decline that, matching the break case.
-        let loops = &self.fns.last().expect("frame").loops;
-        let inner_close: Vec<IteratorLoop> = loops[idx + 1..]
-            .iter()
-            .rev()
-            .filter_map(|l| l.iterator.filter(|i| i.handler_active))
-            .collect();
-        let target_pop = loops[idx].iterator.is_some_and(|i| i.handler_active);
-        if inner_close.len() + usize::from(target_pop) > 1 {
-            return Err(Unsupported("labeled continue across nested iterators"));
-        }
-        for iterator in inner_close {
-            self.emit0("POP_HANDLER");
-            self.emit_close_iterator(iterator);
-        }
-        if target_pop {
-            self.emit0("POP_HANDLER");
-        }
-        let target = self.fns.last().expect("frame").loops[idx].continue_depth;
-        self.unwind_scopes(target);
-        let site = self.emit_jump("JMP");
-        self.fns.last_mut().expect("frame").loops[idx]
-            .continue_sites
-            .push(site);
+        self.emit_loop_jump(idx, JumpKind::Continue);
         Ok(())
     }
 

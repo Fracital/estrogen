@@ -177,13 +177,18 @@ impl ConstPool {
         })
     }
 
-    /// Store an abrupt-jump record `{ t: target, s: stop }` that ABRUPT_JUMP
-    /// reads to route a break or continue through the finally chain. Each is a
+    /// Store an abrupt-jump record `{ t: target, s: stop, d: dropped }` that
+    /// ABRUPT_JUMP reads to route a break or continue through the handler
+    /// stack. `d` counts the finally bodies the jump leaves, whose pending
+    /// completions it drops first; it is left out when zero. Each record is a
     /// distinct code position, so it is not interned.
-    pub fn add_jump_record(&mut self, target: i64, stop: i64) -> usize {
+    pub fn add_jump_record(&mut self, target: i64, stop: i64, dropped: i64) -> usize {
         let mut obj = Map::new();
         obj.insert("t".to_string(), Value::from(target));
         obj.insert("s".to_string(), Value::from(stop));
+        if dropped > 0 {
+            obj.insert("d".to_string(), Value::from(dropped));
+        }
         let index = self.entries.len();
         self.entries.push(Value::Object(obj));
         index

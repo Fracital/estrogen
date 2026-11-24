@@ -219,10 +219,11 @@ only safe in isolated local fixtures.
    fail-closed manifest of every required JS asset and protection mode.
    A transformed file is not necessarily VM-executed; the test must report
    literal-pool fallback separately.
-2. Add VM compiler support with native parity tests for classic-script globals,
-   remaining crossed-finally labeled iterator cases, and other currently
-   unsupported forms. KaTeX UTF-16 templates, real debugger pauses and STomp's
-   document-hook computed names now have native/VM and browser parity. Do
+2. Add VM compiler support with native parity tests for classic-script globals
+   and other currently unsupported forms. Abrupt completions across finally
+   blocks and iterators, labeled or not, now compile with native parity.
+   KaTeX UTF-16 templates, real debugger pauses and STomp's document-hook
+   computed names now have native/VM and browser parity. Do
    **not** force module semantics on classic global scripts merely to hit 100%.
 3. Repeat fully protected production builds and real upstream proxy scenarios
    through each engine and each hosting architecture. STomp's current successful

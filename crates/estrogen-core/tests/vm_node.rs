@@ -951,13 +951,9 @@ fn unsupported_constructs_decline() {
         "function f(C = class {}) { return C.name; } f()",
         "const o = { value: 7, get: function () { return this.value; } }; (o?.get)()",
         "function f() { const x = 7; return eval('x'); } f()",
-        // a break or continue inside a finally that escapes it would abandon the
-        // pending completion record, which is not ported, so it declines.
-        "for (;;) { try { x(); } finally { continue; } }",
-        // an unlabeled break/continue out of a for-of across a try now compiles
-        // (the trampoline closes or keeps the iterator); a labeled jump whose
-        // target is the for-of is not routed through it yet, so it declines.
-        "outer: for (const x of [1, 2]) { try { if (x === 1) break outer; } finally {} }",
+        // A break or continue out of a finally body, and a labeled jump to a
+        // for-of across a try, now compile; tests/vm_abrupt_completion_parity.rs
+        // checks them against native Node.
         // a closure in the update runs in the canonical scope, not the
         // per-iteration one, so the capturing update still declines
         "const fns = []; for (let i = 0; i < 3; i = (() => i + 1)()) { fns.push(() => i); } fns[0]()",
