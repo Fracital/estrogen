@@ -465,6 +465,9 @@ pub const GLOBAL_WRITE: u8 = 2;
 pub const GLOBAL_TYPEOF: u8 = 4;
 /// A strict-mode write: the accessor table needs a strict setter.
 pub const GLOBAL_STRICT_WRITE: u8 = 8;
+/// A top-level function declaration's store: the wrapper may add a fifth
+/// accessor that defines the property as CreateGlobalFunctionBinding does.
+pub const GLOBAL_DEFINE: u8 = 16;
 
 /// What a classic script declares in the global environment, and how its code
 /// reaches free names. The wrapper repeats each declaration natively so the
@@ -483,6 +486,12 @@ pub struct ClassicGlobals {
     /// initializes them, each with whether it is `const`. The main yields once
     /// per entry, in this order, with the binding's value.
     pub lexicals: Vec<(String, bool)>,
+    /// The names Annex B.3.2.2 also binds as a global `var` for a sloppy
+    /// script's block-level function declarations, once each in source order.
+    /// The wrapper declares each one with a block function it never evaluates,
+    /// so the engine runs the same checks and leaves the property `undefined`
+    /// until the VM evaluates the declaration and writes it.
+    pub annex_b: Vec<String>,
     /// Each free name the code resolves through the global environment, with
     /// the `GLOBAL_*` access flags it needs.
     pub access: std::collections::BTreeMap<String, u8>,

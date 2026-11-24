@@ -626,7 +626,9 @@
 				OP_DEBUGGER = _n++, OP_SET_FUNCTION_NAME = _n++,
 				OP_TO_PROPERTY_KEY = _n++, OP_STORE_GLOBAL_STRICT = _n++,
 				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++, OP_REQUIRE_OBJECT = _n++,
-				OP_MAKE_METHOD = _n++, OP_SUPER_SET_DYN_SLOPPY = _n++;
+				OP_MAKE_METHOD = _n++, OP_SUPER_SET_DYN_SLOPPY = _n++,
+				OP_TO_NUMERIC = _n++, OP_INC = _n++, OP_DEC = _n++,
+				OP_USING_ADD = _n++, OP_DISPOSE = _n++, OP_DEFINE_GLOBAL_FUNC = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -669,7 +671,7 @@
 
 	// Slot-based locals: every lexical binding resolves to a (depth, index) pair
 	// at compile time. A scope is { parent, slots: [] }; a slot holds a cell
-	// { v, kind, init }. kind: 0=var, 1=let, 2=const.
+	// { v, kind, init }. kind: 0=var, 1=let, 2=const, 3=using.
 	function scopeAt(scope, depth) {
 		while (depth > 0) {
 			scope = scope.parent;
@@ -946,8 +948,12 @@
 	HANDLERS[OP_STORE_SLOT] = (frame, arg) => {
 		const v = frame.stack.pop();
 		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (b.kind === 2 && b.init)
-			throw new TypeError('Assignment to constant variable.');
+		if (b.kind > 1 && b.init)
+			throw new TypeError(
+				b.kind > 2
+					? 'Assignment to using variable.'
+					: 'Assignment to constant variable.',
+			);
 		if (!b.init) throw new ReferenceError(TDZ_READ);
 		b.v = v;
 		frame.stack.push(v);
@@ -1060,12 +1066,11 @@
 			frame.stack.push(v);
 			return;
 		}
-		// A write to a free name. In a classic script, assigning to an undeclared
-		// name creates (or updates) the global, the sloppy-mode semantics the
-		// literal fallback keeps. The globals Proxy routes a module binding to its
-		// slot and anything else to globalThis, so one script's implicit global is
-		// visible to the next script tag on the page. A read of a name that was
-		// never written still throws through LOAD_GLOBAL, as the language requires.
+		// A write to a free name from a module, which is strict: a name no
+		// environment binds is a ReferenceError, as for a read through
+		// LOAD_GLOBAL. The globals Proxy routes a module binding to its slot and
+		// anything else to globalThis. A classic script took the env path above.
+		if (!(name in globals)) throw new ReferenceError(name + ' is not defined');
 		globals[name] = v;
 		frame.stack.push(v);
 	};
@@ -1091,6 +1096,25 @@
 	// A write to a free name from strict code in a classic script. The strict
 	// accessor throws a ReferenceError for a name no environment binds, where
 	// the sloppy one would create a global property.
+	// A classic script's top-level function, stored over its native stub
+	// before the first statement. A fifth accessor, which the wrapper writes for
+	// a name its helpers also read, defines the property the way
+	// CreateGlobalFunctionBinding does; otherwise the sloppy write stores it.
+	HANDLERS[OP_DEFINE_GLOBAL_FUNC] = function (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
+	) {
+		const accessors = moduleCtx.env[consts[arg]];
+		(accessors[4] || accessors[1])(frame.stack.pop());
+	};
 	HANDLERS[OP_STORE_GLOBAL_STRICT] = function (
 		frame,
 		arg,
@@ -1239,6 +1263,23 @@
 	HANDLERS[OP_POS] = (frame) => {
 		const s = frame.stack;
 		s.push(+s.pop());
+	};
+	// The old value of `x++` is ToNumeric(x), which a postfix increment on a
+	// local returns; `++t` and `--t` then step it in its own type.
+	HANDLERS[OP_TO_NUMERIC] = (frame) => {
+		const s = frame.stack;
+		let t = s.pop();
+		s.push(t++);
+	};
+	HANDLERS[OP_INC] = (frame) => {
+		const s = frame.stack;
+		let t = s.pop();
+		s.push(++t);
+	};
+	HANDLERS[OP_DEC] = (frame) => {
+		const s = frame.stack;
+		let t = s.pop();
+		s.push(--t);
 	};
 	HANDLERS[OP_BNOT] = (frame) => {
 		const s = frame.stack;
@@ -1949,6 +1990,119 @@
 						'.',
 		);
 	};
+	// AddDisposableResource for a `using` (arg 0) or `await using` (arg 1)
+	// binding. The stack holds the scope's resource list and the value; the
+	// value stays for the binding. GetDisposeMethod reads the method now, and an
+	// `await using` falls back to Symbol.dispose, wrapped so it returns a promise
+	// for undefined. null and undefined add nothing to a `using` list, and a
+	// methodless entry to an `await using` one, which still awaits.
+	HANDLERS[OP_USING_ADD] = (frame, arg) => {
+		const s = frame.stack;
+		const v = s.pop();
+		const list = s.pop();
+		s.push(v);
+		let m;
+		if (v == null) {
+			if (!arg) return;
+		} else {
+			if (typeof v !== 'object' && typeof v !== 'function')
+				throw new TypeError('An object is expected with `using` declarations');
+			if (arg) {
+				m = v[Symbol.asyncDispose];
+				if (m == null) {
+					const sync = v[Symbol.dispose];
+					if (typeof sync !== 'function')
+						throw new TypeError('Symbol(Symbol.dispose) is not a function');
+					m = () => {
+						try {
+							nativeReflectApply(sync, v, []);
+						} catch (e) {
+							return Promise.reject(e);
+						}
+						return Promise.resolve();
+					};
+				} else if (typeof m !== 'function')
+					throw new TypeError('Symbol(Symbol.asyncDispose) is not a function');
+			} else {
+				m = v[Symbol.dispose];
+				if (typeof m !== 'function')
+					throw new TypeError('Symbol(Symbol.dispose) is not a function');
+			}
+		}
+		list[list.length] = { v, m, a: arg };
+	};
+	// DisposeResources over the resource list on top of the stack, from a
+	// finally body, so the pending completion record is the scope's own. The
+	// state rides on the list across the awaits: whether the completion throws
+	// and with what, and DisposeResources' needsAwait and hasAwaited. DISPOSE
+	// pushes true when the spec awaits, leaving the value on the state for
+	// DISPOSE 2 to push, and false when the list is empty; it throws the
+	// combined error when a disposal threw. DISPOSE 1 first folds in the
+	// rejection under the list, from an awaited disposal.
+	HANDLERS[OP_DISPOSE] = (frame, arg) => {
+		const s = frame.stack;
+		const list = s.pop();
+		let st = list.s;
+		if (arg === 2) {
+			s.push(st.p);
+			return;
+		}
+		if (!st) {
+			const c = frame.completions[frame.completions.length - 1];
+			st = list.s = {
+				t: c.kind === DONE_THROW,
+				e: c.value,
+				n: false,
+				h: false,
+				o: false,
+				p: undefined,
+			};
+		}
+		const fold = (e) => {
+			st.e = st.t
+				? new SuppressedError(
+						e,
+						st.e,
+						'An error was suppressed during disposal',
+					)
+				: e;
+			st.t = st.o = true;
+		};
+		if (arg === 1) fold(s.pop());
+		const wait = (p) => {
+			st.p = p;
+			s.push(true);
+		};
+		while (list.length) {
+			const r = list[list.length - 1];
+			if (!r.a && st.n && !st.h) {
+				st.n = false;
+				return wait(undefined);
+			}
+			list.length--;
+			if (r.m === undefined) {
+				st.n = true;
+				continue;
+			}
+			let result;
+			try {
+				result = nativeReflectApply(r.m, r.v, []);
+			} catch (e) {
+				fold(e);
+				continue;
+			}
+			if (r.a) {
+				st.h = true;
+				return wait(result);
+			}
+		}
+		if (st.n && !st.h) {
+			st.n = false;
+			return wait(undefined);
+		}
+		if (st.o) throw st.e;
+		s.push(false);
+	};
 	HANDLERS[OP_OBJ_SET_DYN] = (frame) => {
 		const s = frame.stack;
 		const v = s.pop();
@@ -2424,7 +2578,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110';
+			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110000111';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -3198,8 +3352,12 @@
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (b.kind === 2 && b.init)
-								throw new TypeError('Assignment to constant variable.');
+							if (b.kind > 1 && b.init)
+								throw new TypeError(
+									b.kind > 2
+										? 'Assignment to using variable.'
+										: 'Assignment to constant variable.',
+								);
 							if (!b.init) throw new ReferenceError(TDZ_READ);
 							b.v = v;
 							stack.push(v);
@@ -3411,8 +3569,12 @@
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (b.kind === 2 && b.init)
-								throw new TypeError('Assignment to constant variable.');
+							if (b.kind > 1 && b.init)
+								throw new TypeError(
+									b.kind > 2
+										? 'Assignment to using variable.'
+										: 'Assignment to constant variable.',
+								);
 							if (!b.init) throw new ReferenceError(TDZ_READ);
 							b.v = v;
 							pc += 1;

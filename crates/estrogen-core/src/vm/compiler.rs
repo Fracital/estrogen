@@ -23,8 +23,9 @@
 //! A classic script's top-level declarations are page globals: the compiler
 //! records them for the native wrapper to declare (see [`ClassicGlobals`]) and
 //! reaches them, like every free name, through native accessors. A sloppy
-//! block-level function at the top level, which Annex B also binds as a global
-//! `var`, declines. Module-root declarations use their own scope.
+//! block-level function, which Annex B also binds as a `var` of its function
+//! or as a global, copies its block binding there when it evaluates.
+//! Module-root declarations use their own scope.
 //!
 //! Locals are slot-based exactly as the runtime expects. A frame has one base
 //! scope (its parameters and body-level lexicals); a lexical block pushes a
@@ -52,8 +53,8 @@ use oxc_span::GetSpan;
 use super::call_site;
 use super::layout::Layout;
 use super::program::{
-    ClassicGlobals, ConstPool, FunctionDef, Program as VmProgram, TemplateCooked, GLOBAL_READ,
-    GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE,
+    ClassicGlobals, ConstPool, FunctionDef, Program as VmProgram, TemplateCooked, GLOBAL_DEFINE,
+    GLOBAL_READ, GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE,
 };
 use serde_json::json;
 
@@ -193,6 +194,7 @@ pub fn compile_program(
         call_site: None,
         labels: Vec::new(),
         label_index: HashMap::new(),
+        annex_b: std::collections::HashSet::new(),
     };
     let main_index = c.compile_main(program, known_module)?;
     Ok(VmProgram {
@@ -379,6 +381,10 @@ struct Compiler {
     /// The error labels the sites name, each once, and their indices.
     labels: Vec<String>,
     label_index: HashMap<String, usize>,
+    /// The span start of each sloppy block-level function declaration that
+    /// Annex B.3.3 also binds as a `var` of its function or script: evaluating
+    /// it copies the block binding to that `var` (see [`annex_b_functions`]).
+    annex_b: std::collections::HashSet<u32>,
 }
 
 /// How the next call or construct names itself in its TypeError: the label
@@ -406,6 +412,9 @@ const TAIL_SPREAD_CALL: u8 = 8;
 
 /// The label V8 gives the value of a `for...of` declaration head.
 const FOR_LABEL: &str = ".for";
+/// The hidden slot that holds a scope's `using` resource list. No source name
+/// can contain the NUL, so it never collides with a binding.
+const USING_LIST: &str = "\0using";
 /// The label of a formal parameter with a default, which V8 desugars to a
 /// conditional.
 const PARAM_DEFAULT_LABEL: &str = "(intermediate value)(intermediate value)(intermediate value)";
@@ -531,26 +540,35 @@ impl Compiler {
     /// other free name, through native accessors.
     fn begin_classic(&mut self, program: &Program<'_>) -> R<()> {
         // Annex B.3.2.2 gives a sloppy script's block-level function a global
-        // `var` binding as well as its block binding. The compiler models only
-        // the block binding, so decline rather than drop the global.
-        if !self.strict && program.body.iter().any(has_annex_b_function) {
-            return Err(Unsupported(
-                "a block-level function in a sloppy classic script",
-            ));
+        // `var` binding as well as its block binding. The wrapper declares the
+        // binding and the declaration's evaluation writes it.
+        let mut annex_b = Vec::new();
+        if !self.strict {
+            let mut blocked = Vec::new();
+            for statement in &program.body {
+                collect_lexical_names(statement, &mut blocked)?;
+            }
+            for (start, name) in annex_b_functions(&program.body, blocked)? {
+                self.annex_b.insert(start);
+                if !annex_b.contains(&name) {
+                    annex_b.push(name);
+                }
+            }
         }
         // Every var-scoped declaration in source order, as the wrapper repeats
         // it: engines create the global properties in declaration order.
         let mut var_scoped = Vec::new();
         let mut declares_global = false;
         for statement in &program.body {
+            if let Some(func) = labeled_function(statement) {
+                let id = func
+                    .id
+                    .as_ref()
+                    .ok_or(Unsupported("function declaration without a name"))?;
+                var_scoped.push((id.name.as_str().to_string(), true));
+                continue;
+            }
             match statement {
-                Statement::FunctionDeclaration(func) => {
-                    let id = func
-                        .id
-                        .as_ref()
-                        .ok_or(Unsupported("function declaration without a name"))?;
-                    var_scoped.push((id.name.as_str().to_string(), true));
-                }
                 Statement::ClassDeclaration(_) => declares_global = true,
                 Statement::VariableDeclaration(decl)
                     if decl.kind != VariableDeclarationKind::Var =>
@@ -570,12 +588,17 @@ impl Compiler {
         // gives an anonymous function. Its name is already spelled in the
         // native wrapper, so keep callable names in this chunk. A bare
         // assignment `name = function () {}` names the function too.
-        if declares_global || !var_scoped.is_empty() || assigns_anonymous_callable(program) {
+        if declares_global
+            || !var_scoped.is_empty()
+            || !annex_b.is_empty()
+            || assigns_anonymous_callable(program)
+        {
             self.keep_names = true;
         }
         self.classic = Some(ClassicGlobals {
             strict: self.strict,
             var_scoped,
+            annex_b,
             ..ClassicGlobals::default()
         });
         Ok(())
@@ -586,9 +609,13 @@ impl Compiler {
         // environment. Scan import.meta before compiling declarations: a root
         // `var` can precede the expression in the source, and rejecting it
         // before reaching import.meta would mistake a module for a classic
-        // script. A real classic script cannot parse import.meta.
+        // script. A real classic script cannot parse import.meta. Only a
+        // module can await at its top level either, so a chunk that does runs
+        // as one, its top-level declarations bound in module scope and its
+        // code strict.
         let allow_module_var = known_module
             || contains_import_meta(program)
+            || has_top_level_await(program)
             || program.body.iter().any(|statement| {
                 matches!(
                     statement,
@@ -616,26 +643,7 @@ impl Compiler {
                 .any(|d| d.directive == "use strict");
         if !allow_module_var {
             self.module_names.clear();
-            if has_top_level_await(program) {
-                // Only a module can await at its top level, so this chunk runs
-                // as one and keeps the plain module wrapper. Its kind is still
-                // unproven by syntax, so a top-level declaration that would be a
-                // page global in a classic script declines, as before.
-                if program.body.iter().any(|statement| {
-                    matches!(
-                        statement,
-                        Statement::FunctionDeclaration(_)
-                            | Statement::ClassDeclaration(_)
-                            | Statement::VariableDeclaration(_)
-                    )
-                }) {
-                    return Err(Unsupported(
-                        "a top-level declaration in a chunk of unknown kind with top-level await",
-                    ));
-                }
-            } else {
-                self.begin_classic(program)?;
-            }
+            self.begin_classic(program)?;
         }
         self.fns.push(FnState {
             code: Vec::new(),
@@ -742,6 +750,9 @@ impl Compiler {
         }
         if let FnBody::Block(fb) = &body {
             self.predeclare_vars(&fb.statements)?;
+            if !self.strict {
+                self.predeclare_annex_b(params, &fb.statements, is_arrow)?;
+            }
         }
         let body_start = match &body {
             FnBody::Block(fb) => fb.span.start,
@@ -1394,6 +1405,78 @@ impl Compiler {
         }
     }
 
+    /// Annex B.3.2.1 for a sloppy function: each block-level function the
+    /// function's own `var` could also name gets that `var`, `undefined` until
+    /// the declaration evaluates. A parameter keeps its value and blocks the
+    /// copy, a `var` or top-level function of the same name is shared, and
+    /// `arguments` keeps the arguments object until the copy replaces it.
+    fn predeclare_annex_b(
+        &mut self,
+        params: &FormalParameters<'_>,
+        stmts: &[Statement<'_>],
+        is_arrow: bool,
+    ) -> R<()> {
+        let mut blocked = Vec::new();
+        for param in &params.items {
+            collect_pattern_names(&param.pattern, &mut blocked)?;
+        }
+        if let Some(rest) = &params.rest {
+            collect_pattern_names(&rest.rest.argument, &mut blocked)?;
+        }
+        for statement in stmts {
+            collect_lexical_names(statement, &mut blocked)?;
+        }
+        for (start, name) in annex_b_functions(stmts, blocked)? {
+            if name == "arguments" {
+                if is_arrow {
+                    return Err(Unsupported("block function named arguments in an arrow"));
+                }
+            } else if !self
+                .scopes
+                .last()
+                .expect("base scope")
+                .names
+                .contains(&name)
+            {
+                let slot = self.add_local(&name);
+                self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+            }
+            self.annex_b.insert(start);
+        }
+        Ok(())
+    }
+
+    /// Evaluate an Annex B block function declaration: copy the block binding
+    /// the hoist pass made to the function's `var` of the same name, or in a
+    /// classic script's top level to the global `var`, with a sloppy write.
+    fn emit_annex_b_copy(&mut self, name: &str) -> R<()> {
+        let (depth, slot) = self
+            .resolve(name)
+            .ok_or(Unsupported("block function binding"))?;
+        let frame = self.fns.last().expect("frame");
+        if frame.is_module_main {
+            if self.classic.is_none() {
+                return Err(Unsupported("block function var outside a function"));
+            }
+            self.emit1("LOAD_SLOT", pack_addr(depth, slot));
+            let i = self.consts.add_str(name);
+            self.note_global(name, GLOBAL_WRITE);
+            self.emit1("STORE_GLOBAL", i as i64);
+            self.emit0("POP");
+            return Ok(());
+        }
+        let base = frame.base_scope_index;
+        // `arguments` without a slot is never read, so its copy is dropped.
+        let Some(var_slot) = self.scopes[base].names.iter().position(|n| n == name) else {
+            return Ok(());
+        };
+        self.emit1("LOAD_SLOT", pack_addr(depth, slot));
+        let var_depth = self.scopes.len() - 1 - base;
+        self.emit1("STORE_SLOT", pack_addr(var_depth, var_slot));
+        self.emit0("POP");
+        Ok(())
+    }
+
     fn predeclare_vars(&mut self, stmts: &[Statement<'_>]) -> R<()> {
         let mut var_names = Vec::new();
         collect_function_vars(stmts, &mut var_names)?;
@@ -1456,10 +1539,15 @@ impl Compiler {
                         }
                     }
                 }
-                Statement::FunctionDeclaration(func) if global_top => {
-                    hoisted_global.push(func);
+                Statement::FunctionDeclaration(_) | Statement::LabeledStatement(_)
+                    if global_top && labeled_function(stmt).is_some() =>
+                {
+                    hoisted_global.push(labeled_function(stmt).expect("checked"));
                 }
-                Statement::FunctionDeclaration(func) => {
+                Statement::FunctionDeclaration(_) | Statement::LabeledStatement(_)
+                    if labeled_function(stmt).is_some() =>
+                {
+                    let func = labeled_function(stmt).expect("checked");
                     let name = func
                         .id
                         .as_ref()
@@ -1624,13 +1712,22 @@ impl Compiler {
                 func.generator,
             )?;
             self.emit1("MAKE_FUNC", idx as i64);
-            self.emit_store_name(&name);
-            self.emit0("POP");
+            let i = self.consts.add_str(&name);
+            self.note_global(&name, GLOBAL_WRITE | GLOBAL_DEFINE);
+            self.emit1("DEFINE_GLOBAL_FUNC", i as i64);
         }
+        // A scope that declares `using` disposes its resources when it exits by
+        // any path, so its statements run inside a finally region.
+        let using = scope_using(stmts);
+        let using_site = using.map(|_| self.begin_using());
         // Statements in order. Function declarations are already defined, and so
         // is an exported function declaration, which was hoisted above.
         for stmt in stmts {
-            if matches!(stmt, Statement::FunctionDeclaration(_)) {
+            if let Some(func) = labeled_function(stmt) {
+                if self.annex_b.contains(&func.span.start) {
+                    let name = func.id.as_ref().expect("an Annex B function is named");
+                    self.emit_annex_b_copy(name.name.as_str())?;
+                }
                 continue;
             }
             if let Statement::ExportDeclaration(ex) = stmt {
@@ -1647,6 +1744,116 @@ impl Compiler {
                 }
             }
             self.compile_statement(stmt, top_level)?;
+        }
+        if let (Some(site), Some(is_async)) = (using_site, using) {
+            self.end_using(site, is_async);
+        }
+        Ok(())
+    }
+
+    /// Open the region a scope's `using` resources live in: a hidden resource
+    /// list in the current scope (its DisposeCapability) and a finally handler
+    /// over what follows, so every exit runs [`Self::end_using`]'s disposal.
+    /// Returns the PUSH_FINALLY site to patch.
+    fn begin_using(&mut self) -> usize {
+        let list = self.add_local(USING_LIST);
+        self.emit1("DECLARE_SLOT", (list as i64) << 2);
+        self.emit0("ARR_EMPTY");
+        self.emit1("INIT_SLOT", pack_addr(0, list));
+        let site = self.emit_jump("PUSH_FINALLY");
+        self.push_handler(HandlerKind::Finally {
+            scope_depth: self.scopes.len(),
+        });
+        site
+    }
+
+    /// Close the region [`Self::begin_using`] opened, in the same scope: the
+    /// finally body runs DisposeResources over the list. With an `await using`
+    /// in the scope, DISPOSE stops at each await DisposeResources performs and
+    /// pushes true; the loop awaits the value it hands over (`DISPOSE 2`) and
+    /// calls it again, and a rejection lands in a catch that folds the error in
+    /// (`DISPOSE 1`) and goes on. DISPOSE throws the combined error itself;
+    /// otherwise END_FINALLY replays the scope's own completion.
+    fn end_using(&mut self, site: usize, is_async: bool) {
+        self.emit0("POP_HANDLER");
+        self.pop_handler();
+        self.emit0("PUSH_COMPLETION_NORMAL");
+        self.patch_here(site);
+        let floor = self.fns.last().expect("frame").loops.len();
+        self.fns
+            .last_mut()
+            .expect("frame")
+            .finally_floors
+            .push(floor);
+        let (depth, slot) = self
+            .resolve(USING_LIST)
+            .expect("a using scope has its list");
+        let list = pack_addr(depth, slot);
+        if is_async {
+            let again = self.code_len();
+            self.emit1("LOAD_SLOT", list);
+            self.emit1("DISPOSE", 0);
+            let test = self.code_len();
+            let done = self.emit_jump("JMP_IF_FALSE");
+            let rejected = self.emit_jump("PUSH_HANDLER");
+            self.push_handler(HandlerKind::Catch);
+            self.emit1("LOAD_SLOT", list);
+            self.emit1("DISPOSE", 2);
+            self.emit_await();
+            self.emit0("POP_HANDLER");
+            self.pop_handler();
+            self.emit0("POP");
+            self.emit1("JMP", again as i64);
+            self.patch_here(rejected);
+            self.emit1("LOAD_SLOT", list);
+            self.emit1("DISPOSE", 1);
+            self.emit1("JMP", test as i64);
+            self.patch_here(done);
+        } else {
+            self.emit1("LOAD_SLOT", list);
+            self.emit1("DISPOSE", 0);
+            self.emit0("POP");
+        }
+        self.fns.last_mut().expect("frame").finally_floors.pop();
+        let end = self.emit_jump("END_FINALLY");
+        self.patch_here(end);
+    }
+
+    /// Open an iteration's `using` region and bind the value held in slot
+    /// `held` to the head binding `slot`, both in the current scope, through
+    /// AddDisposableResource. Returns the site [`Self::end_using`] patches.
+    fn bind_using_value(&mut self, is_async: bool, (slot, held): (usize, usize)) -> usize {
+        let site = self.begin_using();
+        let (depth, list) = self.resolve(USING_LIST).expect("begin_using declared it");
+        self.emit1("LOAD_SLOT", pack_addr(depth, list));
+        self.emit1("LOAD_SLOT", pack_addr(0, held));
+        self.emit1("USING_ADD", i64::from(is_async));
+        self.emit1("INIT_SLOT", pack_addr(0, slot));
+        site
+    }
+
+    /// Bind the `using` or `await using` declarators of `decl`, each into its
+    /// declared slot after AddDisposableResource puts it on the nearest
+    /// resource list.
+    fn compile_using_bindings(&mut self, decl: &oxc_ast::ast::VariableDeclaration<'_>) -> R<()> {
+        let hint = i64::from(decl.kind == VariableDeclarationKind::AwaitUsing);
+        let (depth, slot) = self
+            .resolve(USING_LIST)
+            .ok_or(Unsupported("using declaration outside a scope"))?;
+        let list = pack_addr(depth, slot);
+        for d in &decl.declarations {
+            let id = binding_identifier(&d.id)?;
+            let name = id.name.as_str();
+            self.emit1("LOAD_SLOT", list);
+            match &d.init {
+                Some(init) => self.compile_named_expr(init, name)?,
+                None => self.emit0("PUSH_UNDEF"),
+            }
+            self.emit1("USING_ADD", hint);
+            let (depth, slot) = self
+                .resolve(name)
+                .ok_or(Unsupported("binding not declared in its scope"))?;
+            self.emit1("INIT_SLOT", pack_addr(depth, slot));
         }
         Ok(())
     }
@@ -1733,6 +1940,9 @@ impl Compiler {
                         }
                     }
                     return Ok(());
+                }
+                if decl.kind.is_using() {
+                    return self.compile_using_bindings(decl);
                 }
                 let kind = lexical_kind(decl.kind)?;
                 if top_level && self.classic.is_some() {
@@ -1871,9 +2081,10 @@ impl Compiler {
                 Some(l) => self.emit_continue_label(l.name.as_str()),
                 None => self.emit_continue(),
             },
-            Statement::FunctionDeclaration(_) => Err(Unsupported(
-                "function declaration outside a statement-list top",
-            )),
+            // Only sloppy code reaches here, with `if (x) function f() {}`,
+            // which declares `f` as a block holding the declaration would
+            // (Annex B.3.4).
+            Statement::FunctionDeclaration(_) => self.compile_block(std::slice::from_ref(stmt)),
             // A local `export { a, b as c }` list. The specifiers name bindings
             // already declared in this module; record each as a deferred export
             // writeback that the main emits at the end, mapping the local binding
@@ -2101,29 +2312,27 @@ impl Compiler {
             .init
             .as_ref()
             .is_some_and(ForStatementInit::is_lexical_declaration);
-        if lexical_head {
-            // A `for (let ...)` binding is fresh per iteration, so a closure made
-            // in the body or the test captures that iteration's value. When one
-            // can, lower to per-iteration environments (`compile_for_captured`)
-            // instead of the single-binding fast path below.
-            let test_captures = s.test.as_ref().is_some_and(|e| has_closure_expr(e));
-            let update_captures = s.update.as_ref().is_some_and(|e| has_closure_expr(e));
-            let body_captures = has_closure_stmt(&s.body);
-            if test_captures || update_captures || body_captures {
-                // The update runs in the canonical scope, not the per-iteration
-                // one the spec evaluates it in, so a closure in the update would
-                // capture a different environment. That case is rare; decline it
-                // rather than miscompile.
-                if update_captures {
-                    return Err(Unsupported(
-                        "for-loop update closure captures the loop binding",
-                    ));
-                }
-                return self.compile_for_captured(s, label);
+        // A `for (let ...)` binding is fresh per iteration: the spec copies it
+        // into a new environment (CreatePerIterationEnvironment) once after the
+        // head and again before each update, so a closure in the head sees the
+        // first environment, a closure in the test or body sees its iteration's,
+        // and a closure in the update sees the next iteration's. Only a closure
+        // can tell the environments apart, so without one the loop keeps a
+        // single environment. A `const` head has no per-iteration copies.
+        let mut per_iteration = Vec::new();
+        // A `using` head is disposed once, when the whole loop exits, so the
+        // loop runs inside its scope's finally region and a break lands there.
+        let using_head = match &s.init {
+            Some(ForStatementInit::VariableDeclaration(d)) if d.kind.is_using() => {
+                Some(d.kind == VariableDeclarationKind::AwaitUsing)
             }
+            _ => None,
+        };
+        if lexical_head {
             self.open_scope();
         }
-        let break_depth = self.scopes.len() - usize::from(lexical_head);
+        let using_site = using_head.map(|_| self.begin_using());
+        let break_depth = self.scopes.len() - usize::from(lexical_head && using_head.is_none());
 
         match &s.init {
             None => {}
@@ -2139,17 +2348,30 @@ impl Compiler {
                     let kind = lexical_kind(decl.kind)?;
                     let mut slots = Vec::with_capacity(decl.declarations.len());
                     for d in &decl.declarations {
-                        let id = binding_identifier(&d.id)?;
-                        let slot = self.add_local(id.name.as_str());
-                        self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
-                        slots.push((slot, d.init.as_ref()));
-                    }
-                    for (slot, init) in slots {
-                        match init {
-                            Some(e) => self.compile_expr(e)?,
-                            None => self.emit0("PUSH_UNDEF"),
+                        let mut names = Vec::new();
+                        collect_pattern_names(&d.id, &mut names)?;
+                        for name in &names {
+                            let slot = self.add_local(name);
+                            self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
+                            slots.push(slot);
                         }
-                        self.emit1("INIT_SLOT", pack_addr(0, slot));
+                    }
+                    if decl.kind.is_using() {
+                        self.compile_using_bindings(decl)?;
+                    } else {
+                        for d in &decl.declarations {
+                            self.init_lexical_declarator(d)?;
+                        }
+                    }
+                    let captures = decl.declarations.iter().any(|d| {
+                        !matches!(d.id, BindingPattern::BindingIdentifier(_))
+                            || d.init.as_ref().is_some_and(has_closure_expr)
+                    }) || s.test.as_ref().is_some_and(|e| has_closure_expr(e))
+                        || s.update.as_ref().is_some_and(|e| has_closure_expr(e))
+                        || has_closure_stmt(&s.body);
+                    if kind == 1 && captures {
+                        per_iteration = slots;
+                        self.emit_per_iteration_copy(&per_iteration);
                     }
                 }
             }
@@ -2174,6 +2396,7 @@ impl Compiler {
         };
         self.compile_statement(&s.body, false)?;
         let l_cont = self.code_len();
+        self.emit_per_iteration_copy(&per_iteration);
         if let Some(u) = &s.update {
             self.compile_expr(u)?;
             self.emit0("POP");
@@ -2182,106 +2405,63 @@ impl Compiler {
         if let Some(exit) = exit {
             self.patch_here(exit);
         }
-        if lexical_head {
+        let l_end;
+        if let (Some(site), Some(is_async)) = (using_site, using_head) {
+            l_end = self.code_len();
+            self.end_using(site, is_async);
             self.close_scope();
+        } else {
+            if lexical_head {
+                self.close_scope();
+            }
+            l_end = self.code_len();
         }
-        let l_end = self.code_len();
         let lp = self.pop_loop();
         self.patch_all(&lp.break_sites, l_end);
         self.patch_all(&lp.continue_sites, l_cont);
         Ok(())
     }
 
-    /// Lower a `for (let ...; test; update)` whose body or test makes a closure
-    /// that captures the loop binding. A canonical scope holds the running
-    /// values; each iteration opens a fresh child scope, copies the bindings in,
-    /// runs the test and body there (so a closure captures that iteration's
-    /// copy), copies any mutation back, exits the child, then runs the update in
-    /// the canonical scope. This gives each iteration its own binding, matching
-    /// `CreatePerIterationEnvironment`, while the C-style update still carries the
-    /// value forward. Only identifier bindings are supported, like the fast path.
-    fn compile_for_captured(&mut self, s: &ForStatement<'_>, label: Option<&str>) -> R<()> {
-        let Some(ForStatementInit::VariableDeclaration(decl)) = &s.init else {
-            unreachable!("compile_for_captured requires a lexical for-init")
-        };
-        let kind = lexical_kind(decl.kind)?;
-        let mut names = Vec::with_capacity(decl.declarations.len());
-        for d in &decl.declarations {
-            let id = binding_identifier(&d.id)?;
-            names.push((id.name.as_str(), d.init.as_ref()));
+    /// Initialize one `let` or `const` declarator of a loop head into the slots
+    /// declared for it in the current scope.
+    fn init_lexical_declarator(&mut self, d: &oxc_ast::ast::VariableDeclarator<'_>) -> R<()> {
+        match (&d.id, &d.init) {
+            (BindingPattern::BindingIdentifier(id), init) => {
+                match init {
+                    Some(e) => self.compile_named_expr(e, id.name.as_str())?,
+                    None => self.emit0("PUSH_UNDEF"),
+                }
+                let (_, slot) = self
+                    .resolve(id.name.as_str())
+                    .ok_or(Unsupported("binding not declared in its scope"))?;
+                self.emit1("INIT_SLOT", pack_addr(0, slot));
+                Ok(())
+            }
+            (pattern, Some(init)) => self.compile_declared(init, pattern, BindMode::Lexical),
+            (_, None) => Err(Unsupported("destructuring binding without an initializer")),
         }
+    }
 
-        let outer_base = self.scopes.len();
-        // Canonical scope: holds the running value of each binding between
-        // iterations, so the update can carry it forward.
-        self.open_scope();
-        let mut canon_slots = Vec::with_capacity(names.len());
-        for (name, _) in &names {
-            let slot = self.add_local(name);
-            self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
-            canon_slots.push(slot);
+    /// CreatePerIterationEnvironment for a `for (let ...)` head: read each
+    /// binding, replace the loop's environment with a new one, and initialize
+    /// the same slots there with the values read. The compile-time scope does
+    /// not change, so every slot address stays valid. Emits nothing for an
+    /// empty list.
+    fn emit_per_iteration_copy(&mut self, slots: &[usize]) {
+        if slots.is_empty() {
+            return;
         }
-        for (i, (_, init)) in names.iter().enumerate() {
-            match init {
-                Some(e) => self.compile_expr(e)?,
-                None => self.emit0("PUSH_UNDEF"),
-            }
-            self.emit1("INIT_SLOT", pack_addr(0, canon_slots[i]));
+        for &slot in slots {
+            self.emit1("LOAD_SLOT", pack_addr(0, slot));
         }
-
-        let break_depth = outer_base;
-        let l_test = self.code_len();
-        // Per-iteration scope: a fresh binding a body closure captures.
-        self.open_scope();
-        let mut iter_slots = Vec::with_capacity(names.len());
-        for (name, _) in &names {
-            let slot = self.add_local(name);
-            self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
-            iter_slots.push(slot);
+        self.emit0("EXIT_SCOPE");
+        self.emit0("ENTER_SCOPE");
+        for &slot in slots {
+            self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 1);
         }
-        // Copy each binding in from the canonical scope (one level out).
-        for i in 0..names.len() {
-            self.emit1("LOAD_SLOT", pack_addr(1, canon_slots[i]));
-            self.emit1("INIT_SLOT", pack_addr(0, iter_slots[i]));
+        for &slot in slots.iter().rev() {
+            self.emit1("INIT_SLOT", pack_addr(0, slot));
         }
-        let continue_depth = self.scopes.len();
-        self.push_loop(break_depth, continue_depth, false, label);
-        let exit = match &s.test {
-            Some(t) => {
-                self.compile_expr(t)?;
-                Some(self.emit_jump("JMP_IF_FALSE"))
-            }
-            None => None,
-        };
-        self.compile_statement(&s.body, false)?;
-        let l_cont = self.code_len();
-        // Carry any body mutation back to the canonical scope. A `const` binding
-        // cannot be reassigned, so its copy never diverges and needs no write.
-        if kind == 1 {
-            for i in 0..names.len() {
-                self.emit1("LOAD_SLOT", pack_addr(0, iter_slots[i]));
-                self.emit1("STORE_SLOT", pack_addr(1, canon_slots[i]));
-                self.emit0("POP");
-            }
-        }
-        self.close_scope();
-        if let Some(u) = &s.update {
-            self.compile_expr(u)?;
-            self.emit0("POP");
-        }
-        self.emit1("JMP", l_test as i64);
-        // Test-false path: the per-iteration scope is still open at runtime (the
-        // compiler already accounts it closed), so exit it before the canonical.
-        if let Some(exit) = exit {
-            self.patch_here(exit);
-            self.emit0("EXIT_SCOPE");
-        }
-        let lp = self.pop_loop();
-        self.patch_all(&lp.continue_sites, l_cont);
-        self.close_scope();
-        let l_end = self.code_len();
-        self.patch_all(&lp.break_sites, l_end);
-        Ok(())
     }
 
     fn compile_iterated(
@@ -2319,15 +2499,16 @@ impl Compiler {
                 BindingPattern::BindingIdentifier(id) => Some(id.name.as_str()),
                 _ => None,
             };
-            let lexical = match decl.kind {
-                VariableDeclarationKind::Var => false,
-                VariableDeclarationKind::Let | VariableDeclarationKind::Const => true,
-                _ => return Err(Unsupported("iterated declaration kind")),
-            };
+            let lexical = decl.kind != VariableDeclarationKind::Var;
             (Some(head), head_ident, lexical)
         } else {
             (None, None, false)
         };
+        // A `using` head registers each iteration's value on that iteration's
+        // own resource list, disposed before the next step or the close.
+        let using_head = decl
+            .filter(|d| d.kind.is_using())
+            .map(|d| d.kind == VariableDeclarationKind::AwaitUsing);
         self.open_scope();
         let head_scope_index = self.scopes.len() - 1;
         if lexical {
@@ -2380,11 +2561,21 @@ impl Compiler {
             head_scope_index,
             handler_active: false,
         });
+        let mut using_value = None;
         if lexical {
             self.open_scope();
             let head = head.expect("lexical head");
             let kind = lexical_kind(decl.expect("lexical decl").kind)?;
             match head_ident {
+                Some(name) if using_head.is_some() => {
+                    // Hold the value until the iterator handler is up, so a
+                    // value AddDisposableResource rejects closes the iterator.
+                    let slot = self.add_local(name);
+                    self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
+                    let held = self.declare_temp();
+                    self.emit1("INIT_SLOT", pack_addr(0, held));
+                    using_value = Some((slot, held));
+                }
                 Some(name) => {
                     let slot = self.add_local(name);
                     self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | kind);
@@ -2439,7 +2630,15 @@ impl Compiler {
                 .expect("iterator")
                 .handler_active = true;
         }
+        let using_site = match (using_head, using_value) {
+            (Some(is_async), Some(binding)) => Some(self.bind_using_value(is_async, binding)),
+            (Some(_), None) => return Err(Unsupported("using head without a plain binding")),
+            _ => None,
+        };
         self.compile_statement(body, false)?;
+        if let (Some(site), Some(is_async)) = (using_site, using_head) {
+            self.end_using(site, is_async);
+        }
         self.fns
             .last_mut()
             .expect("frame")
@@ -2514,11 +2713,8 @@ impl Compiler {
                     return Err(Unsupported("iterated binding declaration"));
                 }
                 match decl.kind {
-                    VariableDeclarationKind::Let | VariableDeclarationKind::Const => {
-                        Some(lexical_kind(decl.kind)?)
-                    }
                     VariableDeclarationKind::Var => None,
-                    _ => return Err(Unsupported("iterated declaration kind")),
+                    _ => Some(lexical_kind(decl.kind)?),
                 }
             }
             _ => {
@@ -2528,6 +2724,13 @@ impl Compiler {
             }
         };
         let is_var_decl = matches!(left, ForStatementLeft::VariableDeclaration(_));
+        let using_head = match left {
+            ForStatementLeft::VariableDeclaration(decl) if decl.kind.is_using() => {
+                Some(decl.kind == VariableDeclarationKind::AwaitUsing)
+            }
+            _ => None,
+        };
+        let mut using_site = None;
 
         self.open_scope();
         let it = self.declare_temp();
@@ -2625,7 +2828,11 @@ impl Compiler {
                 None
             };
             self.emit1("LOAD_SLOT", pack_addr(1, step));
-            if let Some(slot) = identifier_slot {
+            if let (Some(is_async), Some(slot)) = (using_head, identifier_slot) {
+                let held = self.declare_temp();
+                self.emit1("INIT_SLOT", pack_addr(0, held));
+                using_site = Some(self.bind_using_value(is_async, (slot, held)));
+            } else if let Some(slot) = identifier_slot {
                 self.emit1("INIT_SLOT", pack_addr(0, slot));
             } else {
                 let source = PatternSource::internal(FOR_LABEL, true);
@@ -2652,6 +2859,9 @@ impl Compiler {
         }
 
         self.compile_statement(body, false)?;
+        if let (Some(site), Some(is_async)) = (using_site, using_head) {
+            self.end_using(site, is_async);
+        }
         if lexical_kind.is_some() {
             self.close_scope();
         }
@@ -2763,10 +2973,30 @@ impl Compiler {
         // discriminant, so a discriminant that shadows one still reads the outer
         // binding), so a declaration in any case resolves to a slot and a case
         // that reaches it initializes it. A `var` is hoisted at the function
-        // level already. A function declaration in a case has Annex B hoisting
-        // the VM does not model, so decline it.
+        // level already. A function declaration is hoisted into the case block,
+        // and in sloppy code its evaluation also copies it to the `var` Annex B
+        // gives it.
+        let mut hoisted: Vec<(usize, &Function<'_>)> = Vec::new();
         for case in &s.cases {
             for stmt in &case.consequent {
+                if let Some(func) = labeled_function(stmt) {
+                    let name = func
+                        .id
+                        .as_ref()
+                        .ok_or(Unsupported("function declaration without a name"))?
+                        .name
+                        .as_str();
+                    let slot = self
+                        .scopes
+                        .last()
+                        .expect("scope")
+                        .names
+                        .iter()
+                        .position(|existing| existing == name)
+                        .unwrap_or_else(|| self.add_local(name));
+                    hoisted.push((slot, func));
+                    continue;
+                }
                 match stmt {
                     Statement::VariableDeclaration(decl)
                         if decl.kind != VariableDeclarationKind::Var =>
@@ -2789,12 +3019,26 @@ impl Compiler {
                         let slot = self.add_local(name.name.as_str());
                         self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 1);
                     }
-                    Statement::FunctionDeclaration(_) => {
-                        return Err(Unsupported("function declaration in a switch case"));
-                    }
                     _ => {}
                 }
             }
+        }
+        for (slot, func) in hoisted {
+            let name = func.id.as_ref().map(|id| id.name.as_str().to_string());
+            let fb = func
+                .body
+                .as_ref()
+                .ok_or(Unsupported("function without a body"))?;
+            let idx = self.compile_function(
+                &func.params,
+                FnBody::Block(fb),
+                name,
+                false,
+                func.r#async,
+                func.generator,
+            )?;
+            self.emit1("MAKE_FUNC", idx as i64);
+            self.emit1("DEF_FUNC_SLOT", slot as i64);
         }
 
         let mut body_sites: Vec<(usize, usize)> = Vec::new();
@@ -2819,6 +3063,13 @@ impl Compiler {
         for (ci, case) in s.cases.iter().enumerate() {
             body_pos[ci] = self.code_len();
             for stmt in &case.consequent {
+                if let Some(func) = labeled_function(stmt) {
+                    if self.annex_b.contains(&func.span.start) {
+                        let name = func.id.as_ref().expect("an Annex B function is named");
+                        self.emit_annex_b_copy(name.name.as_str())?;
+                    }
+                    continue;
+                }
                 self.compile_statement(stmt, false)?;
             }
         }
@@ -3727,9 +3978,9 @@ impl Compiler {
     }
 
     fn compile_update(&mut self, node: &oxc_ast::ast::UpdateExpression<'_>) -> R<()> {
-        let delta = match node.operator {
-            UpdateOperator::Increment => 1.0,
-            UpdateOperator::Decrement => -1.0,
+        let step = match node.operator {
+            UpdateOperator::Increment => "INC",
+            UpdateOperator::Decrement => "DEC",
         };
         let id = match &node.argument {
             SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => id,
@@ -3737,25 +3988,20 @@ impl Compiler {
                 let me = other
                     .as_member_expression()
                     .ok_or(Unsupported("update on this target"))?;
-                return self.compile_member_update(me, delta, node.prefix);
+                return self.compile_member_update(me, step, node.prefix);
             }
         };
         let name = id.name.as_str().to_string();
-        // Mirror the shield: coerce to a number with POS, then add +/-1. This is
-        // correct for number and string operands; a BigInt operand differs (as in
-        // the shield), which is the one documented limitation.
+        // ToNumeric the operand, then step it in its own type, so a BigInt stays
+        // a BigInt and a postfix update yields the converted old value.
         self.emit_load_name(&name)?;
-        self.emit0("POS");
+        self.emit0("TO_NUMERIC");
         if node.prefix {
-            let i = self.consts.add_num(delta);
-            self.emit1("PUSH_CONST", i as i64);
-            self.emit0("ADD");
+            self.emit0(step);
             self.emit_store_name(&name);
         } else {
             self.emit0("DUP");
-            let i = self.consts.add_num(delta);
-            self.emit1("PUSH_CONST", i as i64);
-            self.emit0("ADD");
+            self.emit0(step);
             self.emit_store_name(&name);
             self.emit0("POP");
         }
@@ -3763,18 +4009,17 @@ impl Compiler {
     }
 
     /// Compile `obj.key++`, `--obj[key]`, and friends. The object (and computed
-    /// key) is evaluated once. Like the identifier form, the operand is coerced
-    /// with `POS` before adding +/-1, so a number or string operand is correct
-    /// and a BigInt operand differs (the same documented limitation). A prefix
-    /// update yields the new value, a postfix update the old.
+    /// key) is evaluated once. Like the identifier form, the operand goes
+    /// through `TO_NUMERIC` and then `INC` or `DEC`, so a BigInt operand stays a
+    /// BigInt. A prefix update yields the new value, a postfix update the old.
     fn compile_member_update(
         &mut self,
         me: &MemberExpression<'_>,
-        delta: f64,
+        step: &'static str,
         prefix: bool,
     ) -> R<()> {
         if is_super_member(me) {
-            return self.compile_super_update(me, delta, prefix);
+            return self.compile_super_update(me, step, prefix);
         }
         match me {
             MemberExpression::StaticMemberExpression(m) => {
@@ -3785,19 +4030,15 @@ impl Compiler {
                 self.compile_expr(&m.object)?;
                 self.emit0("DUP");
                 self.emit1("GET_PROP", key as i64);
-                self.emit0("POS");
+                self.emit0("TO_NUMERIC");
                 if prefix {
-                    let i = self.consts.add_num(delta);
-                    self.emit1("PUSH_CONST", i as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     self.emit1("SET_PROP", key as i64);
                 } else {
                     let t_old = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_old));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
-                    let i = self.consts.add_num(delta);
-                    self.emit1("PUSH_CONST", i as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     self.emit1("SET_PROP", key as i64);
                     self.emit0("POP");
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
@@ -3816,11 +4057,9 @@ impl Compiler {
                 self.emit1("LOAD_SLOT", pack_addr(0, t_o));
                 self.emit1("LOAD_SLOT", pack_addr(0, t_k));
                 self.emit0("GET_PROP_DYN");
-                self.emit0("POS");
-                let old = self.consts.add_num(delta);
+                self.emit0("TO_NUMERIC");
                 if prefix {
-                    self.emit1("PUSH_CONST", old as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     let t_v = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_v));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_o));
@@ -3831,8 +4070,7 @@ impl Compiler {
                     let t_old = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_old));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
-                    self.emit1("PUSH_CONST", old as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     let t_v = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_v));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_o));
@@ -3844,19 +4082,17 @@ impl Compiler {
                 }
             }
             MemberExpression::PrivateFieldExpression(m) => {
-                // `obj.#x++` / `++obj.#x`: coerce the current value to a number,
-                // write the incremented value, and leave the pre- or post-value.
+                // `obj.#x++` / `++obj.#x`: ToNumeric the current value, write
+                // the stepped value, and leave the pre- or post-value.
                 let t_o = self.declare_temp();
                 let i = self.consts.add_str(format!("#{}", m.field.name).as_str());
                 self.compile_expr(&m.object)?;
                 self.emit1("INIT_SLOT", pack_addr(0, t_o));
                 self.emit1("LOAD_SLOT", pack_addr(0, t_o));
                 self.emit1("GET_PRIVATE", i as i64);
-                self.emit0("POS");
-                let old = self.consts.add_num(delta);
+                self.emit0("TO_NUMERIC");
                 if prefix {
-                    self.emit1("PUSH_CONST", old as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     let t_v = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_v));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_o));
@@ -3866,8 +4102,7 @@ impl Compiler {
                     let t_old = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_old));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
-                    self.emit1("PUSH_CONST", old as i64);
-                    self.emit0("ADD");
+                    self.emit0(step);
                     let t_v = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_v));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_o));
@@ -4077,16 +4312,16 @@ impl Compiler {
         Ok(())
     }
 
-    /// `super.x++`, `--super[k]` and friends, coerced with `POS` like the
-    /// other update forms.
+    /// `super.x++`, `--super[k]` and friends, through `TO_NUMERIC` and then
+    /// `INC` or `DEC` like the other update forms, so a BigInt stays a BigInt.
     fn compile_super_update(
         &mut self,
         me: &MemberExpression<'_>,
-        delta: f64,
+        step: &'static str,
         prefix: bool,
     ) -> R<()> {
         let t_k = self.compile_super_read_for_write(me)?;
-        self.emit0("POS");
+        self.emit0("TO_NUMERIC");
         let t_old = if prefix {
             None
         } else {
@@ -4095,9 +4330,7 @@ impl Compiler {
             self.emit1("LOAD_SLOT", pack_addr(0, t_old));
             Some(t_old)
         };
-        let d = self.consts.add_num(delta);
-        self.emit1("PUSH_CONST", d as i64);
-        self.emit0("ADD");
+        self.emit0(step);
         self.compile_super_write_back(me, t_k);
         if let Some(t_old) = t_old {
             self.emit0("POP");
@@ -4128,8 +4361,16 @@ impl Compiler {
         while let Expression::ParenthesizedExpression(parenthesized) = callee {
             callee = &parenthesized.expression;
         }
-        if matches!(callee, Expression::ChainExpression(_)) {
-            return Err(Unsupported("call of parenthesized optional chain"));
+        if let Expression::ChainExpression(chain) = callee {
+            self.compile_chain_value(chain, true)?;
+            let (argc, spread) = self.compile_args(&call.arguments)?;
+            self.note_call(&site);
+            if spread {
+                self.emit0("CALL_METHOD_APPLY");
+            } else {
+                self.emit1("CALL_METHOD", argc as i64);
+            }
+            return Ok(());
         }
         // Direct eval observes its caller's lexical bindings. An indirect
         // global call from the VM would give a different environment.
@@ -4245,9 +4486,6 @@ impl Compiler {
         while let Expression::ParenthesizedExpression(p) = tag {
             tag = &p.expression;
         }
-        if matches!(tag, Expression::ChainExpression(_)) {
-            return Err(Unsupported("tagged template on an optional chain"));
-        }
         let quasi = &tagged.quasi;
         let cooked: Vec<Option<TemplateCooked>> = quasi
             .quasis
@@ -4287,6 +4525,10 @@ impl Compiler {
                 self.emit0("GET_PROP_DYN");
                 true
             }
+            Expression::ChainExpression(chain) => {
+                self.compile_chain_value(chain, true)?;
+                true
+            }
             other => {
                 self.compile_expr(other)?;
                 false
@@ -4311,6 +4553,15 @@ impl Compiler {
     // Every optional step jumps to the same final result on nullish input, so
     // subsequent computed keys and arguments are never evaluated.
     fn compile_chain(&mut self, chain: &ChainExpression<'_>) -> R<()> {
+        self.compile_chain_value(chain, false)
+    }
+
+    /// Compile a chain and leave the value, or with `keep_receiver` the
+    /// `[receiver, value]` pair a call through `(a?.b)()` or a tag `(a?.b)`` `
+    /// uses: a parenthesized chain is still a reference, so the call gets `a` as
+    /// `this`. A short circuit leaves `[undefined, undefined]`, and a chain that
+    /// ends in a call has no receiver.
+    fn compile_chain_value(&mut self, chain: &ChainExpression<'_>, keep_receiver: bool) -> R<()> {
         let mut early_exits = Vec::new();
         match &chain.expression {
             ChainElement::StaticMemberExpression(member) => {
@@ -4326,6 +4577,18 @@ impl Compiler {
                 self.compile_chain_call(call, &mut early_exits)?;
             }
             _ => return Err(Unsupported("unsupported chain element")),
+        }
+        if keep_receiver {
+            if early_exits.is_empty() {
+                return Ok(());
+            }
+            let over = self.emit_jump("JMP");
+            for exit in early_exits {
+                self.patch_here(exit);
+            }
+            self.emit0("PUSH_UNDEF");
+            self.patch_here(over);
+            return Ok(());
         }
         self.emit0("SWAP");
         self.emit0("POP");
@@ -5612,14 +5875,33 @@ fn pack_addr(depth: usize, index: usize) -> i64 {
     ((depth as i64) << 16) | (index as i64)
 }
 
-/// The TDZ kind tag for a lexical declaration (1 = let, 2 = const), or
-/// [`Unsupported`] for `var`/`using`.
+/// The TDZ kind tag for a lexical declaration (1 = let, 2 = const, 3 =
+/// `using` or `await using`, immutable like `const` with V8's own message for
+/// a write), or [`Unsupported`] for `var`. The code that declares a `using`
+/// binding also registers its resource.
 fn lexical_kind(kind: VariableDeclarationKind) -> R<i64> {
     match kind {
         VariableDeclarationKind::Let => Ok(1),
         VariableDeclarationKind::Const => Ok(2),
-        _ => Err(Unsupported("var/using declaration")),
+        VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing => Ok(3),
+        VariableDeclarationKind::Var => Err(Unsupported("var declaration")),
     }
+}
+
+/// Whether a statement list declares `using` directly: `None` for no, and
+/// otherwise whether any of them is an `await using`, whose disposal awaits.
+fn scope_using(stmts: &[Statement<'_>]) -> Option<bool> {
+    let mut found = None;
+    for stmt in stmts {
+        if let Statement::VariableDeclaration(decl) = stmt {
+            match decl.kind {
+                VariableDeclarationKind::Using => found = Some(found.unwrap_or(false)),
+                VariableDeclarationKind::AwaitUsing => found = Some(true),
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// The identifier of a plain binding, or [`Unsupported`] for a destructuring
@@ -5633,45 +5915,155 @@ fn binding_identifier<'a, 'b>(
     }
 }
 
-/// Whether a top-level statement nests a function declaration inside a block
-/// outside any function: in a sloppy classic script, Annex B.3.2.2 also binds
-/// that function as a global `var`. A function declaration directly in the
-/// program body is an ordinary global function and does not count; nested
-/// function and class bodies have their own var scope and are not entered.
-fn has_annex_b_function(statement: &Statement<'_>) -> bool {
-    fn nested(statement: &Statement<'_>) -> bool {
-        match statement {
-            Statement::FunctionDeclaration(_) => true,
-            Statement::BlockStatement(block) => block.body.iter().any(nested),
-            Statement::IfStatement(branch) => {
-                nested(&branch.consequent) || branch.alternate.as_ref().is_some_and(nested)
+/// The function a statement declares, through any labels: `l: function f(){}`
+/// declares `f` like a bare declaration in sloppy code (Annex B.3.1).
+fn labeled_function<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s Function<'a>> {
+    match statement {
+        Statement::FunctionDeclaration(func) => Some(func),
+        Statement::LabeledStatement(labeled) => labeled_function(&labeled.body),
+        _ => None,
+    }
+}
+
+/// The `let`, `const`, `using` and `class` names one statement of a statement
+/// list declares in that list's scope.
+fn collect_lexical_names(statement: &Statement<'_>, names: &mut Vec<String>) -> R<()> {
+    match statement {
+        Statement::VariableDeclaration(decl) if decl.kind.is_lexical() => {
+            for d in &decl.declarations {
+                collect_pattern_names(&d.id, names)?;
             }
-            Statement::WhileStatement(s) => nested(&s.body),
-            Statement::DoWhileStatement(s) => nested(&s.body),
-            Statement::ForStatement(s) => nested(&s.body),
-            Statement::ForInStatement(s) => nested(&s.body),
-            Statement::ForOfStatement(s) => nested(&s.body),
-            Statement::LabeledStatement(s) => nested(&s.body),
-            Statement::SwitchStatement(s) => s
+        }
+        Statement::ClassDeclaration(class) => {
+            if let Some(id) = &class.id {
+                names.push(id.name.as_str().to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The sloppy block-level function declarations Annex B.3.3 also binds as a
+/// `var` of the function or script whose top-level statements are `stmts`,
+/// as `(span start, name)` in source order. A plain (not generator or async)
+/// declaration in a block, a case clause or an `if` branch qualifies unless a
+/// `var` of its name would be an early error: a parameter or a `let`, `const`
+/// or `class` of the same name in an enclosing scope, a loop head binding, or
+/// a destructured catch parameter. `blocked` starts with the parameters and
+/// the top-level lexical names. A simple catch parameter does not block, and
+/// neither does an enclosing block's function of the same name, as in V8.
+fn annex_b_functions(stmts: &[Statement<'_>], mut blocked: Vec<String>) -> R<Vec<(u32, String)>> {
+    let mut found = Vec::new();
+    for statement in stmts {
+        annex_walk_statement(statement, &mut blocked, &mut found)?;
+    }
+    Ok(found)
+}
+
+fn annex_walk_list<'s, 'a>(
+    lists: &[&'s [Statement<'a>]],
+    blocked: &mut Vec<String>,
+    found: &mut Vec<(u32, String)>,
+) -> R<()> {
+    let mark = blocked.len();
+    for statement in lists.iter().flat_map(|list| list.iter()) {
+        collect_lexical_names(statement, blocked)?;
+    }
+    for statement in lists.iter().flat_map(|list| list.iter()) {
+        if let Some(func) = labeled_function(statement) {
+            if let (false, false, Some(id)) = (func.generator, func.r#async, &func.id) {
+                if !blocked.iter().any(|name| name == id.name.as_str()) {
+                    found.push((func.span.start, id.name.as_str().to_string()));
+                }
+            }
+            continue;
+        }
+        annex_walk_statement(statement, blocked, found)?;
+    }
+    blocked.truncate(mark);
+    Ok(())
+}
+
+fn annex_walk_statement(
+    statement: &Statement<'_>,
+    blocked: &mut Vec<String>,
+    found: &mut Vec<(u32, String)>,
+) -> R<()> {
+    let mark = blocked.len();
+    match statement {
+        Statement::BlockStatement(block) => annex_walk_list(&[&block.body], blocked, found)?,
+        Statement::IfStatement(branch) => {
+            for arm in std::iter::once(&branch.consequent).chain(&branch.alternate) {
+                // `if (x) function f() {}` is a block holding the declaration
+                // (Annex B.3.4).
+                if matches!(arm, Statement::FunctionDeclaration(_)) {
+                    annex_walk_list(&[std::slice::from_ref(arm)], blocked, found)?;
+                } else {
+                    annex_walk_statement(arm, blocked, found)?;
+                }
+            }
+        }
+        Statement::WhileStatement(s) => annex_walk_statement(&s.body, blocked, found)?,
+        Statement::DoWhileStatement(s) => annex_walk_statement(&s.body, blocked, found)?,
+        Statement::ForStatement(s) => {
+            if let Some(ForStatementInit::VariableDeclaration(decl)) = &s.init {
+                if decl.kind.is_lexical() {
+                    for d in &decl.declarations {
+                        collect_pattern_names(&d.id, blocked)?;
+                    }
+                }
+            }
+            annex_walk_statement(&s.body, blocked, found)?;
+        }
+        Statement::ForInStatement(s) => {
+            if let ForStatementLeft::VariableDeclaration(decl) = &s.left {
+                if decl.kind.is_lexical() {
+                    for d in &decl.declarations {
+                        collect_pattern_names(&d.id, blocked)?;
+                    }
+                }
+            }
+            annex_walk_statement(&s.body, blocked, found)?;
+        }
+        Statement::ForOfStatement(s) => {
+            if let ForStatementLeft::VariableDeclaration(decl) = &s.left {
+                if decl.kind.is_lexical() {
+                    for d in &decl.declarations {
+                        collect_pattern_names(&d.id, blocked)?;
+                    }
+                }
+            }
+            annex_walk_statement(&s.body, blocked, found)?;
+        }
+        Statement::SwitchStatement(s) => {
+            let lists: Vec<&[Statement<'_>]> = s
                 .cases
                 .iter()
-                .any(|case| case.consequent.iter().any(nested)),
-            Statement::TryStatement(s) => {
-                s.block.body.iter().any(nested)
-                    || s.handler
-                        .as_ref()
-                        .is_some_and(|h| h.body.body.iter().any(nested))
-                    || s.finalizer
-                        .as_ref()
-                        .is_some_and(|f| f.body.iter().any(nested))
-            }
-            _ => false,
+                .map(|case| case.consequent.as_slice())
+                .collect();
+            annex_walk_list(&lists, blocked, found)?;
         }
+        Statement::TryStatement(s) => {
+            annex_walk_list(&[&s.block.body], blocked, found)?;
+            if let Some(handler) = &s.handler {
+                if let Some(param) = &handler.param {
+                    if !matches!(param.pattern, BindingPattern::BindingIdentifier(_)) {
+                        collect_pattern_names(&param.pattern, blocked)?;
+                    }
+                }
+                annex_walk_list(&[&handler.body.body], blocked, found)?;
+                blocked.truncate(mark);
+            }
+            if let Some(finalizer) = &s.finalizer {
+                annex_walk_list(&[&finalizer.body], blocked, found)?;
+            }
+        }
+        Statement::LabeledStatement(s) => annex_walk_statement(&s.body, blocked, found)?,
+        _ => {}
     }
-    match statement {
-        Statement::FunctionDeclaration(_) => false,
-        other => nested(other),
-    }
+    blocked.truncate(mark);
+    Ok(())
 }
 
 /// The spelling of one side of an export specifier. A local is an identifier
@@ -5998,13 +6390,9 @@ fn body_binds_arguments(stmts: &[Statement<'_>]) -> bool {
 /// a function declaration, or a class declaration directly inside it).
 fn block_needs_scope(stmts: &[Statement<'_>]) -> bool {
     stmts.iter().any(|s| match s {
-        Statement::VariableDeclaration(d) => {
-            matches!(
-                d.kind,
-                VariableDeclarationKind::Let | VariableDeclarationKind::Const
-            )
-        }
+        Statement::VariableDeclaration(d) => d.kind.is_lexical(),
         Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_) => true,
+        Statement::LabeledStatement(_) => labeled_function(s).is_some(),
         _ => false,
     })
 }
@@ -6065,19 +6453,44 @@ fn static_key(key: &PropertyKey<'_>) -> Option<String> {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
         PropertyKey::StringLiteral(s) => s.value.as_str().map(|v| v.to_string()),
         // A numeric literal key is the property name `ToString(value)`: `0` is
-        // "0", `1e3` is "1000". Accept a non-negative integer that `u64` holds
-        // exactly, which covers the generated-code cases (`{ 0() {} }`, `{ 0: x
-        // }`); a fractional or out-of-range value keeps declining, since its JS
-        // string form does not match a plain integer render.
-        PropertyKey::NumericLiteral(n) => {
-            let v = n.value;
-            if v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v < 9007199254740992.0 {
-                Some((v as u64).to_string())
-            } else {
-                None
-            }
-        }
+        // "0", `1e3` is "1000", `1e21` is "1e+21" and `0.0000001` is "1e-7".
+        PropertyKey::NumericLiteral(n) => Some(js_number_string(n.value)),
+        // A BigInt key is its decimal digits: `0x10n` is "16". OXC keeps the
+        // value in base 10 already.
+        PropertyKey::BigIntLiteral(b) => Some(b.value.as_str().to_string()),
         _ => None,
+    }
+}
+
+/// Number::toString(10) for a literal's value (never negative or NaN). Rust's
+/// `{:e}` gives the shortest digits that round-trip, as the spec asks for;
+/// this places the decimal point and exponent the way the spec does.
+fn js_number_string(v: f64) -> String {
+    if v.is_infinite() {
+        return "Infinity".to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let sci = format!("{v:e}");
+    let (mantissa, exp) = sci.split_once('e').expect("LowerExp has an exponent");
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i64;
+    let n = exp.parse::<i64>().expect("LowerExp exponent is an integer") + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let sign = if n - 1 < 0 { '-' } else { '+' };
+        let e = (n - 1).abs();
+        if k == 1 {
+            format!("{digits}e{sign}{e}")
+        } else {
+            format!("{}.{}e{sign}{e}", &digits[..1], &digits[1..])
+        }
     }
 }
 

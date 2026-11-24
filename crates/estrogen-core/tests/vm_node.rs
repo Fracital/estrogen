@@ -948,17 +948,13 @@ fn unsupported_constructs_decline() {
         // separate classic-script test below verifies that the public
         // try_compile_chunk API still declines that global-binding form.
         "import x from './y.js'; x",
-        "const o = { value: 7, get: function () { return this.value; } }; (o?.get)()",
         "function f() { const x = 7; return eval('x'); } f()",
         // A break or continue out of a finally body, and a labeled jump to a
         // for-of across a try, now compile; tests/vm_abrupt_completion_parity.rs
-        // checks them against native Node.
-        // a closure in the update runs in the canonical scope, not the
-        // per-iteration one, so the capturing update still declines
-        "const fns = []; for (let i = 0; i < 3; i = (() => i + 1)()) { fns.push(() => i); } fns[0]()",
-        // a function declaration in a switch case has Annex B hoisting the VM does
-        // not model, so it declines even though lexical case bindings compile
-        "switch (1) { case 1: function g() { return 1; } g(); }",
+        // checks them against native Node. A call of a parenthesized optional
+        // chain, a closure in a `for (let ...)` update and a function
+        // declaration in a switch case compile too; tests/vm_statement_parity.rs
+        // checks them.
     ];
     for src in unsupported {
         assert!(

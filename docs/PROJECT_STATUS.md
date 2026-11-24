@@ -209,6 +209,40 @@ as finished without testing the actual framework integrations.
   `delete super.x` still declines. Array destructuring and `for...of` heads
   in the VM do not call an unfinished iterator's `return()`, for any target;
   that gap predates this work and the fixtures avoid it.
+- The remaining statement declines now compile, and four silent miscompiles
+  are fixed. `tests/vm_statement_parity.rs` compares 142 programs with native
+  Node 24, logging evaluation order, values and each thrown error's class and
+  message, and fails on any decline:
+  - `for (let ...)` with a closure in its head, test, update or body follows
+    CreatePerIterationEnvironment: the bindings are copied into a new scope
+    after the head and before each update. A head closure used to see the
+    running binding (`for (let i = 0, f = () => i; ...)` read 0, 1, 2
+    instead of 0, 0, 0), and an update closure declined.
+  - `using` and `await using` in blocks, function bodies, module top levels
+    and `for`, `for`/`of` and `for await` heads, with disposal order,
+    `SuppressedError` chains, V8's messages and the microtask order of each
+    await DisposeResources takes. They declined before. (A `using` directly
+    in a case clause is a syntax error in Node 24.)
+  - `++`/`--` on a BigInt identifier, member, private field or `super`
+    member. It used to throw "Cannot convert a BigInt value to a number".
+  - Sloppy block-level functions (Annex B.3.3) in functions, which used to
+    bind only the block (`typeof f` after the block read `undefined`), and in
+    classic scripts, `if (x) function f() {}`, labeled function declarations
+    and function declarations in switch cases, which declined.
+  - A classic global named like a builtin the wrapper reads (`JSON`,
+    `Object`, `Promise`, `atob`): the helpers get the builtin as a parameter.
+  - A top-level-await chunk of unknown kind with top-level declarations runs
+    as a module. A module's write to an undeclared name now throws a
+    ReferenceError; it used to create a global.
+  - Fractional, exponent, hex and BigInt literal keys in object patterns and
+    assignment patterns, and calls and tagged templates through a
+    parenthesized optional chain (`(a?.b)()`), which declined. Method keys,
+    other tagged templates and `yield` already compiled and match.
+
+  Opcodes appended to the list: `TO_NUMERIC`, `INC`, `DEC`, `USING_ADD`,
+  `DISPOSE` and `DEFINE_GLOBAL_FUNC`. The full minified runtime grew from
+  41935 to 43762 bytes; a chunk's pruned runtime carries a handler only when
+  the chunk uses its opcode. Direct eval and `with` still decline.
 
 ### Verified Astro module scope
 

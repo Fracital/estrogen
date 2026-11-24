@@ -49,7 +49,9 @@ use crate::keys::FileKeys;
 use crate::options::Options;
 
 pub use compiler::Unsupported;
-use program::{ClassicGlobals, GLOBAL_READ, GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE};
+use program::{
+    ClassicGlobals, GLOBAL_DEFINE, GLOBAL_READ, GLOBAL_STRICT_WRITE, GLOBAL_TYPEOF, GLOBAL_WRITE,
+};
 pub use stringified::StringifiedFunction;
 
 /// How a compiled chunk runs, for the run report.
@@ -278,10 +280,13 @@ fn compile_chunk(
         classic: program.classic.take(),
     };
     let mut plain_names: Vec<String> = Vec::new();
-    let declared = module
-        .classic
-        .iter()
-        .flat_map(|c| c.var_scoped.iter().chain(&c.lexicals).map(|(name, _)| name));
+    let declared = module.classic.iter().flat_map(|c| {
+        c.var_scoped
+            .iter()
+            .chain(&c.lexicals)
+            .map(|(name, _)| name)
+            .chain(&c.annex_b)
+    });
     for name in declared.chain(module.exports.iter().filter(|n| *n != "default")) {
         // With top-level renaming on, the classic shell spells a private name
         // instead, so the original declaration is not plain text in the output.
@@ -739,10 +744,17 @@ fn emit_chunk(
 ///   in its TDZ for good, as it does natively.
 /// - The helper code runs inside an arrow function, so it declares no global.
 ///   A script with no global lexical binding can run twice, as natively.
+/// - A declared name the helper code also reads (such as `JSON`, `Object` or
+///   `Promise`) is a parameter of that arrow, passed the global object's
+///   property before any of the script runs, so the helpers keep the builtin
+///   while the script's own code reaches its binding through the accessors,
+///   which sit outside the arrow. Such a function declaration is a `var` stub,
+///   so the builtin is still there to read, and a fifth accessor defines the
+///   function as CreateGlobalFunctionBinding does when the VM stores it.
 ///
-/// Returns `Err` with the reason when a declared name is one the helper code
-/// reads (such as `JSON` or `Object`), since the declaration would replace
-/// what the helper runs with.
+/// Returns `Err` with the reason when a declared name cannot be a parameter
+/// (`eval`, `arguments`), or with renaming on is `undefined`, `NaN` or
+/// `Infinity`, whose declarations the private names would not reproduce.
 #[allow(clippy::too_many_arguments)]
 fn emit_classic_shell(
     classic: &ClassicGlobals,
@@ -761,9 +773,19 @@ fn emit_classic_shell(
         .var_scoped
         .iter()
         .chain(&classic.lexicals)
-        .map(|(name, _)| name);
+        .map(|(name, _)| name)
+        .chain(&classic.annex_b);
+    // The names the helpers read that the script declares. With renaming on,
+    // the declarations use private names and nothing shadows the helpers.
+    // `undefined`, `NaN` and `Infinity` cannot change, so their native
+    // declarations stay as written, and throw where the source would.
+    let mut captured: Vec<String> = Vec::new();
     for name in declared {
-        if reserved.contains(name) {
+        if !reserved.contains(name) || captured.contains(name) {
+            continue;
+        }
+        let fixed = matches!(name.as_str(), "undefined" | "NaN" | "Infinity");
+        if matches!(name.as_str(), "eval" | "arguments") || (fixed && rename_declared) {
             #[cfg(not(target_arch = "wasm32"))]
             if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
                 eprintln!(
@@ -772,6 +794,9 @@ fn emit_classic_shell(
                 );
             }
             return Err(format!("classic global `{name}` shadows a wrapper name"));
+        }
+        if !fixed && !rename_declared {
+            captured.push(name.clone());
         }
     }
     let fresh = |base: &str| {
@@ -784,6 +809,7 @@ fn emit_classic_shell(
     let env_name = fresh(&format!("{vm_name}_n"));
     let step_name = fresh(&format!("{vm_name}_s"));
     let param = fresh(&format!("{vm_name}_v"));
+    let define_name = fresh(&format!("{vm_name}_d"));
     // A self-contained classic script opts into private declaration names. Free
     // globals such as `console` stay, and the encrypted program still keys the
     // accessor table by the original name.
@@ -796,7 +822,13 @@ fn emit_classic_shell(
         used.insert(step_name.clone());
         used.insert(param.clone());
         let mut n = 0u32;
-        for (name, _) in classic.var_scoped.iter().chain(&classic.lexicals) {
+        let declared = classic
+            .var_scoped
+            .iter()
+            .chain(&classic.lexicals)
+            .map(|(name, _)| name)
+            .chain(&classic.annex_b);
+        for name in declared {
             if renamed.contains_key(name) {
                 continue;
             }
@@ -824,13 +856,26 @@ fn emit_classic_shell(
     }
     // The declarations in source order, since engines create the global
     // properties in that order.
+    // A captured function name keeps the builtin until the VM defines the
+    // function over it.
+    let defined: Vec<&String> = classic
+        .var_scoped
+        .iter()
+        .filter(|(name, is_function)| *is_function && captured.contains(name))
+        .map(|(name, _)| name)
+        .collect();
     for (name, is_function) in &classic.var_scoped {
         let name = binding(name);
-        if *is_function {
+        if *is_function && !captured.contains(&name) {
             out.push_str(&format!("function {name}(){{}}"));
         } else {
             out.push_str(&format!("var {name};"));
         }
+    }
+    // A sloppy script's block-level function binds a global `var` too (Annex
+    // B.3.2.2). A block function that never runs declares the same binding.
+    for name in &classic.annex_b {
+        out.push_str(&format!("if(0){{function {}(){{}}}}", binding(name)));
     }
     // An array in `classic.access` order; the program's `g` names each entry,
     // so a free name is spelled only inside its own accessors.
@@ -849,8 +894,14 @@ fn emit_classic_shell(
         } else {
             format!("function({param}){{\"use strict\";{name}={param}}}")
         };
+        let define = if flags & GLOBAL_DEFINE != 0 && defined.contains(&&name) {
+            let key = serde_json::to_string(&name).expect("a name serializes");
+            format!(",{param}=>{define_name}({key},{param})")
+        } else {
+            String::new()
+        };
         entries.push(format!(
-            "[{},{},{},{}]",
+            "[{},{},{},{}{define}]",
             slot(GLOBAL_READ, format!("()=>{name}")),
             slot(GLOBAL_WRITE, format!("{param}=>{name}={param}")),
             slot(GLOBAL_TYPEOF, format!("()=>typeof {name}")),
@@ -868,10 +919,32 @@ fn emit_classic_shell(
     // arrow keeps the script's `this`. Only the step function of a script with
     // global lexical bindings is a top-level name, since each native
     // declaration calls it.
-    let run = format!(
-        "(()=>{{{helpers}{env}return {vm_name}(JSON.parse({program_arg}),{{{}}})()}})()",
-        fields.join(",")
-    );
+    let run = if captured.is_empty() {
+        format!(
+            "(()=>{{{helpers}{env}return {vm_name}(JSON.parse({program_arg}),{{{}}})()}})()",
+            fields.join(",")
+        )
+    } else {
+        // The accessor table is built outside the arrow whose parameters hold
+        // the builtins, so each accessor still reaches the script's binding.
+        // The define helper reads `Object` from the global object now, before
+        // any declaration of the script can replace it.
+        let args: Vec<String> = captured.iter().map(|name| format!("this.{name}")).collect();
+        let inner = format!(
+            "(({})=>{{{helpers}return {vm_name}(JSON.parse({program_arg}),{{{}}})()}})({})",
+            captured.join(","),
+            fields.join(","),
+            args.join(",")
+        );
+        let with_env = format!("(({env_name})=>{inner})([{}])", entries.join(","));
+        if defined.is_empty() {
+            with_env
+        } else {
+            format!(
+                "(({define_name})=>{with_env})(((g,o)=>(n,v)=>{{const d=o.getOwnPropertyDescriptor(g,n);o.defineProperty(g,n,!d||d.configurable?{{value:v,writable:!0,enumerable:!0,configurable:!1}}:{{value:v}})}})(this,this.Object))"
+            )
+        }
+    };
     if classic.lexicals.is_empty() {
         out.push_str(&format!("{run};"));
     } else {

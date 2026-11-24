@@ -456,32 +456,31 @@ fn classic_multi_file_apps_match_native() {
     );
 }
 
+/// These used to decline. tests/vm_statement_parity.rs checks each form
+/// against native Node; this keeps them compiling through the public API.
 #[test]
-fn classic_wrapper_names_and_annex_b_blocks_decline() {
+fn classic_wrapper_names_and_annex_b_blocks_compile() {
     let opts = Options {
         seed: Some(b"classic-declines".to_vec()),
         ..Options::default()
     };
     for source in [
-        // A declaration that would replace a name the wrapper's helper reads.
+        // A declaration of a name the wrapper's helpers read: the wrapper
+        // passes the helpers the builtin.
         "var JSON = { parse: function () { return 1 } };",
         "function atob() {}",
         "let Object = 1;",
         // A sloppy block-level function also binds a global var (Annex B).
         "if (true) { function blockFn() {} }",
         "{ function blockFn2() {} } var x = 1;",
+        // In a strict script a block function is block scoped only.
+        "'use strict'; { function blockFn() {} } var y = 1;",
     ] {
         assert!(
             try_compile_chunk(source, &opts)
                 .expect("classic probe")
-                .is_none(),
-            "expected the VM to decline: {source}"
+                .is_some(),
+            "expected the VM to compile: {source}"
         );
     }
-    // In a strict script a block function is block scoped only, so it compiles.
-    assert!(
-        try_compile_chunk("'use strict'; { function blockFn() {} } var y = 1;", &opts)
-            .expect("strict probe")
-            .is_some()
-    );
 }

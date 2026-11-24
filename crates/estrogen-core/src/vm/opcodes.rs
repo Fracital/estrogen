@@ -186,6 +186,26 @@ pub const OP_NAMES: &[&str] = &[
     // Estrogen extension: the sloppy-mode form of SUPER_SET_DYN, where a
     // failed `super[k] = v` write is silent instead of a TypeError.
     "SUPER_SET_DYN_SLOPPY",
+    // Estrogen extension: replace the value on top of the stack with its
+    // ToNumeric, a Number or a BigInt, as the old value of `x++` is.
+    "TO_NUMERIC",
+    // Estrogen extension: add one to, or subtract one from, the numeric on top
+    // of the stack, in its own type, so a BigInt stays a BigInt.
+    "INC",
+    "DEC",
+    // Estrogen extension: AddDisposableResource. The stack holds a scope's
+    // resource list and the declared value; the value stays. The operand is 0
+    // for `using` and 1 for `await using`.
+    "USING_ADD",
+    // Estrogen extension: DisposeResources over the resource list on top of the
+    // stack, inside a finally block. It pushes true when it needs an await and
+    // false when it is done. The operand is 1 when the value under the list is
+    // an awaited disposal's rejection.
+    "DISPOSE",
+    // Estrogen extension: store a classic script's top-level function, popped
+    // from the stack, into its global. The operand is the name's constant
+    // index; the wrapper's accessors do the write.
+    "DEFINE_GLOBAL_FUNC",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -266,7 +286,13 @@ pub fn arity(name: &str) -> usize {
         | "SET_FUNCTION_NAME"
         | "STORE_GLOBAL_STRICT"
         // Function index times 2 plus the home object's depth flag.
-        | "MAKE_METHOD" => 1,
+        | "MAKE_METHOD"
+        // 0 for `using`, 1 for `await using`.
+        | "USING_ADD"
+        // 1 when an awaited disposal rejected.
+        | "DISPOSE"
+        // The name's constant index.
+        | "DEFINE_GLOBAL_FUNC" => 1,
         // nullary.
         "HALT"
         | "NOP"
@@ -356,7 +382,10 @@ pub fn arity(name: &str) -> usize {
         // Pushes the home object prototype for a super write; no operand.
         | "SUPER_BASE"
         // Pops home, key and value for a sloppy super write; no operand.
-        | "SUPER_SET_DYN_SLOPPY" => 0,
+        | "SUPER_SET_DYN_SLOPPY"
+        | "TO_NUMERIC"
+        | "INC"
+        | "DEC" => 0,
         other => panic!("estrogen vm: unknown opcode {other}"),
     }
 }

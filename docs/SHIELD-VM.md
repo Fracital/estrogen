@@ -472,10 +472,51 @@ falls back. The subset:
   jumps, and the conditional operator.
 - Assignment: plain and compound (`+=` and friends) and logical (`&&=`, `||=`,
   `??=`) to an identifier, and plain `=` to a member. Update (`++`/`--`) on an
-  identifier, lowered the way the shield lowers it (coerce with `POS`, then add
-  `+/-1`), which is correct for number and string operands.
+  identifier, a member, a private field or a `super` member runs `TO_NUMERIC`
+  and then `INC` or `DEC`, which step the value in its own type: a BigInt
+  stays a BigInt, a postfix update yields the converted old value, and a
+  Symbol throws V8's TypeError.
 - Array and object literals with plain elements, array holes, spread elements
-  and properties, and static object keys. Sequence expressions.
+  and properties, and static object keys. A numeric or BigInt literal key in an
+  object literal, a class or a pattern is its `ToString` property name: `1.5`,
+  `1e21` as `1e+21`, `1e-7`, `0x10` as `16`, `2n` as `2`. Sequence
+  expressions.
+- A call or tagged template through a parenthesized optional chain,
+  `(a?.b)()` and `(a?.b)` followed by a template, keeps `a` as `this`; a short
+  circuit calls `undefined` and throws V8's TypeError.
+- `for (let ...)` with a closure in its head, test, update or body: the loop
+  follows CreatePerIterationEnvironment. After the head and before each update
+  the bindings are read, the loop scope is replaced by a new one and the values
+  are written into the same slots, so a head closure sees the first
+  environment, a test or body closure its own iteration's, and an update
+  closure the next iteration's. A loop without a closure keeps one scope, and a
+  `const` head is never copied.
+- `using` and `await using` in a block, a function body, a module top level, a
+  `for` head (disposed once when the loop exits), and a `for`/`of` or
+  `for await` head (disposed each iteration, before the next step or the
+  iterator close). A scope with a `using` holds a hidden resource list and runs
+  its statements inside a finally region. `USING_ADD` is AddDisposableResource:
+  it reads `Symbol.dispose`, or for `await using` `Symbol.asyncDispose` with
+  the `Symbol.dispose` fallback, when the declaration runs, and throws V8's
+  messages (``An object is expected with `using` declarations``,
+  `Symbol(Symbol.dispose) is not a function`). `DISPOSE` is DisposeResources:
+  it disposes in reverse order, folds each error into a `SuppressedError` with
+  V8's message, and stops at each await the spec takes (an async disposal, and
+  the extra `Await(undefined)` for a null `await using` or before a sync
+  disposal that follows one), so the microtask order matches. The scope's own
+  completion, a throw, `return`, `break` or `continue`, runs it first. A write
+  to the binding throws `Assignment to using variable.`.
+- Sloppy block-level functions (Annex B.3.3). A function declared in a block, a
+  case clause, an `if` branch (`if (x) function f() {}`) or under a label is
+  hoisted into that scope; in sloppy code, when a `var` of its name would not
+  be an early error, the function or script also gets that `var`, and
+  evaluating the declaration copies the block binding to it. A parameter or an
+  enclosing `let`, `const`, `class`, loop head or destructured catch parameter
+  of the same name blocks the copy, as in V8; a simple catch parameter and an
+  enclosing block's function of the same name do not. In a classic script the
+  `var` is a global the wrapper declares with a block function it never runs,
+  so the engine runs the same checks. A function declaration in a switch case
+  compiles in strict code too.
 - Function-local `var` with declaration hoisting through nested blocks, loops
   and switch cases. Module-root `var` only when a native import or export
   declaration proves ES module semantics.
@@ -565,8 +606,7 @@ Falls back (declines, so the literal and name passes run instead):
   (TO_PROPERTY_KEY) in source order into the array BUILD_CLASS_DYN reads; the runtime installs an accessor under the evaluated key,
   including a symbol key, whose `get <key>`/`set <key>` name renders a symbol as
   `[<description>]`. A computed object-literal getter or setter key compiles too.
-  A numeric literal method or object-pattern key (`0() {}`, `{ 0: x }`) compiles
-  as its string property name when the value is a non-negative integer. A spread in
+  A spread in
   `super()` compiles through SUPER_CALL_APPLY and a spread in a `super.method(...)`
   call through CALL_METHOD_APPLY, and an anonymous class expression
   compiles, taking its name from an identifier assignment, a declarator, or a
@@ -596,20 +636,10 @@ Falls back (declines, so the literal and name passes run instead):
   while the outer module binding stays mutable. Imported bindings remain live.
   A `let` export reassigned after an importer reads it reflects only that final
   value, since the full live-binding loader for local exports is not ported.
-- A `for (let ...)` whose update makes a closure. A test or body closure compiles:
-  each iteration opens a fresh scope, the loop bindings are copied in, the test
-  and body run there so a closure captures that iteration's value, any mutation is
-  copied back, and the update runs in the canonical scope. The update itself runs
-  in that canonical scope, not the per-iteration one, so a closure in the update
-  would capture a different environment and declines instead.
-- `using`, a BigInt operand of `++`/`--`, method object keys, tagged
-  templates, and `yield`.
-- In a classic script: a function declared inside a block outside any function
-  when the script is sloppy (Annex B.3.2.2 also binds it as a global `var`, which
-  the compiler does not model), and a global declaration whose name the wrapper's
-  own code reads, such as `JSON`, `Object`, `atob` or `Promise`. A chunk of
-  unknown kind that awaits at the top level runs as a module, so a top-level
-  declaration in it declines.
+- Direct `eval`, which would need the VM's bindings, and `with`.
+- In a classic script, a declaration named `eval` or `arguments` that the
+  wrapper's helpers read, and with top-level renaming on, a declaration named
+  `undefined`, `NaN` or `Infinity`.
 
 ## Function identity
 
@@ -779,6 +809,26 @@ wrapper keeps them native, so the engine itself runs GlobalDeclarationInstantiat
 - The runtime, the pool decoder and the accessor table run inside an arrow
   function, so the wrapper adds no global of its own except `S` in a script with
   a global lexical binding. Top-level `this` is the script's `this`.
+- A declaration whose name the runtime or the decoder reads, such as `var JSON`,
+  `function Object() {}`, `let Promise` or `class Reflect`, still compiles. That
+  name is a parameter of the helpers' arrow, passed `this.JSON` and so on before
+  any of the script runs, so the helpers keep the builtin. The accessor table
+  is built outside that arrow, so the script's code reaches its own binding.
+  Such a function's stub is `var Object;`, which keeps the builtin readable,
+  and its accessor entry gets a fifth function that defines the property as
+  CreateGlobalFunctionBinding does (writable, enumerable, not configurable).
+  `DEFINE_GLOBAL_FUNC` stores every top-level function through that entry, or
+  through the sloppy write when there is none. `undefined`, `NaN` and
+  `Infinity` keep their native declarations, which throw where the source does.
+- A sloppy block-level function's global `var` (Annex B.3.2.2) is declared with
+  `if(0){function f(){}}` after the other declarations, so the engine creates
+  the property, `undefined`, in the order it would for the source. The VM
+  writes it when the declaration evaluates.
+
+A chunk of unknown kind that awaits at its top level can only be a module, so
+it compiles as one: its top-level declarations are module bindings and its code
+is strict. In a module a write to a name no environment binds throws a
+ReferenceError, as a read does.
 
 `crates/estrogen-core/tests/vm_classic_global_parity.rs` runs sequences of
 scripts in one Node global, natively and as VM chunks (all VM, and two
@@ -800,8 +850,8 @@ reading `this`, and postfix update); and control flow (if/else, while, do/while,
 a C-style for summing an array, break, continue, switch with break, default, and
 fall-through, and nested loops with inner break/continue and a block-scoped
 local, which proves jump backpatching and scope unwinding). A second test asserts
-that each out-of-subset construct declines, including a `for (let ...)` whose
-update makes a closure, so the fallback classification is checked too. A third test proves
+that each out-of-subset construct declines, such as direct `eval`, so the
+fallback classification is checked too. A third test proves
 the embedded runtime has no comments, is one minified line, and still loads in
 node. A fourth compiles a function chunk whose string value, local name, and
 function name are all canaries and asserts none survives in the clear. A fifth,
@@ -841,10 +891,14 @@ does, is still a large amount of further work. In rough dependency order:
    `crates/estrogen-core/tests/vm_async_generator_parity.rs` compares 163
    async generator and `for await` cases with native Node, microtask order
    included.
-2. The rest of control flow: the conservative closure check that makes a
-   `for (let ...)` whose update makes a closure decline. Abrupt completions
-   across finally blocks and iterators now compile, with native parity in
-   `crates/estrogen-core/tests/vm_abrupt_completion_parity.rs`.
+2. Control flow is done. Abrupt completions across finally blocks and
+   iterators compile, with native parity in
+   `crates/estrogen-core/tests/vm_abrupt_completion_parity.rs`, and
+   `crates/estrogen-core/tests/vm_statement_parity.rs` compares 142 cases of
+   `for (let ...)` closures, `using` and `await using` (microtask order
+   included), BigInt updates, object keys, tagged templates, `yield`, Annex B
+   block functions, classic globals named like the wrapper's builtins, and
+   top-level await declarations with native Node.
 3. ES modules and the loader: static imports and native reexports have a hybrid
    wrapper now, and local export declarations, `export { a as b }` lists, and
    `export default` re-export their final values through it. The full
@@ -866,9 +920,7 @@ does, is still a large amount of further work. In rough dependency order:
    chunk), the emit-time guard against a chunk naming a renamed sibling file, and
    the per-chunk integrity hash and anti-tamper checks (P7), which estrogen does
    not emit yet.
-6. The rest of the expression surface: computed or method object-literal keys, a
-   BigInt operand of `++`/`--`, tagged templates, and the other forms the
-   compiler declines.
+6. The rest of the expression surface: direct `eval` and `with`.
    Until those land, the default-on VM protects the chunks it can compile and falls
    back for the rest, and the canary scan and re-parse keep every chunk safe either
    way.
