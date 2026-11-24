@@ -776,3 +776,18 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   case folding, and an inline module that links in node. With the reference's
   key pinned to estrogen's, epoxy-tls 2.1.19-1 and libcurl.js 0.7.4 map byte
   for byte as the reference maps them, and both still instantiate.
+
+### 57. A generated name can spell a word inside a canary
+
+- Found by: website2 re-gate on main f32406e, 2026-11-24.
+- Symptom: the leak gate fails on `dist/client/_astro/aVlp4q_2.mjs`: the VM
+  pool decoder name `$uvCL` splits to `uv` and `cl`, and `uv` is in
+  website2's `identifierWords`. The seed is random per build, so the same
+  commit can pass or fail.
+- Cause: the bug 53 fix redraws a generated name only when one of its parts
+  equals a whole canary. website2 hands estrogen `__uv` and `/uv/`, not `uv`,
+  so no part ever matched.
+- Fix: on main, not yet on npm. `FileKeys` also takes the identifier words
+  inside each canary (split as `identifier_parts` does, then at any other
+  non-alphanumeric character) as name constraints, so `__uv`, `/uv/` and
+  `getUV` each keep `$uvCL` out. `keys.rs` tests the redraw for each.

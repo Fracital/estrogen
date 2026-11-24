@@ -43,8 +43,9 @@ pub struct FileKeys {
     /// can appear in random base64, so only these are worth checking, and the
     /// rejection loop always terminates quickly.
     b64_canaries: Vec<String>,
-    /// Every non-empty canary, lowercased. A generated identifier is redrawn
-    /// when one of its parts equals one of these. Empty values are left out.
+    /// Every non-empty canary, lowercased, and the identifier words inside
+    /// each one. A generated identifier is redrawn when one of its parts
+    /// equals one of these. Empty values are left out.
     name_canaries: Vec<String>,
 }
 
@@ -83,12 +84,26 @@ impl FileKeys {
             .map(|c| c.value.to_ascii_lowercase())
             .filter(|c| !c.is_empty() && c.bytes().all(is_base64_alpha))
             .collect();
-        let name_canaries = options
-            .canaries
-            .iter()
-            .filter(|c| !c.value.is_empty())
-            .map(|c| c.value.to_ascii_lowercase())
-            .collect();
+        let mut name_canaries: Vec<String> = Vec::new();
+        for canary in options.canaries.iter().filter(|c| !c.value.is_empty()) {
+            let whole = canary.value.to_ascii_lowercase();
+            // A canary that is no identifier itself, such as `__uv` or
+            // `/uv/`, still has identifier words in it, and a leak gate that
+            // splits names finds them in a generated name: `$uvCL` reads as
+            // `uv` and `cl`. Each such word is a constraint too.
+            for part in identifier_parts(&canary.value)
+                .iter()
+                .flat_map(|part| part.split(|c: char| !c.is_ascii_alphanumeric()))
+                .filter(|part| !part.is_empty() && *part != whole)
+            {
+                if !name_canaries.iter().any(|c| c == part) {
+                    name_canaries.push(part.to_string());
+                }
+            }
+            if !name_canaries.contains(&whole) {
+                name_canaries.push(whole);
+            }
+        }
         Ok(FileKeys {
             stream: Keystream::new(&seed),
             b64_canaries,
@@ -153,7 +168,8 @@ impl FileKeys {
     /// Draw a decoder name: `$` plus four identifier digits.
     ///
     /// The name is redrawn until [`identifier_parts`] contains none of the
-    /// configured canary values, compared ASCII-case-insensitively. Word
+    /// configured canary values or the identifier words inside them, so the
+    /// canary `__uv` keeps `$uvCL` out, compared ASCII-case-insensitively. Word
     /// canaries and ordinary canaries are both constraints here. An empty
     /// canary is not. Each miss reads the next three keystream bytes, in order,
     /// the same way key sampling does, so a seed still produces one name. After
@@ -449,6 +465,28 @@ mod tests {
                 .decoder_name()
                 .unwrap();
             assert_eq!(name, "$siuv", "word={word}");
+        }
+    }
+
+    #[test]
+    fn the_words_inside_a_canary_keep_a_name_out() {
+        // website2 passes `__uv` and `/uv/`, not `uv`, and its leak gate
+        // fails on `$uvCL` all the same. The first draw for this seed has the
+        // part `uv`; with either canary the next draw is kept.
+        let seed = &12554u32.to_le_bytes();
+        let first = FileKeys::new(&opts_with_seed(seed, &[]), b"chunk")
+            .unwrap()
+            .decoder_name()
+            .unwrap();
+        assert_eq!(identifier_parts(&first), ["uv"]);
+        for canary in ["__uv", "/uv/", "getUV"] {
+            for word in [false, true] {
+                let name = FileKeys::new(&opts_with_canaries(seed, &[canary], word), b"chunk")
+                    .unwrap()
+                    .decoder_name()
+                    .unwrap();
+                assert_eq!(name, "$k_Ts", "{canary} word={word}");
+            }
         }
     }
 
