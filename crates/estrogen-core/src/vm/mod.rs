@@ -282,6 +282,11 @@ fn compile_chunk(
         .iter()
         .flat_map(|c| c.var_scoped.iter().chain(&c.lexicals).map(|(name, _)| name));
     for name in declared.chain(module.exports.iter().filter(|n| *n != "default")) {
+        // With top-level renaming on, the classic shell spells a private name
+        // instead, so the original declaration is not plain text in the output.
+        if options.top_level_names && module.classic.is_some() {
+            continue;
+        }
         if !plain_names.contains(name) {
             plain_names.push(name.clone());
         }
@@ -698,6 +703,7 @@ fn emit_chunk(
             &format!("{runtime_binding}{decoder}{decompress_prologue}{setup}"),
             &program_arg,
             &opts,
+            options.top_level_names,
         )
         .map(|code| (code, shape)));
     }
@@ -736,6 +742,7 @@ fn emit_chunk(
 /// Returns `Err` with the reason when a declared name is one the helper code
 /// reads (such as `JSON` or `Object`), since the declaration would replace
 /// what the helper runs with.
+#[allow(clippy::too_many_arguments)]
 fn emit_classic_shell(
     classic: &ClassicGlobals,
     source: &str,
@@ -744,6 +751,7 @@ fn emit_classic_shell(
     helpers: &str,
     program_arg: &str,
     opts: &[String],
+    rename_declared: bool,
 ) -> std::result::Result<String, String> {
     let mut reserved = unresolved_names(helpers);
     reserved.extend(runtime_free_names().iter().cloned());
@@ -775,6 +783,40 @@ fn emit_classic_shell(
     let env_name = fresh(&format!("{vm_name}_n"));
     let step_name = fresh(&format!("{vm_name}_s"));
     let param = fresh(&format!("{vm_name}_v"));
+    // A self-contained classic script opts into private declaration names. Free
+    // globals such as `console` stay, and the encrypted program still keys the
+    // accessor table by the original name.
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    if rename_declared {
+        let mut used = reserved.clone();
+        used.insert(pool_name.to_string());
+        used.insert(vm_name.to_string());
+        used.insert(env_name.clone());
+        used.insert(step_name.clone());
+        used.insert(param.clone());
+        let mut n = 0u32;
+        for (name, _) in classic.var_scoped.iter().chain(&classic.lexicals) {
+            if renamed.contains_key(name) {
+                continue;
+            }
+            loop {
+                let candidate = format!("$t{n}");
+                n += 1;
+                if used.contains(&candidate) || source.contains(&candidate) {
+                    continue;
+                }
+                used.insert(candidate.clone());
+                renamed.insert(name.clone(), candidate);
+                break;
+            }
+        }
+    }
+    let binding = |name: &str| -> String {
+        renamed
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    };
     let mut out = format!("/* {MARKER} */");
     if classic.strict {
         out.push_str("\"use strict\";");
@@ -782,6 +824,7 @@ fn emit_classic_shell(
     // The declarations in source order, since engines create the global
     // properties in that order.
     for (name, is_function) in &classic.var_scoped {
+        let name = binding(name);
         if *is_function {
             out.push_str(&format!("function {name}(){{}}"));
         } else {
@@ -792,6 +835,7 @@ fn emit_classic_shell(
     // so a free name is spelled only inside its own accessors.
     let mut entries = Vec::with_capacity(classic.access.len());
     for (name, flags) in &classic.access {
+        let name = binding(name);
         let slot = |flag: u8, text: String| {
             if flags & flag != 0 {
                 text
@@ -832,6 +876,7 @@ fn emit_classic_shell(
     } else {
         out.push_str(&format!("const {step_name}={run};"));
         for (name, is_const) in &classic.lexicals {
+            let name = binding(name);
             let kind = if *is_const { "const" } else { "let" };
             out.push_str(&format!("{kind} {name}={step_name}();"));
         }

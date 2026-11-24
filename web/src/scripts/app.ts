@@ -332,8 +332,13 @@ function clampFilesWidth(px: number): number {
 function reclampFilesWidth(): void {
 	if (!viewer) return;
 	requestAnimationFrame(() => {
-		const current = viewer.querySelector<HTMLElement>('.files')?.offsetWidth;
-		if (current) setFilesWidth(current, false);
+		// Read the width variable, not the element's offsetWidth. The list has
+		// a border, so offsetWidth is wider than the variable and writing it
+		// back grows the list by that border on every Obfuscate.
+		const current = Number.parseFloat(
+			getComputedStyle(viewer).getPropertyValue('--files-w'),
+		);
+		if (Number.isFinite(current) && current > 0) setFilesWidth(current, false);
 	});
 }
 

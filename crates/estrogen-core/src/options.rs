@@ -658,8 +658,10 @@ pub struct Options {
     /// script is a property of the global object, so another script can read it
     /// by name; the mangle pass keeps those names unless this flag says the chunk
     /// is self-contained. With it on, a top-level name whose every use is a direct
-    /// call is renamed, while an exported or observed name is still kept. The CLI
-    /// exposes `--top-level` and the web demo the top-level toggle.
+    /// call is renamed, while an exported or observed name is still kept. The VM
+    /// shell renames every classic-script declaration, so those names are not
+    /// spelled in the output. The CLI exposes `--top-level` and the web demo the
+    /// top-level toggle.
     pub top_level_names: bool,
     /// Emit the bytecode VM runtime once as a shared module that each ES-module
     /// VM chunk imports, instead of inlining a copy in every chunk. Off by

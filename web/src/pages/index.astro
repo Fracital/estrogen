@@ -194,9 +194,9 @@ const BUILD_LABEL = BUILD.toLocaleDateString('en-US', {
 						<span class="grow">
 							<span class="title">Top-level names</span>
 							<span class="summary"
-								>Rename top-level functions and variables too. Only safe when the
-								code is self-contained, since a classic script's top-level names can
-								be globals. No effect with the VM on.</span
+								>Rename top-level functions and variables too, including the VM's
+								classic-script shell. Only safe when the code is self-contained,
+								since those names can be globals.</span
 							>
 						</span>
 						<input id="topLevelToggle" type="checkbox" checked />

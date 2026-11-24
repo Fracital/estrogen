@@ -41,8 +41,8 @@ the source. It throws on a JavaScript parse error; keep your previous output.
 
 The last four arguments are optional. `vm` and `header` default to true;
 `topLevel` defaults to false. Set `vm` to false to use the literal pool, and
-`header` to false to omit the generated comment. `topLevel` applies only to the
-literal-pool path.
+`header` to false to omit the generated comment. `topLevel` also renames a
+classic script's top-level names in the VM shell.
 
 A seed makes the output deterministic: the same source and seed give
 byte-identical output. Pass `undefined` or an empty string to draw fresh keys

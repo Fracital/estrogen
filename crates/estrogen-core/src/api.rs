@@ -205,6 +205,34 @@ mod tests {
     }
 
     #[test]
+    fn the_vm_shell_hides_top_level_names_when_asked() {
+        let src = "function greet(name) { return 'hello, ' + name; }\nfunction sumTo(n) { return n; }\nconsole.log(greet('world'), sumTo(10));\n";
+        let kept = Options {
+            seed: Some(b"vm-tl".to_vec()),
+            ..Options::default()
+        };
+        let shown = obfuscate_js(src, &kept).unwrap();
+        assert!(shown.vm);
+        assert!(shown.code.contains("function greet"));
+        assert!(shown.code.contains("function sumTo"));
+
+        let hidden = obfuscate_js(
+            src,
+            &Options {
+                top_level_names: true,
+                ..kept
+            },
+        )
+        .unwrap();
+        assert!(hidden.vm, "declined: {:?}", hidden.vm_declined);
+        assert!(
+            !hidden.code.contains("function greet") && !hidden.code.contains("function sumTo"),
+            "names still spelled: {}",
+            hidden.code
+        );
+    }
+
+    #[test]
     fn a_vm_chunk_says_so_and_a_fallback_names_the_reason() {
         // The demo's default sample: the VM compiles it.
         let sample = "function greet(name) {\n\tconst message = 'hello, ' + name + '!';\n\tconsole.log(message);\n\treturn message;\n}\nfunction sumTo(n) {\n\tlet total = 0;\n\tlet i = 1;\n\twhile (i <= n) {\n\t\ttotal = total + i;\n\t\ti = i + 1;\n\t}\n\treturn total;\n}\ngreet('world');\nconsole.log(sumTo(10));\n";
