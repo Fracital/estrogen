@@ -11,16 +11,7 @@ npm), `released`.
 
 ## Open
 
-### 56. The proxy and wasm passes trail the Fracital reference
-
-- Found by: estrogen `cargo test` after the Fracital checkout moved to
-  7be9e2c, 2026-11-24.
-- Symptom: `wasm::tests::ranges_match_the_reference_walker` and
-  `proxy::tests::markup_wasm_and_text_mapping_match_the_reference_script`
-  fail. The reference now tags import and export names as `interface` and
-  renames the relay name `wisp` inside `__wbg_` glue names and in wasm data and
-  custom sections; estrogen keeps `wisp`.
-- State: in progress.
+None.
 
 ## Release and infrastructure
 
@@ -756,3 +747,32 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   test (VM, pool, header alone, lookalike call), a repeat run in
   `header_recognition.rs` that fails only the literal pool, and a CLI gate
   test. A real repeat run exits 0 over VM output and 4 with one pool file.
+
+### 56. The proxy and wasm passes trail the Fracital reference
+
+- Found by: estrogen `cargo test` after the Fracital checkout moved to
+  7be9e2c, 2026-11-24.
+- Symptom: `wasm::tests::ranges_match_the_reference_walker` and
+  `proxy::tests::markup_wasm_and_text_mapping_match_the_reference_script`
+  fail. The reference now tags import and export names as `interface` and
+  renames the relay name `wisp` inside `__wbg_` glue names and in wasm data and
+  custom sections; estrogen keeps `wisp`.
+- Cause: Fracital 7be9e2c changed `scripts/obfuscate-build.mjs`: the range
+  walker tags interface names, `mapProxyText` renames `wisp` inside `__wbg_`
+  names after the proxy names (`RELAY_NAME_RE_G`, `BINDGEN_NAME_RE_G`), and
+  wasm data and custom sections rename every `wisp`.
+- Fix: on main, not yet on npm. `map_proxy_text` runs the two steps in the
+  reference's order, `map_wasm_range` maps interface names by the text rule
+  and data and custom sections by the full relay rule, and markup renames
+  proxy names only. The default `wasm_names` is `["wisp"]`, the reference's
+  rule; `wasm_names = []` turns it off. Name regexes fold case in ASCII only,
+  like a JS `/i` regex. Embedded base64 wasm goes through `map_wasm`, so it
+  gets the same mapping as a `.wasm` file and a mapping error is no longer
+  dropped. One difference is deliberate: a JS identifier with `wisp` inside a
+  `__wbg_` name is renamed too, so the glue still links to the renamed wasm
+  import.
+- Tests: both reference cross-checks pass again, the walker test compares the
+  interface tags, and new tests pin each place the relay rule applies, ASCII
+  case folding, and an inline module that links in node. With the reference's
+  key pinned to estrogen's, epoxy-tls 2.1.19-1 and libcurl.js 0.7.4 map byte
+  for byte as the reference maps them, and both still instantiate.

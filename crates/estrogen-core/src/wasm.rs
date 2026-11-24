@@ -12,10 +12,14 @@
 //! left alone.
 //!
 //! Spec: `obfuscate-build.mjs` (`wasmNameRanges`, `mapWasmBytes`,
-//! `mapWasmBase64`). The same-length substitution itself is the names pass;
-//! this module takes it as a parameter, so the byte and base64 handling is
-//! tested on its own. The substitution must return a replacement of the same
-//! length, or mapping fails closed.
+//! `mapWasmBase64`). `wasmNameRanges` tags each string of the import (id 2)
+//! and export (id 7) sections `"interface"`, and [`wasm_tagged_ranges`] returns
+//! the same ranges with the same tags, so a caller can map the module's
+//! interface, which its JS glue links against, apart from its data and custom
+//! sections. The same-length substitution itself is the names pass; this
+//! module takes it as a parameter, so the byte and base64 handling is tested on
+//! its own. The substitution must return a replacement of the same length, or
+//! mapping fails closed.
 //!
 //! This raises the cost of reading a build; it is not secrecy. Nothing here is
 //! secret.
@@ -173,7 +177,9 @@ pub fn wasm_name_ranges(buf: &[u8]) -> Result<Vec<(usize, usize)>> {
 /// [`wasm_name_ranges`], each tagged with whether it is part of the module's
 /// interface: an import or export name, which the JS glue links against.
 /// Every other range (data, the `name` section, other custom sections) is
-/// internal to the module. The spec tags the same ranges `"interface"`.
+/// internal to the module. The spec's `wasmNameRanges` returns the same
+/// ranges, `[a, b, "interface"]` where this returns `true` and `[a, b]` where
+/// it returns `false`.
 pub fn wasm_tagged_ranges(buf: &[u8]) -> Result<Vec<(usize, usize, bool)>> {
     if buf.len() < 8
         || u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != 0x6d73_6100
@@ -374,11 +380,17 @@ enum Alphabet {
 }
 
 /// Map a wasm module carried as a base64 literal, writing it back in the
-/// literal's own alphabet and padding. Returns `None` when the literal is not a
-/// wasm module or mapping changed nothing. A literal that mixes the two
-/// alphabets, is not canonical, or whose alphabet cannot be told while the
+/// literal's own alphabet and padding. `map` maps the decoded module the way a
+/// `.wasm` file is mapped ([`map_wasm_bytes`], or the proxy engine's
+/// `map_wasm`), so an embedded module and a file take the same mapping, as the
+/// spec's `mapWasmBase64` calls `mapWasmBytes`. Returns `None` when the literal
+/// is not a wasm module or mapping changed nothing. A literal that mixes the
+/// two alphabets, is not canonical, or whose alphabet cannot be told while the
 /// mapped bytes need one, is refused.
-pub fn map_wasm_base64(value: &str, subst: &impl Fn(&str) -> String) -> Result<Option<String>> {
+pub fn map_wasm_base64(
+    value: &str,
+    map: &impl Fn(&[u8]) -> Result<Vec<u8>>,
+) -> Result<Option<String>> {
     let standard = value.contains(['+', '/']);
     let url_safe = value.contains(['-', '_']);
     if standard && url_safe {
@@ -408,7 +420,12 @@ pub fn map_wasm_base64(value: &str, subst: &impl Fn(&str) -> String) -> Result<O
         });
     }
 
-    let out = map_wasm_bytes(&buf, subst)?;
+    let out = map(&buf)?;
+    if out.len() != buf.len() {
+        return Err(Error::Wasm {
+            message: "name mapping changed the wasm module's length".to_string(),
+        });
+    }
     if out == buf {
         return Ok(None);
     }
@@ -471,6 +488,11 @@ mod tests {
             out = replace_same_length(&out, token);
         }
         out
+    }
+
+    /// [`stub_subst`] over a whole module, the byte mapper the base64 path takes.
+    fn stub_map(buf: &[u8]) -> Result<Vec<u8>> {
+        map_wasm_bytes(buf, &stub_subst)
     }
 
     /// Replace every case-insensitive occurrence of `token` with a run of the
@@ -617,7 +639,7 @@ mod tests {
         assert!(url.contains('_'));
         assert!(!url.contains(['+', '/', '=']));
 
-        let mapped = map_wasm_base64(&url, &stub_subst).unwrap().unwrap();
+        let mapped = map_wasm_base64(&url, &stub_map).unwrap().unwrap();
         assert_eq!(mapped.len(), url.len(), "same length, no padding added");
         assert!(!mapped.contains(['+', '/', '=']), "still URL-safe");
         let decoded = decode(&mapped, Alphabet::UrlSafe).unwrap();
@@ -625,7 +647,7 @@ mod tests {
 
         // The standard alphabet, padded, keeps its form too.
         let std = encode(&wasm, Alphabet::Standard, true);
-        let std_mapped = map_wasm_base64(&std, &stub_subst).unwrap().unwrap();
+        let std_mapped = map_wasm_base64(&std, &stub_map).unwrap().unwrap();
         assert_eq!(std_mapped.len(), std.len());
         assert!(!std_mapped.contains(['-', '_']));
         let std_decoded = decode(&std_mapped, Alphabet::Standard).unwrap();
@@ -641,14 +663,14 @@ mod tests {
         let url = encode(&wasm, Alphabet::UrlSafe, false);
         // Splice a `+` into a URL-safe string so it shows both alphabets.
         let mixed = format!("{}+{}", &url[..20], &url[21..]);
-        let err = map_wasm_base64(&mixed, &stub_subst).unwrap_err();
+        let err = map_wasm_base64(&mixed, &stub_map).unwrap_err();
         assert!(matches!(err, Error::Wasm { .. }));
     }
 
     #[test]
     fn non_wasm_base64_returns_none() {
         let not_wasm = base64::engine::general_purpose::STANDARD.encode(b"just some text here");
-        assert_eq!(map_wasm_base64(&not_wasm, &stub_subst).unwrap(), None);
+        assert_eq!(map_wasm_base64(&not_wasm, &stub_map).unwrap(), None);
     }
 
     #[test]
@@ -694,18 +716,68 @@ mod tests {
             return;
         }
 
-        // A module with an export name, a data segment, and a custom section, so
-        // several range kinds are exercised at once.
-        let mut wasm = module_exporting("stomp_add");
+        // A module with an import, an export, a data segment, a `name` section
+        // and another custom section, so every range kind and both tags are
+        // exercised at once.
+        let lp = |s: &[u8]| {
+            let mut v = vec![s.len() as u8];
+            v.extend_from_slice(s);
+            v
+        };
+        let mut wasm = wasm_header();
+        wasm.extend(sec(0x01, &[0x01, 0x60, 0x00, 0x00]));
+        let mut import = vec![0x01];
+        import.extend(lp(b"env"));
+        import.extend(lp(b"__wbg_wisp_close"));
+        import.extend_from_slice(&[0x00, 0x00]);
+        wasm.extend(sec(0x02, &import));
+        wasm.extend(sec(0x03, &[0x01, 0x00]));
+        let mut export = vec![0x02];
+        for name in [&b"stomp_add"[..], b"wisp_frame"] {
+            export.extend(lp(name));
+            export.extend_from_slice(&[0x00, 0x01]);
+        }
+        wasm.extend(sec(0x07, &export));
+        wasm.extend(sec(0x0a, &[0x01, 0x02, 0x00, 0x0b]));
         let mut data_body = vec![0x01, 0x00, 0x41, 0x00, 0x0b];
-        data_body.push(b"epoxy_data".len() as u8);
-        data_body.extend_from_slice(b"epoxy_data");
+        data_body.extend(lp(b"epoxy_data wisp"));
         wasm.extend(sec(0x0b, &data_body));
-        let mut custom_body = vec![0x04];
-        custom_body.extend_from_slice(b"metscramjet");
+        let mut names = lp(b"name");
+        let module_name = lp(b"modwisp");
+        names.push(0x00);
+        names.push(module_name.len() as u8);
+        names.extend(module_name);
+        let mut fn_names = vec![0x01, 0x01];
+        fn_names.extend(lp(b"wisp_fn"));
+        names.push(0x01);
+        names.push(fn_names.len() as u8);
+        names.extend(fn_names);
+        wasm.extend(sec(0x00, &names));
+        let mut custom_body = lp(b"met");
+        custom_body.extend_from_slice(b"scramjet");
         wasm.extend(sec(0x00, &custom_body));
 
-        let mine = wasm_name_ranges(&wasm).unwrap();
+        let mine = wasm_tagged_ranges(&wasm).unwrap();
+        let tagged: Vec<(String, bool)> = mine
+            .iter()
+            .map(|&(a, b, i)| (latin1(&wasm[a..b]), i))
+            .collect();
+        let s = |v: &str| v.to_string();
+        assert_eq!(
+            tagged,
+            [
+                (s("env"), true),
+                (s("__wbg_wisp_close"), true),
+                (s("stomp_add"), true),
+                (s("wisp_frame"), true),
+                (s("epoxy_data wisp"), false),
+                (s("name"), false),
+                (s("modwisp"), false),
+                (s("wisp_fn"), false),
+                (s("met"), false),
+                (s("scramjet"), false),
+            ]
+        );
 
         let dir = std::env::temp_dir();
         let path = dir.join(format!("estrogen-wasm-xcheck-{}.wasm", std::process::id()));
@@ -727,8 +799,25 @@ mod tests {
             "node cross-check failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let reference_ranges: Vec<(usize, usize)> =
+        // Each reference range is `[a, b]`, or `[a, b, "interface"]` for an
+        // import or export name.
+        let reference_ranges: Vec<serde_json::Value> =
             serde_json::from_slice(&out.stdout).expect("parse reference ranges");
+        let reference_ranges: Vec<(usize, usize, bool)> = reference_ranges
+            .iter()
+            .map(|r| {
+                let r = r.as_array().expect("a range is an array");
+                let at = |i: usize| r[i].as_u64().expect("a range bound") as usize;
+                let interface = match r.get(2) {
+                    None => false,
+                    Some(tag) => {
+                        assert_eq!(tag, "interface", "unknown range tag");
+                        true
+                    }
+                };
+                (at(0), at(1), interface)
+            })
+            .collect();
         assert_eq!(mine, reference_ranges, "ranges diverged from the reference");
     }
 

@@ -106,9 +106,14 @@ other custom sections (its error text and debug names). The module's own import
 and export names are renamed only inside `__wbg_` names. Use it for a name an
 app also passes as an option key, such as `wisp` in `{ wisp: url }`, which
 cannot be one of `names`. It leaves the token in every other place, so a longer
-name such as `directWispURL` keeps it; `keep_keys` renames those. Fracital's
-script does this for `wisp`, which is `wasm_names = ["wisp"]`. The default is
-`[]`.
+name such as `directWispURL` keeps it; `keep_keys` renames those. The default
+is `["wisp"]`, the relay name rule of Fracital's script (`RELAY_NAME_RE_G`,
+since Fracital 7be9e2c): `{ wisp: url }` and a plain export `wisp_frame` keep
+`wisp`, and `__wbg_get_epoxyclientoptions_wisp_v2` and a data string
+`wisp gone` get the same substitute in the wasm and in its JS glue. Matching
+ignores case and the substitute keeps the case of each letter, so `Wisp` and
+`WISP` in a data string are renamed too. `wasm_names = []` turns it off. Markup
+outside scripts is not touched by it.
 
 `store_names` and `store_tokens`
 : The IndexedDB and Cache Storage names that take a fixed substitute

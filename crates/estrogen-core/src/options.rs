@@ -212,7 +212,9 @@ pub struct ProxyConfig {
     /// module and its JS glue, and anywhere in the module's data, `name`
     /// section and other custom sections. For a name an app also passes as an
     /// option key, such as `wisp` in `{ wisp: url }`, which cannot be one of
-    /// `names`. Regex fragments, like `names`. Empty by default.
+    /// `names`. Regex fragments, like `names`. Left out, it is `["wisp"]`, the
+    /// reference script's relay name rule (`RELAY_NAME_RE_G`); `[]` turns it
+    /// off.
     pub wasm_names: Vec<String>,
     /// Globs, relative to the dist root, for text files the build scope leaves
     /// as they are: a file type the rename does not rewrite (JSON, plain text,
@@ -362,7 +364,7 @@ impl Default for ProxyConfig {
             .collect(),
             keep: Vec::new(),
             keep_keys: Vec::new(),
-            wasm_names: Vec::new(),
+            wasm_names: vec![s("wisp")],
             keep_files: Vec::new(),
         }
     }
@@ -899,22 +901,25 @@ mod tests {
     fn an_empty_names_list_is_kept_and_wasm_names_load() {
         let path = tmp_file(
             "proxy-off.toml",
-            "[proxy]\nnames = []\nwasm_names = [\"wisp\"]\nkeep_keys = [\"wisp\"]\n",
+            "[proxy]\nnames = []\nwasm_names = []\nkeep_keys = [\"wisp\"]\n",
         );
         let o = Options::from_config(&path).unwrap();
         assert!(
             o.proxy.names.is_empty(),
             "names = [] must not fall back to the defaults"
         );
-        assert_eq!(o.proxy.wasm_names, ["wisp"]);
+        assert!(
+            o.proxy.wasm_names.is_empty(),
+            "wasm_names = [] must not fall back to the defaults"
+        );
         assert_eq!(o.proxy.keep_keys, ["wisp"]);
         fs::remove_file(path).ok();
 
-        // Left out, names is Fracital's list and wasm_names is empty.
+        // Left out, names is Fracital's list and wasm_names is its relay name.
         let path = tmp_file("proxy-default.toml", "[proxy]\nscope = \"vendor\"\n");
         let o = Options::from_config(&path).unwrap();
         assert!(o.proxy.names.iter().any(|n| n == "scramjet"));
-        assert!(o.proxy.wasm_names.is_empty());
+        assert_eq!(o.proxy.wasm_names, ["wisp"]);
         assert!(o.proxy.keep_keys.is_empty());
         fs::remove_file(path).ok();
     }

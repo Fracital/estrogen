@@ -523,9 +523,7 @@ impl<'a, 'e> ProxyVisitor<'a, 'e> {
             .unwrap_or(value.len());
         let blob = &value[marker..blob_end];
         let engine = self.engine;
-        let mapped = match crate::wasm::map_wasm_base64(blob, &|s: &str| {
-            engine.map_proxy_text(s).unwrap_or_else(|_| s.to_string())
-        }) {
+        let mapped = match crate::wasm::map_wasm_base64(blob, &|b: &[u8]| engine.map_wasm(b)) {
             Ok(m) => m,
             Err(e) => {
                 self.error = Some(e);
@@ -1096,6 +1094,90 @@ mod tests {
         assert!(rename_js(Path::new("app.js"), "const a = 'b';", &e)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn glue_and_its_embedded_wasm_take_one_relay_name_map() {
+        // wasm-bindgen glue with its module inline as base64: the module
+        // imports `wbg.__wbg_wisp_close`, exports `wisp_frame`, and holds the
+        // data text `wisp down`. The default relay name rule renames the glue
+        // name on both sides and the data text, and keeps the option key.
+        use base64::Engine as _;
+        let lp = |s: &[u8]| {
+            let mut v = vec![s.len() as u8];
+            v.extend_from_slice(s);
+            v
+        };
+        let sec = |id: u8, body: Vec<u8>| {
+            let mut v = vec![id, body.len() as u8];
+            v.extend(body);
+            v
+        };
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend(sec(1, vec![1, 0x60, 0, 0]));
+        let mut import = vec![1];
+        import.extend(lp(b"wbg"));
+        import.extend(lp(b"__wbg_wisp_close"));
+        import.extend([0, 0]);
+        wasm.extend(sec(2, import));
+        wasm.extend(sec(3, vec![1, 0]));
+        wasm.extend(sec(5, vec![1, 0, 1]));
+        let mut export = vec![1];
+        export.extend(lp(b"wisp_frame"));
+        export.extend([0, 1]);
+        wasm.extend(sec(7, export));
+        wasm.extend(sec(10, vec![1, 2, 0, 0x0b]));
+        let mut data = vec![1, 0, 0x41, 0, 0x0b];
+        data.extend(lp(b"wisp down"));
+        wasm.extend(sec(11, data));
+        let blob = base64::engine::general_purpose::STANDARD.encode(&wasm);
+
+        let src = format!(
+            "const imports = {{ wbg: {{}} }};\n\
+             imports.wbg.__wbg_wisp_close = function () {{}};\n\
+             globalThis.opts = {{ wisp: url }};\n\
+             globalThis.bytes = \"{blob}\";\n"
+        );
+        let o = opts();
+        let engine = ProxyEngine::new(&o.proxy, &o.canaries, o.seed.as_deref()).unwrap();
+        let glue = engine.map_proxy_text("__wbg_wisp_close").unwrap();
+        assert_ne!(glue, "__wbg_wisp_close");
+        let out = run(&src).unwrap();
+        assert!(out.contains(&format!("imports.wbg.{glue} =")), "{out}");
+        assert!(out.contains("wisp: url"), "{out}");
+
+        // The module ships encrypted. Run the glue in node: it decrypts the
+        // module, which links against the renamed import object.
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("SKIP: node not found, cannot link the embedded module");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("estrogen-glue-{}.js", std::process::id()));
+        fs::write(
+            &path,
+            format!(
+                "globalThis.url = 'u';\n{out}\n\
+                 WebAssembly.instantiate(Buffer.from(globalThis.bytes, 'base64'), imports)\
+                 .then(() => process.stdout.write(globalThis.bytes));\n"
+            ),
+        )
+        .unwrap();
+        let linked = Command::new("node").arg(&path).output().unwrap();
+        fs::remove_file(&path).ok();
+        assert!(
+            linked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        let mapped = base64::engine::general_purpose::STANDARD
+            .decode(&linked.stdout)
+            .unwrap();
+        assert_eq!(mapped, engine.map_wasm(&wasm).unwrap());
+        let text = String::from_utf8_lossy(&mapped);
+        assert!(text.contains(&glue), "{text:?}");
+        assert!(text.contains("wisp_frame"), "{text:?}");
+        let wisp = engine.proxy_replacement("wisp").unwrap();
+        assert!(text.contains(&format!("{wisp} down")), "{text:?}");
     }
 
     #[test]
