@@ -279,3 +279,46 @@ fn headerless_vm_output_is_recognized_on_a_repeat_run() {
     ));
     assert_eq!(fs::read_to_string(&path).unwrap(), once);
 }
+
+#[test]
+fn require_vm_reads_what_an_earlier_run_left_in_a_skipped_file() {
+    let dir = TestDir::new();
+    let vm_path = dir.path().join("vm.cjs");
+    let pool_path = dir.path().join("pool.cjs");
+    fs::write(&vm_path, "globalThis.value = 'VM plaintext';").unwrap();
+    fs::write(&pool_path, "globalThis.value = 'pool plaintext';").unwrap();
+    let first = Obfuscator::new(Options {
+        seed: Some(b"earlier-vm".to_vec()),
+        jobs: 1,
+        header: false,
+        no_vm_globs: vec!["pool.cjs".to_string()],
+        ..Options::default()
+    })
+    .unwrap()
+    .obfuscate_dir(dir.path())
+    .unwrap();
+    let not_vm: Vec<_> = first.not_vm().iter().map(|f| f.path.clone()).collect();
+    assert_eq!(not_vm, std::slice::from_ref(&pool_path));
+
+    // The repeat run skips both. The gate still fails the literal pool, and
+    // only that, whether or not the file names a glob this time.
+    for no_vm_globs in [vec![], vec!["pool.cjs".to_string()]] {
+        let repeat = Obfuscator::new(Options {
+            seed: Some(b"earlier-vm".to_vec()),
+            jobs: 1,
+            header: false,
+            require_vm: true,
+            no_vm_globs,
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(dir.path())
+        .unwrap();
+        assert!(repeat
+            .files
+            .iter()
+            .all(|f| matches!(f.status, FileStatus::Skipped(SkipReason::AlreadyProcessed))));
+        let not_vm: Vec<_> = repeat.not_vm().iter().map(|f| f.path.clone()).collect();
+        assert_eq!(not_vm, std::slice::from_ref(&pool_path));
+    }
+}

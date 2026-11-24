@@ -654,11 +654,17 @@ impl Obfuscator {
         let kind = match eligibility(path, Some(&source)) {
             Eligibility::Process(kind) => kind,
             Eligibility::Skip(reason) => {
-                return Ok(Planned::report(FileReport::skipped(
-                    path,
-                    FileKind::classify(path),
-                    reason,
-                )));
+                let kind = FileKind::classify(path);
+                // `--require-vm` reads what the earlier run left in a skipped
+                // script: a VM chunk passes it, a literal pool does not. The
+                // check parses the file, so only that gate pays for it.
+                let earlier_vm = self.options.require_vm
+                    && kind == FileKind::Js
+                    && reason == SkipReason::AlreadyProcessed
+                    && crate::watermark::vm_output(&source);
+                return Ok(Planned::report(
+                    FileReport::skipped(path, kind, reason).with_earlier_vm(earlier_vm),
+                ));
             }
         };
 

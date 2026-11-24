@@ -195,6 +195,8 @@ fn run(cli: &Cli) -> Result<u8, Failed> {
                     Some(FileStatus::Obfuscated) => "  (not obfuscated yet)".to_string(),
                     _ => "  (no pass would change it)".to_string(),
                 }
+            } else if file.is_some_and(|f| matches!(f.status, FileStatus::Skipped(_))) {
+                "  (skipped as already obfuscated, not VM output)".to_string()
             } else {
                 file.and_then(|f| f.protection.as_ref())
                     .map(protection_note)
@@ -354,6 +356,21 @@ mod tests {
         assert_eq!(failed[0].exit, EXIT_UNPROTECTED);
         assert_eq!(failed[0].paths, [PathBuf::from("zz.js")]);
         // The same report from a real run is a success.
+        assert!(gates(&r, false, false, None).is_empty());
+    }
+
+    #[test]
+    fn require_vm_fails_a_skipped_literal_pool_and_passes_a_skipped_vm_chunk() {
+        let r = report(vec![
+            FileReport::skipped("vm.js", FileKind::Js, SkipReason::AlreadyProcessed)
+                .with_earlier_vm(true),
+            FileReport::skipped("pool.js", FileKind::Js, SkipReason::AlreadyProcessed),
+            FileReport::skipped("app.css", FileKind::Other, SkipReason::Policy),
+        ]);
+        let failed = gates(&r, false, true, None);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].exit, EXIT_NOT_VM);
+        assert_eq!(failed[0].paths, [PathBuf::from("pool.js")]);
         assert!(gates(&r, false, false, None).is_empty());
     }
 

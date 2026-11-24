@@ -173,6 +173,16 @@ fn marked_shared_runtime(source: &str) -> bool {
     source == unmarked
 }
 
+/// The code after an output header, or all of `source` when it has none.
+fn after_header(source: &str) -> &str {
+    let start = js_start(source);
+    let text = source[start..].trim_start();
+    text.strip_prefix("/*")
+        .and_then(|s| s.split_once("*/"))
+        .filter(|(body, _)| matches_header(body))
+        .map_or(&source[start..], |(_, rest)| rest)
+}
+
 pub(crate) fn marked_js(source: &str) -> bool {
     let comment = source[js_start(source)..]
         .trim_start()
@@ -180,6 +190,32 @@ pub(crate) fn marked_js(source: &str) -> bool {
         .and_then(|s| s.split_once("*/"))
         .is_some_and(|(body, _)| matches_header(body));
     comment || crate::format::has_generated_decoder(source) || marked_shared_runtime(source)
+}
+
+/// Whether JS that [`marked_js`] recognizes is VM output, read from its code:
+/// the shared runtime module, or a chunk that has a pool decoder and calls a
+/// VM runtime on its program, `$vm(JSON.parse(...))`. The runtime is either
+/// bound inline as `const $vm=(function(){const e=` or imported from the
+/// shared module as `import{V as $vm}from"`. Literal-pool output has the
+/// decoder and no such call. `--require-vm` uses this for skipped files.
+pub(crate) fn vm_output(source: &str) -> bool {
+    if marked_shared_runtime(after_header(source)) {
+        return true;
+    }
+    if !source.contains("(JSON.parse(") || !crate::format::has_generated_decoder(source) {
+        return false;
+    }
+    source.match_indices("(JSON.parse(").any(|(at, _)| {
+        let head = &source[..at];
+        let start = head
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '_')))
+            .map_or(0, |i| i + 1);
+        let name = &head[start..];
+        name.len() > 1
+            && name.starts_with('$')
+            && (source.contains(&format!("const {name}=(function(){{const e="))
+                || source.contains(&format!("import{{V as {name}}}from\"")))
+    })
 }
 
 /// An XML declaration, when present, must remain the first thing in the SVG.
@@ -340,6 +376,31 @@ mod tests {
         let source = apply_header(&generated, None, false);
         assert!(marked_js(&source));
         assert!(!marked_js(&format!("{source}var changed = 1;")));
+    }
+
+    #[test]
+    fn vm_output_is_read_from_the_code_not_the_header() {
+        let shared = crate::vm::shared_runtime_module();
+        assert!(vm_output(&shared));
+        assert!(vm_output(&apply_header(&shared, None, false)));
+        assert!(!vm_output(&format!("{shared}var changed = 1;")));
+
+        let options = |vm| crate::Options {
+            seed: Some(b"vm-output".to_vec()),
+            vm,
+            header: false,
+            ..crate::Options::default()
+        };
+        let source = "globalThis.a = 'hello world';";
+        let chunk = crate::obfuscate_js(source, &options(true)).unwrap().code;
+        assert!(marked_js(&chunk) && vm_output(&chunk), "{chunk}");
+        let pool = crate::obfuscate_js(source, &options(false)).unwrap().code;
+        assert!(marked_js(&pool) && !vm_output(&pool), "{pool}");
+        // A header alone does not make a file VM output.
+        assert!(!vm_output(&format!("/* {MARKER} */{source}")));
+        // Nor does a call shaped like the VM's without its runtime binding.
+        let lookalike = format!("{pool}$abcd(JSON.parse('[]'));");
+        assert!(!vm_output(&lookalike));
     }
 
     #[test]

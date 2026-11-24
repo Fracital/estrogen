@@ -133,9 +133,12 @@ lists the error. See [JSON report](#json-report).
 `--require-vm`
 : Added in 0.5.5. Exit 4 when any JS chunk is protected by something other than
 the bytecode VM: a literal-pool fallback (the VM declined it, it matched
-`--no-vm-glob`, or the VM is off) or a proxy rename. Each such file is listed
-on stderr with the reason, such as `dist/a.js  (literals: decorated class)`.
-The config equivalent is `[options] require_vm = true`.
+`--no-vm-glob`, or the VM is off) or a proxy rename. A chunk skipped as
+already obfuscated is read by its code, so a repeat run over a literal pool
+fails as well. Each such file is listed on stderr with the reason, such as
+`dist/a.js  (literals: decorated class)` or
+`dist/b.js  (skipped as already obfuscated, not VM output)`. The config
+equivalent is `[options] require_vm = true`.
 
 `--max-function-source <n>`
 : Added in 0.5.5. Exit 5 when the VM chunks turn more than `n` functions into

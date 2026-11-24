@@ -11,20 +11,6 @@ npm), `released`.
 
 ## Open
 
-### 55. `--require-vm` passes a JS file skipped as already obfuscated
-
-- Found by: Fracital, 0.5.7 re-gate on b8ad71a, 2026-11-24.
-- Symptom: with bug 54, 14 Fracital vendor files were skipped with the reason
-  `already obfuscated` and never reached the VM, and `--require-vm` still
-  exited 0. Only Fracital's canary list caught the plain strings.
-- Cause: `Report::not_vm` counts only files a pass protected. A skipped file
-  has no protection, so the gate never sees it, whether the earlier run left a
-  VM chunk or a literal pool.
-- Plan: under `--require-vm`, fail a skipped JS file unless its text is a VM
-  chunk or the shared runtime. That needs a detector for the VM's output shape,
-  which waits on the VM work in progress.
-- State: open.
-
 ### 56. The proxy and wasm passes trail the Fracital reference
 
 - Found by: estrogen `cargo test` after the Fracital checkout moved to
@@ -749,3 +735,24 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   in Node) and the legacy header sequence. Fracital's real `npm run build` on
   b8ad71a passes every gate with the fixed CLI: 239/239 VM, 0 leaks across 71
   canaries, every reference resolves.
+
+### 55. `--require-vm` passes a JS file skipped as already obfuscated
+
+- Found by: Fracital, 0.5.7 re-gate on b8ad71a, 2026-11-24.
+- Symptom: with bug 54, 14 Fracital vendor files were skipped with the reason
+  `already obfuscated` and never reached the VM, and `--require-vm` still
+  exited 0. Only Fracital's canary list caught the plain strings.
+- Cause: `Report::not_vm` counts only files a pass protected. A skipped file
+  has no protection, so the gate never sees it, whether the earlier run left a
+  VM chunk or a literal pool.
+- Fix: on main, not yet on npm. Under `require_vm`, a JS file skipped as
+  already obfuscated is read by its code: `watermark::vm_output` accepts the
+  shared runtime and a chunk with a pool decoder that calls a VM runtime bound
+  as `const $vm=(function(){const e=` or imported as `import{V as $vm}from"`.
+  The pool decoder alone does not count, since VM chunks carry one too.
+  `FileReport::earlier_vm` holds the answer and `Report::not_vm` fails the
+  file without it. The CLI lists such a file as
+  `(skipped as already obfuscated, not VM output)`. Tests: a watermark unit
+  test (VM, pool, header alone, lookalike call), a repeat run in
+  `header_recognition.rs` that fails only the literal pool, and a CLI gate
+  test. A real repeat run exits 0 over VM output and 4 with one pool file.

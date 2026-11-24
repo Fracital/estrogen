@@ -110,6 +110,10 @@ pub struct FileReport {
     /// How it was protected, for an obfuscated file or a vendored file that
     /// was obfuscated on the way in. `None` otherwise.
     pub protection: Option<Protection>,
+    /// For a JS file skipped as already obfuscated in a `require_vm` run,
+    /// whether its code is VM output from the earlier run rather than a
+    /// literal pool. False for any other file.
+    pub earlier_vm: bool,
 }
 
 impl FileReport {
@@ -122,6 +126,7 @@ impl FileReport {
             stringified: Vec::new(),
             plain_names: Vec::new(),
             protection: None,
+            earlier_vm: false,
         }
     }
 
@@ -140,6 +145,7 @@ impl FileReport {
             stringified: Vec::new(),
             plain_names: Vec::new(),
             protection: None,
+            earlier_vm: false,
         }
     }
 
@@ -152,6 +158,7 @@ impl FileReport {
             stringified: Vec::new(),
             plain_names: Vec::new(),
             protection: None,
+            earlier_vm: false,
         }
     }
 
@@ -166,7 +173,14 @@ impl FileReport {
             stringified: Vec::new(),
             plain_names: Vec::new(),
             protection: None,
+            earlier_vm: false,
         }
+    }
+
+    /// Record whether a JS file skipped as already obfuscated is VM output.
+    pub fn with_earlier_vm(mut self, vm: bool) -> Self {
+        self.earlier_vm = vm;
+        self
     }
 
     /// Whether this file was considered for processing (not skipped).
@@ -284,12 +298,19 @@ impl Report {
     }
 
     /// The JS files that were protected but not by the VM: a literal-pool
-    /// fallback or a proxy rename. `--require-vm` fails on these.
+    /// fallback or a proxy rename, from this run or, for a file skipped as
+    /// already obfuscated, from the earlier one. `--require-vm` fails on these.
     pub fn not_vm(&self) -> Vec<&FileReport> {
         self.files
             .iter()
-            .filter(|f| f.kind == FileKind::Js && f.is_protected())
-            .filter(|f| !f.protection.as_ref().is_some_and(Protection::is_vm))
+            .filter(|f| f.kind == FileKind::Js)
+            .filter(|f| {
+                if f.is_protected() {
+                    !f.protection.as_ref().is_some_and(Protection::is_vm)
+                } else {
+                    f.status == FileStatus::Skipped(SkipReason::AlreadyProcessed) && !f.earlier_vm
+                }
+            })
             .collect()
     }
 
