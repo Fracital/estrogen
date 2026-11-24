@@ -151,23 +151,35 @@ as finished without testing the actual framework integrations.
   The VM's TypeError messages match V8 for calls and constructs of a
   non-function, property reads of null and undefined, array destructuring of a
   non-iterable (declarations, assignments, nested patterns, parameters and
-  `for...of` heads), object destructuring of null and undefined, and `yield*`
-  on a non-iterable in sync and async generators.
-  `crates/estrogen-core/src/vm/call_site.rs` ports V8's `CallPrinter`, and each
-  label rides in the per-function `e` map with the site that throws it.
-  `tests/vm_error_message_parity.rs` compares the class and exact message of
-  360 cases against native Node, with callable names kept and dropped. A
-  chunk that drops callable names also leaves out any label that spells one,
-  so 30 cases such as `const [a] = f()` (V8: "f is not a function or its
-  return value is not iterable") get V8's typed fallback ("object is not
-  iterable (cannot read property Symbol(Symbol.iterator))") there. The name
-  check is not scope aware: a non-callable binding that shares a name with a
-  callable one loses its label too. Object destructuring gained one opcode,
-  `REQUIRE_OBJECT`: before it, `const {} = null` and `const { ...r } = null`
-  did not throw, and a computed key ran before the null check. Labels over
-  128 characters and a binary operator V8 folds at parse time (`(1 + 2)()`)
-  use the typed fallback, and spread (`[...x]`, `f(...x)`) messages are not
-  covered. Direct eval still declines to the literal-pool pass. Every `break`,
+  `for...of` heads), object destructuring of null and undefined, `yield*` on a
+  non-iterable in sync and async generators, spread of a non-iterable in
+  array literals, calls, constructs and `super(...)`, the iterator protocol's
+  checks (`Iterator result 1 is not an object`, a `next`, `throw` or `return`
+  that is not callable, `The iterator does not provide a 'throw' method.`),
+  a class constructor called without `new`, `this` before `super()`, a
+  derived constructor that returns a primitive, and private member access
+  (`#p in 1`, a getter-only or setter-only accessor, a private method write).
+  `crates/estrogen-core/src/vm/call_site.rs` ports V8's `CallPrinter` and the
+  parser's constant folding, so `(1 + 2)()` reads "3 is not a function".
+  Each label sits once in the program's `L` table, and a function's `e`
+  string gives each site opcode the label's index, in code order with no
+  offsets. `tests/vm_error_message_parity.rs` compares the class and exact
+  message of 443 cases against native Node, with callable names kept and
+  dropped. A chunk that drops callable names also leaves out any label that
+  prints a reference to a function or class binding, resolved by scope, so
+  36 cases such as `const [a] = f()` (V8: "f is not a function or its return
+  value is not iterable") get V8's typed fallback ("object is not iterable
+  (cannot read property Symbol(Symbol.iterator))") there, and a class called
+  without `new` reads "Class constructors cannot be invoked without 'new'".
+  Object destructuring gained one opcode, `REQUIRE_OBJECT`: before it,
+  `const {} = null` and `const { ...r } = null` did not throw, and a computed
+  key ran before the null check. Labels over 128 characters use the typed
+  fallback. Still unmatched: a temporal dead zone read names no binding,
+  `super(...x)` under a parent with a default constructor throws where V8
+  does not, `new` of a class that extends `null` does not throw, `extends` a
+  non-constructor throws the prototype error instead of V8's, a parameter
+  default that reads a later parameter (`function f(a = b, b)`) reads the
+  outer `b`, and array destructuring does not close an unfinished iterator. Direct eval still declines to the literal-pool pass. Every `break`,
   `continue` and `return` that crosses finally blocks or open iterators, or
   leaves a finally body, now compiles; `tests/vm_abrupt_completion_parity.rs`
   checks 110 such programs against native Node, including `return()` call

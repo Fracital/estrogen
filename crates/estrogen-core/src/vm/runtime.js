@@ -678,6 +678,8 @@
 		return scope;
 	}
 	const TDZ_READ = 'Cannot access a lexical binding before initialization';
+	const SUPER_FIRST =
+		"Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
 	// A derived-class constructor's `this` is uninitialized until super() runs.
 	// The frame holds this sentinel until SUPER_CALL constructs the instance.
 	const THIS_TDZ = {};
@@ -693,10 +695,10 @@
 	}
 
 	// V8's TypeError text for a failed call, construct or iteration. The
-	// compiler records, per opcode site, a constant-pool label (the source
-	// expression as V8 prints it) times 8 plus an index into ERROR_TAILS. A
-	// site without a record gets V8's fallback: the value's type, and the
-	// value itself for null, booleans, numbers and strings.
+	// compiler records, per opcode site, a label (the source expression as V8
+	// prints it) and an index into ERROR_TAILS; frame.errorSites(pc) returns
+	// them. A site without a record gets V8's fallback: the value's type, and
+	// the value itself for null, booleans, numbers and strings.
 	const ERROR_TAILS = [
 		' is not a function',
 		' is not a constructor',
@@ -720,24 +722,54 @@
 	// Tail 7 is an array pattern under an object pattern property, which V8
 	// reports as a failed destructure when the value is null or undefined. An
 	// empty label there stands for the fallback name.
+	// Tail 8 is the last argument of a call or construct spread, which V8
+	// iterates in CallWithSpread with its own messages.
 	const siteError = (frame, consts, back, v, tail) => {
-		const site = frame.errorSites?.[frame.pc - back];
+		const site = frame.errorSites?.(frame.pc - back);
 		let label = callSite(v);
 		if (site !== undefined) {
-			label = consts[site >> 3] || label;
-			tail = site & 7;
+			label = site[0] || label;
+			tail = site[1];
 		}
 		return new TypeError(
 			tail < 7
 				? label + ERROR_TAILS[tail]
-				: v == null
-					? "Cannot destructure property 'Symbol(Symbol.iterator)' of '" +
-						label +
-						"' as it is " +
-						v +
-						'.'
-					: label + ERROR_TAILS[4],
+				: tail > 7
+					? v == null
+						? label + ' is not iterable (cannot read property ' + v + ')'
+						: 'Spread syntax requires ...iterable[Symbol.iterator] to be a function'
+					: v == null
+						? "Cannot destructure property 'Symbol(Symbol.iterator)' of '" +
+							label +
+							"' as it is " +
+							v +
+							'.'
+						: label + ERROR_TAILS[4],
 		);
+	};
+	// GetIterator(value, sync), with the site's TypeError for a value that has
+	// no callable Symbol.iterator.
+	const openIterator = (frame, consts, value) => {
+		let method;
+		if (
+			value == null ||
+			typeof (method = value[Symbol.iterator]) !== 'function'
+		)
+			throw siteError(frame, consts, 1, value, 4);
+		const iterator = nativeReflectApply(method, value, []);
+		if (!isObject(iterator))
+			throw new TypeError(
+				'Result of the Symbol.iterator method is not an object',
+			);
+		return iterator;
+	};
+	// One call of an iterator's next (or return) method, with IteratorNext's
+	// checks in V8's words.
+	const step = (method, iterator, args = []) => {
+		if (typeof method !== 'function') throw notCallable(method);
+		const result = nativeReflectApply(method, iterator, args);
+		if (!isObject(result)) throw resultError(result);
+		return result;
 	};
 	const callee = (frame, consts, back, fn) => {
 		if (typeof fn !== 'function') throw siteError(frame, consts, back, fn, 0);
@@ -765,12 +797,6 @@
 	// `super` reads and writes go through the prototype of the method's home
 	// object, read at the access as V8 does, with `this` as the receiver. Each
 	// helper goes with the handlers its marker names when a chunk uses none.
-	// Pruned with SUPER_BASE SUPER_GET
-	const superThis = () => {
-		return new ReferenceError(
-			"Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
-		);
-	};
 	// Pruned with SUPER_GET SUPER_GET_DYN SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
 	const superBase = (home, key, reading) => {
 		const base = getPrototypeOf(home);
@@ -908,10 +934,7 @@
 		frame.stack.push(false);
 	};
 	HANDLERS[OP_PUSH_THIS] = (frame) => {
-		if (frame.thisVal === THIS_TDZ)
-			throw new ReferenceError(
-				"Must call super constructor before accessing 'this'",
-			);
+		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 		frame.stack.push(frame.thisVal);
 	};
 
@@ -1269,15 +1292,15 @@
 		// or the class itself (a static member brands the class, a function).
 		if (!e || !e.map.has(obj))
 			throw new TypeError(
-				'Cannot read private member ' +
-					pn +
-					' from an object whose class did not declare it',
+				e?.brand
+					? 'Receiver must be ' + e.brand
+					: 'Cannot read private member ' +
+							pn +
+							' from an object whose class did not declare it',
 			);
 		if (e.kind === 'accessor') {
 			if (!e.get)
-				throw new TypeError(
-					'Cannot read private member ' + pn + ' which has no getter',
-				);
+				throw new TypeError("'" + pn + "' was defined without a getter");
 			s.push(e.get.call(obj));
 			return;
 		}
@@ -1291,20 +1314,18 @@
 		const e = frame.privs && frame.privs[pn];
 		if (!e || !e.map.has(obj))
 			throw new TypeError(
-				'Cannot write private member ' +
-					pn +
-					' to an object whose class did not declare it',
+				e?.brand
+					? 'Receiver must be ' + e.brand
+					: 'Cannot write private member ' +
+							pn +
+							' to an object whose class did not declare it',
 			);
 		if (e.kind === 'accessor') {
 			if (!e.set)
-				throw new TypeError(
-					'Cannot write private member ' + pn + ' which has no setter',
-				);
+				throw new TypeError("'" + pn + "' was defined without a setter");
 			e.set.call(obj, v);
 		} else if (e.kind === 'method') {
-			throw new TypeError(
-				'Cannot write private member ' + pn + ' which is a method',
-			);
+			throw new TypeError("Private method '" + pn + "' is not writable");
 		} else {
 			e.map.set(obj, v);
 		}
@@ -1315,6 +1336,10 @@
 		const obj = s.pop();
 		const pn = consts[arg];
 		const e = frame.privs && frame.privs[pn];
+		if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function'))
+			throw new TypeError(
+				"Cannot use 'in' operator to search for '" + pn + "' in " + String(obj),
+			);
 		s.push(!!(e && e.map.has(obj)));
 	};
 	HANDLERS[OP_SET_PROP_DYN] = (frame) => {
@@ -1699,7 +1724,7 @@
 	// index with a low strict bit: a failed write throws in strict code and is
 	// silent in sloppy code.
 	HANDLERS[OP_SUPER_BASE] = (frame) => {
-		if (frame.thisVal === THIS_TDZ) throw superThis();
+		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 		frame.stack.push(frame.home);
 	};
 	HANDLERS[OP_SUPER_SET] = (frame, arg, consts) => {
@@ -1719,7 +1744,7 @@
 		superPutDyn(frame, 0);
 	};
 	HANDLERS[OP_SUPER_GET] = (frame, arg, consts) => {
-		if (frame.thisVal === THIS_TDZ) throw superThis();
+		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 		const key = consts[arg];
 		frame.stack.push(
 			Reflect.get(superBase(frame.home, key, 1), key, frame.thisVal),
@@ -1801,18 +1826,28 @@
 			configurable: true,
 		});
 	};
-	HANDLERS[OP_ARR_SPREAD] = (frame) => {
+	HANDLERS[OP_ARR_SPREAD] = (frame, arg, consts) => {
 		const s = frame.stack;
-		const values = s.pop();
+		const iterator = openIterator(frame, consts, s.pop());
 		const arr = s[s.length - 1];
-		for (const value of values) {
+		const next = iterator.next;
+		if (typeof next !== 'function') {
+			// V8 words an uncallable next as the spread's iteration error, or
+			// in a call's last argument as the callee not being a function.
+			const site = frame.errorSites?.(frame.pc - 1);
+			if (site?.[1] > 7)
+				throw new TypeError(
+					(frame.errorSites(frame.pc)?.[0] || callSite(next)) + ERROR_TAILS[0],
+				);
+			throw siteError(frame, consts, 1, next, 0);
+		}
+		for (let item; !(item = step(next, iterator)).done;)
 			Object.defineProperty(arr, arr.length, {
-				value,
+				value: item.value,
 				writable: true,
 				enumerable: true,
 				configurable: true,
 			});
-		}
 	};
 	HANDLERS[OP_OBJ_EMPTY] = (frame) => {
 		frame.stack.push({});
@@ -1995,42 +2030,14 @@
 	// Iterator records cache the next method once, as GetIterator does. Their
 	// close method implements IteratorClose for exceptional loop completion.
 	HANDLERS[OP_GET_ITERATOR] = (frame, arg, consts) => {
-		const value = frame.stack.pop();
-		let iteratorMethod;
-		if (
-			value == null ||
-			typeof (iteratorMethod = value[Symbol.iterator]) !== 'function'
-		)
-			throw siteError(frame, consts, 1, value, 4);
-		const iterator = nativeReflectApply(iteratorMethod, value, []);
-		if (
-			iterator == null ||
-			(typeof iterator !== 'object' && typeof iterator !== 'function')
-		)
-			throw new TypeError(
-				'Result of the Symbol.iterator method is not an object',
-			);
+		const iterator = openIterator(frame, consts, frame.stack.pop());
 		const next = iterator.next;
 		frame.stack.push({
-			nextStep() {
-				const item = nativeReflectApply(next, iterator, []);
-				if (
-					item == null ||
-					(typeof item !== 'object' && typeof item !== 'function')
-				)
-					throw new TypeError('Iterator result must be an object');
-				return item;
-			},
+			nextStep: () => step(next, iterator),
 			close(originalError, isThrow) {
 				try {
 					const method = iterator.return;
-					if (method == null) return;
-					const result = nativeReflectApply(method, iterator, []);
-					if (
-						result == null ||
-						(typeof result !== 'object' && typeof result !== 'function')
-					)
-						throw new TypeError('Iterator return must return an object');
+					if (method != null) step(method, iterator);
 				} catch (error) {
 					if (!isThrow) throw error;
 				}
@@ -2364,12 +2371,10 @@
 		// accumulator is arithmetic, not 32-bit bitwise, so an operand up to 2^53
 		// decodes exactly.
 		const functions = program.f;
-		for (const d of functions) {
-			const bin = atob(d.c);
-			const code = [];
-			let i = 0;
-			let small = true;
-			while (i < bin.length) {
+		const unpack = (text) => {
+			const bin = atob(text);
+			const out = [];
+			for (let i = 0; i < bin.length;) {
 				let val = 0;
 				let mul = 1;
 				let byte;
@@ -2378,12 +2383,15 @@
 					val += (byte & 0x7f) * mul;
 					mul *= 128;
 				} while (byte & 0x80);
-				if (val > 0x7fffffff) small = false;
-				code.push(val);
+				out.push(val);
 			}
+			return out;
+		};
+		for (const d of functions) {
+			const code = unpack(d.c);
 			// An Int32Array reads faster than a number array in the dispatch
 			// loop. An operand past 2^31 keeps the array, which holds it exactly.
-			d.c = small ? Int32Array.from(code) : code;
+			d.c = code.every((v) => v <= 0x7fffffff) ? Int32Array.from(code) : code;
 		}
 		// The layout is a single number, the hashed seed. Rebuild the per-build
 		// byte assignment from it with the same mulberry32 and Fisher-Yates the
@@ -2527,6 +2535,55 @@
 				code[p] = (op << 8) | infoByByte[op];
 				p = q;
 			}
+		}
+		// A function's error sites ship as base64 varints, one per SITE_OPS
+		// opcode in code order (see program.rs): 0 for none, else the rank of
+		// its label in program.L plus one, times 2, plus 1 when a message tail
+		// follows. The function's first error maps them to code offsets.
+		const SITE_OPS = [
+			OP_CALL,
+			OP_CALL_METHOD,
+			OP_CALL_APPLY,
+			OP_CALL_METHOD_APPLY,
+			OP_NEW,
+			OP_NEW_APPLY,
+			OP_GET_ITERATOR,
+			OP_GET_ASYNC_ITERATOR,
+			OP_YIELD_STAR,
+			OP_ARR_SPREAD,
+			OP_SUPER_CALL_APPLY,
+		];
+		const siteByte = new Uint8Array(tableSize);
+		for (const op of SITE_OPS) siteByte[slots[op]] = 1;
+		for (const d of functions) {
+			const packed = d.e;
+			if (packed === undefined) continue;
+			let byPc;
+			d.e = (pc) => {
+				if (!byPc) {
+					byPc = new Map();
+					const v = [];
+					for (let i = 0, val = 0, mul = 1, c; i < packed.length;) {
+						c = packed.charCodeAt(i++);
+						c -= c > 92 ? 36 : 35;
+						val += (c & 31) * mul;
+						mul *= 32;
+						if (c < 32) {
+							v.push(val);
+							val = 0;
+							mul = 1;
+						}
+					}
+					const code = d.c;
+					for (let p = 0, n = 0, w; n < v.length; p += 1 + (w & 3)) {
+						w = code[p];
+						if (!siteByte[w >> 8]) continue;
+						const x = v[n++];
+						if (x) byPc.set(p, [program.L[(x >> 1) - 1], x & 1 ? v[n++] : 0]);
+					}
+				}
+				return byPc.get(pc);
+			};
 		}
 
 		// The class fields are positional, not an options object, so a call
@@ -2796,7 +2853,11 @@
 				const nt = new.target;
 				if (!nt)
 					throw new TypeError(
-						'Class constructor cannot be invoked without new',
+						desc.name
+							? 'Class constructor ' +
+									desc.name +
+									" cannot be invoked without 'new'"
+							: "Class constructors cannot be invoked without 'new'",
 					);
 				if (hasSuper) {
 					// A derived class's `this` comes from super(); an implicit
@@ -2828,10 +2889,11 @@
 					) {
 						return value;
 					}
-					if (f.thisVal === THIS_TDZ)
-						throw new ReferenceError(
-							'Must call super constructor in derived class before returning',
+					if (value !== undefined)
+						throw new TypeError(
+							'Derived constructors may only return object or undefined',
 						);
+					if (f.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 					return f.thisVal;
 				}
 				initInstanceFields(this);
@@ -2917,6 +2979,11 @@
 					// get/set and brands the instance with a sentinel.
 					const home = method.static ? Class : proto;
 					const e = privEnv[method.priv];
+					// V8 words a failed brand check of a method or accessor
+					// after its class: "Receiver must be (an instance of) class C".
+					e.brand =
+						(method.static ? 'class ' : 'an instance of class ') +
+						(desc.name || 'anonymous');
 					const list = method.static ? staticPrivs : instancePrivs;
 					if (kind === 'method') {
 						const fn = privFn(def, home, method.priv);
@@ -3181,9 +3248,7 @@
 							continue;
 						case 11:
 							if (frame.thisVal === THIS_TDZ)
-								throw new ReferenceError(
-									"Must call super constructor before accessing 'this'",
-								);
+								throw new ReferenceError(SUPER_FIRST);
 							stack.push(frame.thisVal);
 							continue;
 						case 12:
@@ -3443,21 +3508,7 @@
 				}
 				if (sig.type === SIG_YIELD) return { value: sig.value, done: false };
 				if (sig.type === SIG_YIELD_STAR) {
-					const value = sig.value;
-					let method;
-					if (
-						value == null ||
-						typeof (method = value[Symbol.iterator]) !== 'function'
-					)
-						throw siteError(frame, consts, 1, value, 4);
-					delegate = nativeReflectApply(method, value, []);
-					if (
-						delegate == null ||
-						(typeof delegate !== 'object' && typeof delegate !== 'function')
-					)
-						throw new TypeError(
-							'Result of the Symbol.iterator method is not an object',
-						);
+					delegate = openIterator(frame, consts, sig.value);
 					return driveDelegate(undefined, 'next');
 				}
 				done = true;
@@ -3485,41 +3536,28 @@
 				let result;
 				try {
 					if (mode === 'throw') {
-						const thrower = delegate.throw;
-						if (thrower == null) {
-							const closer = delegate.return;
-							if (closer != null) nativeReflectApply(closer, delegate, []);
-							delegate = null;
-							return resumeFrame(
-								new TypeError('The iterator does not provide a throw method'),
-								'throw',
-							);
+						const thrower = getMethod(delegate, 'throw');
+						if (!thrower) {
+							// IteratorClose, then V8's TypeError for the missing throw.
+							const closer = getMethod(delegate, 'return');
+							if (closer) step(closer, delegate);
+							throw new TypeError(NO_THROW_METHOD);
 						}
-						result = nativeReflectApply(thrower, delegate, [value]);
+						result = step(thrower, delegate, [value]);
 					} else if (mode === 'return') {
-						const closer = delegate.return;
-						if (closer == null) {
+						const closer = getMethod(delegate, 'return');
+						if (!closer) {
 							delegate = null;
 							return returnFromFrame(value);
 						}
-						result = nativeReflectApply(closer, delegate, [value]);
+						result = step(closer, delegate, [value]);
 					} else {
-						result = nativeReflectApply(delegate.next, delegate, [value]);
+						result = step(delegate.next, delegate, [value]);
 					}
 				} catch (error) {
+					// Each TypeError above is thrown at the yield*, inside the body.
 					delegate = null;
 					return resumeFrame(error, 'throw');
-				}
-				if (
-					result == null ||
-					(typeof result !== 'object' && typeof result !== 'function')
-				) {
-					// The TypeError is thrown at the yield*, inside the body.
-					delegate = null;
-					return resumeFrame(
-						new TypeError('Iterator result must be an object'),
-						'throw',
-					);
 				}
 				if (result.done) {
 					delegate = null;

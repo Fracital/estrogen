@@ -71,12 +71,18 @@ does not emit yet. The keys are single characters and a default field is left
 out, to keep the encrypted payload small: `l`=layout, `k`=consts, `f`=functions,
 `m`=mainIndex (omitted when 0); a function is `c`=code, `n`=name, `a`=isAsync,
 `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy, each omitted when false,
-null, or 0. An optional `e` map gives the bytecode offset of a call,
-construct, `GET_ITERATOR`, `GET_ASYNC_ITERATOR` or `yield*` site to its error
-label: the constant-pool index of the source text V8 prints, times 8, plus a
-message tail (0 "is not a function", 1 "is not a constructor", 2 to 7 the
-iterator forms). The runtime reads it only when that instruction throws, to
-word the TypeError as V8 does; an old program without `e` still loads. Object
+null, or 0. Error labels, the source text V8 prints in a TypeError, sit once
+each in a program-level `L` array, most used first. A function's optional `e`
+string is base64 varints, one per site opcode in code order (`SITE_OPS` in
+`program.rs`: the calls and constructs, `GET_ITERATOR`, `GET_ASYNC_ITERATOR`,
+`YIELD_STAR`, `ARR_SPREAD` and `SUPER_CALL_APPLY`), with trailing zeros cut.
+An entry is 0 for no label, or the label's index in `L` plus one, times 2,
+plus 1 when a message tail follows as its own varint (0 "is not a function",
+1 "is not a constructor", 2 to 7 the iterator forms, 8 a lone spread
+argument). The entries carry no code offsets: the runtime maps them to
+offsets by walking the function's code on its first error, and reads them
+only when one of those instructions throws, to word the TypeError as V8
+does. Object
 destructuring adds one opcode, `REQUIRE_OBJECT`, whose operand is a label
 constant times 4 plus a form. It checks the value before the first property is
 read, so `const {} = null` and `({ ...r } = null)` throw, and throw before a

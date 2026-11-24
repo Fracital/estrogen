@@ -186,11 +186,13 @@ pub fn compile_program(
         export_writes: Vec::new(),
         module_names,
         keep_names: names_observable(program),
-        callable_names: callable_names(program),
+        callable_references: callable_references(program),
         strict: false,
         classic: None,
         sources,
         call_site: None,
+        labels: Vec::new(),
+        label_index: HashMap::new(),
     };
     let main_index = c.compile_main(program, known_module)?;
     Ok(VmProgram {
@@ -205,6 +207,7 @@ pub fn compile_program(
         env_consts: Vec::new(),
         export_consts: Vec::new(),
         import_consts: Vec::new(),
+        labels: c.labels,
     })
 }
 
@@ -347,10 +350,12 @@ struct Compiler {
     /// the empty string, which nothing observes. When true, names are kept so
     /// reflection keeps working.
     keep_names: bool,
-    /// The names of the chunk's function and class bindings. While
-    /// `keep_names` is false, an error label that spells one of them is left
-    /// out, so the program carries no callable name through its labels either.
-    callable_names: std::collections::HashSet<String>,
+    /// The source offsets of the identifier references that read one of the
+    /// chunk's function or class bindings. While `keep_names` is false, an
+    /// error label that prints one of them is left out, so the program carries
+    /// no callable name through its labels either. A binding of another kind
+    /// that shares the name keeps its labels.
+    callable_references: std::collections::HashSet<u32>,
     /// Whether the chunk runs in strict mode: a module is always strict, and a
     /// classic script with a top-level `"use strict"` is too. In a sloppy chunk a
     /// plain function call binds `this` to the global object, not undefined, so
@@ -371,6 +376,9 @@ struct Compiler {
     /// value feeds an iteration that changes V8's message (see
     /// [`Compiler::compile_iterated_operand`]). Taken by the first call site.
     call_site: Option<CallLabel>,
+    /// The error labels the sites name, each once, and their indices.
+    labels: Vec<String>,
+    label_index: HashMap<String, usize>,
 }
 
 /// How the next call or construct names itself in its TypeError: the label
@@ -381,8 +389,8 @@ struct CallLabel {
     tail: u8,
 }
 
-// Indices into the runtime's ERROR_TAILS. A site records its label constant
-// index times 8 plus one of these.
+// Indices into the runtime's ERROR_TAILS. A site records its label index
+// times 16 plus one of these.
 const TAIL_CALL: u8 = 0;
 const TAIL_NEW: u8 = 1;
 const TAIL_ITER: u8 = 2;
@@ -393,6 +401,8 @@ const TAIL_CALL_ASYNC: u8 = 6;
 /// An array pattern under an object pattern property: a destructure message
 /// for null and undefined, else the no-load message.
 const TAIL_PROPERTY_ITER: u8 = 7;
+/// The lone spread in the last argument of a call or construct.
+const TAIL_SPREAD_CALL: u8 = 8;
 
 /// The label V8 gives the value of a `for...of` declaration head.
 const FOR_LABEL: &str = ".for";
@@ -3135,7 +3145,14 @@ impl Compiler {
                             self.emit0("POP");
                         }
                         ArrayExpressionElement::SpreadElement(spread) => {
-                            self.compile_expr(&spread.argument)?;
+                            let call = CallLabel {
+                                label: None,
+                                tail: TAIL_CALL_ITER,
+                            };
+                            self.compile_iterated_operand(&spread.argument, Some(call), None)?;
+                            if let Some((label, tail)) = array_spread_label(&spread.argument) {
+                                self.note_site(&label, tail);
+                            }
                             self.emit0("ARR_SPREAD");
                         }
                         other => {
@@ -4128,6 +4145,9 @@ impl Compiler {
                 if spread {
                     // The arguments were gathered into one array; construct the
                     // superclass by applying it, the same as a spread call or new.
+                    // A spread whose iterator has no callable next names the
+                    // call, which V8 prints as `super`.
+                    self.note_site("super", TAIL_CALL);
                     self.emit0("SUPER_CALL_APPLY");
                 } else {
                     self.emit1("SUPER_CALL", argc as i64);
@@ -4438,16 +4458,27 @@ impl Compiler {
     }
 
     fn compile_args(&mut self, args: &[Argument<'_>]) -> R<(usize, bool)> {
-        let spread = args
+        let spreads = args
             .iter()
-            .any(|arg| matches!(arg, Argument::SpreadElement(_)));
+            .filter(|arg| matches!(arg, Argument::SpreadElement(_)))
+            .count();
+        let spread = spreads > 0;
         if spread {
             self.emit0("ARR_EMPTY");
         }
-        for arg in args {
+        for (i, arg) in args.iter().enumerate() {
             match arg {
                 Argument::SpreadElement(element) => {
                     self.compile_expr(&element.argument)?;
+                    // V8 runs a lone spread in the last position through
+                    // CallWithSpread, which words its own errors. Any other
+                    // spread builds an array first and reports by type.
+                    if spreads == 1 && i + 1 == args.len() {
+                        let label = call_site::render(&element.argument)
+                            .and_then(|label| self.finish_label(&label))
+                            .unwrap_or_default();
+                        self.record_site(label, TAIL_SPREAD_CALL);
+                    }
                     self.emit0("ARR_SPREAD");
                 }
                 other => {
@@ -4585,8 +4616,8 @@ impl Compiler {
     /// `label` as shipped, or `None` when it prints a callable name the
     /// program drops.
     fn finish_label(&self, label: &str) -> Option<String> {
-        call_site::finish(label, |name| {
-            !self.keep_names && self.callable_names.contains(name)
+        call_site::finish(label, |_, offset| {
+            !self.keep_names && self.callable_references.contains(&offset)
         })
     }
 
@@ -4597,13 +4628,22 @@ impl Compiler {
         let Some(label) = self.finish_label(label) else {
             return;
         };
-        let constant = self.consts.add_str(&label);
+        self.record_site(label, tail);
+    }
+
+    /// Record `label`, as shipped, for the opcode emitted next.
+    fn record_site(&mut self, label: String, tail: u8) {
+        let next = self.labels.len();
+        let index = *self.label_index.entry(label.clone()).or_insert(next);
+        if index == next {
+            self.labels.push(label);
+        }
         let pc = self.code_len();
         self.fns
             .last_mut()
             .expect("frame")
             .error_sites
-            .push((pc, constant * 8 + tail as usize));
+            .push((pc, index * 16 + tail as usize));
     }
 
     fn note_call(&mut self, site: &Option<(String, u8)>) {
@@ -4632,8 +4672,12 @@ impl Compiler {
     /// needs no check: the read throws that message itself.
     fn require_object(&mut self, source: &ObjectSource, first: FirstProperty) {
         let named = |key: &str, label: &str| format!("property '{key}' of '{label}'");
-        let first_key = match &first {
-            FirstProperty::Named(key) => Some(key.clone()),
+        // The key the typed fallback names: the first property's, or for a
+        // nested pattern with no named first property, the outer key it sits
+        // under.
+        let first_key = match (&first, source) {
+            (FirstProperty::Named(key), _) => Some(key.clone()),
+            (FirstProperty::Bare, ObjectSource::Property(key, _)) => key.clone(),
             _ => None,
         };
         let (text, form) = match (source, first) {
@@ -5799,21 +5843,34 @@ fn assigns_anonymous_callable(program: &Program<'_>) -> bool {
     scan.0
 }
 
-/// The binding names of every function and class in `program`: declarations,
-/// named expressions, and variables initialized with a function, arrow or
-/// class.
-fn callable_names(program: &Program<'_>) -> std::collections::HashSet<String> {
-    struct Scan(std::collections::HashSet<String>);
-    impl<'a> Visit<'a> for Scan {
+/// The source offsets of the references to every function and class binding in
+/// `program`: declarations, named expressions, and variables initialized with
+/// a function, arrow or class.
+fn callable_references(program: &Program<'_>) -> std::collections::HashSet<u32> {
+    use oxc_semantic::{Scoping, SymbolId};
+    /// Collects the callable bindings' symbols, then the references to them.
+    struct Scan<'s> {
+        scoping: &'s Scoping,
+        symbols: std::collections::HashSet<SymbolId>,
+        offsets: Option<std::collections::HashSet<u32>>,
+    }
+    impl Scan<'_> {
+        fn declare(&mut self, id: &oxc_ast::ast::BindingIdentifier<'_>) {
+            if let Some(symbol) = id.symbol_id.get() {
+                self.symbols.insert(symbol);
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Scan<'_> {
         fn visit_function(&mut self, it: &Function<'a>, flags: oxc_semantic::ScopeFlags) {
             if let Some(id) = &it.id {
-                self.0.insert(id.name.to_string());
+                self.declare(id);
             }
             oxc_ast_visit::walk::walk_function(self, it, flags);
         }
         fn visit_class(&mut self, it: &oxc_ast::ast::Class<'a>) {
             if let Some(id) = &it.id {
-                self.0.insert(id.name.to_string());
+                self.declare(id);
             }
             oxc_ast_visit::walk::walk_class(self, it);
         }
@@ -5825,15 +5882,34 @@ fn callable_names(program: &Program<'_>) -> std::collections::HashSet<String> {
                         | Expression::ArrowFunctionExpression(_)
                         | Expression::ClassExpression(_)
                 ) {
-                    self.0.insert(id.name.to_string());
+                    self.declare(id);
                 }
             }
             oxc_ast_visit::walk::walk_variable_declarator(self, it);
         }
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            let Some(offsets) = self.offsets.as_mut() else {
+                return;
+            };
+            let symbol = it
+                .reference_id
+                .get()
+                .and_then(|id| self.scoping.get_reference(id).symbol_id());
+            if symbol.is_some_and(|symbol| self.symbols.contains(&symbol)) {
+                offsets.insert(it.span.start);
+            }
+        }
     }
-    let mut scan = Scan(Default::default());
+    let semantic = oxc_semantic::SemanticBuilder::new().build(program).semantic;
+    let mut scan = Scan {
+        scoping: semantic.scoping(),
+        symbols: Default::default(),
+        offsets: None,
+    };
     scan.visit_program(program);
-    scan.0
+    scan.offsets = Some(Default::default());
+    scan.visit_program(program);
+    scan.offsets.unwrap_or_default()
 }
 
 fn names_observable(program: &Program<'_>) -> bool {
@@ -6034,10 +6110,20 @@ fn declaration_array_label(value: &Expression<'_>) -> Option<(String, u8)> {
         | Expression::ArrowFunctionExpression(_)
         | Expression::ClassExpression(_)
         | Expression::ConditionalExpression(_)
-        | Expression::AwaitExpression(_)
-        | Expression::UnaryExpression(_) => {
+        | Expression::AwaitExpression(_) => {
             call_site::render_iterated(value).map(|l| (l, TAIL_ITER))
         }
+        // V8 folds `+1` into the literal at the literal's own position.
+        Expression::UnaryExpression(u)
+            if u.operator == UnaryOperator::UnaryPlus
+                && matches!(
+                    call_site::fold(&u.argument),
+                    Some(call_site::Literal::Number(_))
+                ) =>
+        {
+            None
+        }
+        Expression::UnaryExpression(_) => call_site::render_iterated(value).map(|l| (l, TAIL_ITER)),
         Expression::CallExpression(call)
             if !call.optional && matches!(call.callee, Expression::Identifier(_)) =>
         {
@@ -6093,6 +6179,24 @@ fn for_of_label(subject: &Expression<'_>) -> Option<(String, u8)> {
     }
 }
 
+/// The ARR_SPREAD label of `[...value]`. A call or construct names its callee
+/// with the call message, as in a `for...of` subject; any other value, an
+/// optional chain or a conditional included, prints whole.
+fn array_spread_label(value: &Expression<'_>) -> Option<(String, u8)> {
+    match strip_parens(value) {
+        Expression::CallExpression(call) if !call.optional => {
+            call_site::render_iterated(&call.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        Expression::TaggedTemplateExpression(tagged) => {
+            call_site::render_iterated(&tagged.tag).map(|l| (l, TAIL_CALL_ITER))
+        }
+        Expression::NewExpression(new) => {
+            call_site::render_iterated(&new.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        _ => call_site::render_iterated(value).map(|l| (l, TAIL_ITER)),
+    }
+}
+
 /// The GET_ASYNC_ITERATOR label of a `for await...of` subject. V8 prints a call
 /// or construct whole here, `f(...)`, with the call message.
 fn for_await_label(subject: &Expression<'_>) -> Option<(String, u8)> {
@@ -6109,11 +6213,13 @@ fn for_await_label(subject: &Expression<'_>) -> Option<(String, u8)> {
 }
 
 /// Whether V8 traces a `yield*` operand to its own position, which reports
-/// `yield* (intermediate value)`. A name, a literal, `this`, an object or
-/// array literal, a conditional, a logical operator and an optional chain do
-/// not, and report the typed fallback.
+/// `yield* (intermediate value)`. A name, a literal or a value V8 folds into
+/// one, `this`, an object or array literal, a conditional, a logical
+/// operator, `!`, `void`, `delete`, an n-ary operator run and an optional
+/// chain do not, and report the typed fallback.
 fn yield_star_traced(operand: &Expression<'_>) -> bool {
-    match strip_parens(operand) {
+    let operand = strip_parens(operand);
+    match operand {
         Expression::StaticMemberExpression(_)
         | Expression::ComputedMemberExpression(_)
         | Expression::PrivateFieldExpression(_)
@@ -6123,13 +6229,15 @@ fn yield_star_traced(operand: &Expression<'_>) -> bool {
         | Expression::SequenceExpression(_)
         | Expression::UpdateExpression(_)
         | Expression::AssignmentExpression(_) => true,
-        Expression::UnaryExpression(u) => !matches!(
-            strip_parens(&u.argument),
-            Expression::NumericLiteral(_)
-                | Expression::StringLiteral(_)
-                | Expression::BooleanLiteral(_)
-                | Expression::NullLiteral(_)
-        ),
+        Expression::UnaryExpression(u) => {
+            !matches!(
+                u.operator,
+                UnaryOperator::LogicalNot | UnaryOperator::Void | UnaryOperator::Delete
+            ) && call_site::fold(operand).is_none()
+        }
+        Expression::BinaryExpression(b) => {
+            call_site::fold(operand).is_none() && !call_site::is_nary(b)
+        }
         _ => false,
     }
 }

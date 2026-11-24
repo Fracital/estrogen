@@ -1,7 +1,8 @@
 //! Native parity for the text of the TypeErrors a VM chunk throws: calling a
 //! non-function or non-constructor, reading a property of null or undefined,
-//! array and object destructuring of a bad value, and `yield*` on a value that
-//! is not iterable. Each case runs as a native module and as the compiled VM
+//! array and object destructuring of a bad value, `yield*` and spread of a
+//! value that is not iterable, the iterator protocol's method and result
+//! checks, class constructors, and private members. Each case runs as a native module and as the compiled VM
 //! chunk in the same Node, and the error class and the exact message must
 //! agree. V8 words these messages after the source expression, so the cases
 //! cover each expression form the VM labels and the forms V8 reports by type.
@@ -491,6 +492,191 @@ const CASES: &[(&str, &str)] = &[
         "async-yield-star-in-try-catch-finally",
         "async function* w() { try { yield* f(); } catch (e) { throw e; } finally {} } await w().next();",
     ),
+    // V8 folds literal operands while it parses, and prints the result.
+    ("fold-add", "(1 + 2)();"),
+    ("fold-concat", "('a' + 'b')();"),
+    ("fold-concat-three", "('a' + 'b' + 'c')();"),
+    ("fold-power", "(2 ** 10)();"),
+    ("fold-divide-zero", "(1 / 0)();"),
+    ("fold-shift", "(1 << 3)();"),
+    ("fold-negate-paren", "(-(1))();"),
+    ("fold-not", "(!0)();"),
+    ("fold-bitwise-not", "(~5)();"),
+    ("fold-right-operand", "(num + (1 + 2))();"),
+    ("fold-computed-key", "o['a' + 'b']();"),
+    ("nary-paren", "((num + num) + num)();"),
+    ("nary-literal-tail", "(num + 1 + 2)();"),
+    ("array-plus-literal", "const [a] = +1;"),
+    ("array-plus-folded", "const [a] = +(1 + 2);"),
+    ("array-plus-string", "const [a] = +'1';"),
+    ("array-negate-negative", "const [a] = -(-1);"),
+    ("array-binary", "const [a] = num + 1;"),
+    ("yield-star-binary", "function* w() { yield* (num + 1); } w().next();"),
+    ("yield-star-compare", "function* w() { yield* (num == 1); } w().next();"),
+    ("yield-star-folded", "function* w() { yield* (1 + 2); } w().next();"),
+    ("yield-star-folded-unary", "function* w() { yield* -(-1); } w().next();"),
+    ("yield-star-not", "function* w() { yield* !num; } w().next();"),
+    ("yield-star-void-name", "function* w() { yield* void num; } w().next();"),
+    ("yield-star-negate-string", "function* w() { yield* -'1'; } w().next();"),
+    ("yield-star-nary", "function* w() { yield* (num + 1 + 2); } w().next();"),
+    ("yield-star-nary-folded-head", "function* w() { yield* (1 + 2 + num); } w().next();"),
+    // A name check that sees which binding a reference resolves to.
+    ("call-shadowed-function", "function v() {} { const v = 1; v(); }"),
+    ("call-shadowed-arrow", "const v = () => 1; function t() { const v = 2; v(); } t();"),
+    ("call-shadowed-class", "const v = class {}; { let v = 3; v(); }"),
+    ("object-nested-bare-call-result", "const { p: {} } = fx();"),
+    ("object-nested-bare-call-result-null", "const { n: {} } = h();"),
+    // Spread of a value that is not iterable.
+    ("spread-array-ident", "[...num];"),
+    ("spread-array-member", "[...o.p];"),
+    ("spread-array-call", "[...f()];"),
+    ("spread-array-uncallable", "[...bad];"),
+    ("spread-array-bad-result", "[...bad2];"),
+    ("spread-call-number", "Math.max(...num);"),
+    ("spread-call-not-last", "Math.max(...num, 1);"),
+    ("spread-call-after-argument", "Math.max(1, ...num);"),
+    ("spread-call-null", "Math.max(...nul);"),
+    ("spread-call-undefined", "let u; Math.max(...u);"),
+    ("spread-method", "o.m(...o.p);"),
+    ("spread-new", "new K(...num);"),
+    ("spread-new-uncallable", "new K(...bad);"),
+    (
+        "spread-super",
+        "class P { constructor() {} } class C extends P { constructor() { super(...num); } } new C();",
+    ),
+    (
+        "spread-super-null",
+        "class P { constructor() {} } class C extends P { constructor() { super(...nul); } } new C();",
+    ),
+    // The iterator protocol: next, throw and return methods and their results.
+    (
+        "spread-array-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 1 }; [...it];",
+    ),
+    (
+        "spread-call-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 1 }; Math.max(...it);",
+    ),
+    (
+        "spread-new-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 1 }; new K(...it);",
+    ),
+    (
+        "spread-super-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 1 }; class P { constructor() {} } class C extends P { constructor() { super(...it); } } new C();",
+    ),
+    (
+        "spread-array-bad-next-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return 1; } }; [...it];",
+    ),
+    (
+        "array-bad-next-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return 1; } }; const [a] = it;",
+    ),
+    (
+        "array-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 1 }; const [a] = it;",
+    ),
+    (
+        "for-of-null-next-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return null; } }; for (const a of it) {}",
+    ),
+    (
+        "for-of-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 4 }; for (const a of it) {}",
+    ),
+    (
+        "for-of-bad-return-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { return 1; } }; for (const a of it) { break; }",
+    ),
+    (
+        "for-of-return-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return: 1 }; for (const a of it) { break; }",
+    ),
+    (
+        "yield-star-bad-next-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return 4; } }; function* w() { yield* it; } w().next();",
+    ),
+    (
+        "yield-star-next-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next: 4 }; function* w() { yield* it; } w().next();",
+    ),
+    (
+        "yield-star-no-throw",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; } }; function* w() { yield* it; } const v = w(); v.next(); v.throw(new Error('x'));",
+    ),
+    (
+        "yield-star-no-throw-bad-return-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { return 1; } }; function* w() { yield* it; } const v = w(); v.next(); v.throw(new Error('x'));",
+    ),
+    (
+        "yield-star-throw-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, throw: 1 }; function* w() { yield* it; } const v = w(); v.next(); v.throw(new Error('x'));",
+    ),
+    (
+        "yield-star-bad-throw-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, throw() { return 2; } }; function* w() { yield* it; } const v = w(); v.next(); v.throw(new Error('x'));",
+    ),
+    (
+        "yield-star-bad-return-result",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return() { return 3; } }; function* w() { yield* it; } const v = w(); v.next(); v.return(5);",
+    ),
+    (
+        "yield-star-return-not-function",
+        "const it = { [Symbol.iterator]() { return this; }, next() { return { value: 1, done: false }; }, return: 7 }; function* w() { yield* it; } const v = w(); v.next(); v.return(5);",
+    ),
+    // Classes and private members.
+    ("class-call", "class C {} C();"),
+    ("class-expression-call", "const D = class {}; D();"),
+    (
+        "this-before-super",
+        "class P {} class C extends P { constructor() { this.a = 1; super(); } } new C();",
+    ),
+    (
+        "derived-no-super",
+        "class P {} class C extends P { constructor() {} } new C();",
+    ),
+    (
+        "derived-return-primitive",
+        "class P {} class C extends P { constructor() { return 1; } } new C();",
+    ),
+    (
+        "super-twice",
+        "class P {} class C extends P { constructor() { super(); super(); } } new C();",
+    ),
+    (
+        "private-in-primitive",
+        "class C { #p = 1; static has(v) { return #p in v; } } C.has(1);",
+    ),
+    (
+        "private-read-foreign",
+        "class C { #p = 1; static get(v) { return v.#p; } } C.get({});",
+    ),
+    (
+        "private-write-foreign",
+        "class C { #p = 1; static set(v) { v.#p = 2; } } C.set({});",
+    ),
+    (
+        "private-static-read-foreign",
+        "class C { static #s = 1; static t(v) { return v.#s; } } C.t({});",
+    ),
+    (
+        "private-getter-only-write",
+        "class C { get #a() { return 1; } static t(v) { v.#a = 1; } } C.t(new C());",
+    ),
+    (
+        "private-setter-only-read",
+        "class C { set #a(x) {} static t(v) { return v.#a; } } C.t(new C());",
+    ),
+    (
+        "private-method-write",
+        "class C { #m() {} static t(v) { v.#m = 1; } } C.t(new C());",
+    ),
+    // Other runtime TypeErrors.
+    ("const-assign", "const a = 1; a = 2;"),
+    ("in-primitive", "'a' in 1;"),
+    ("instanceof-primitive", "1 instanceof 2;"),
+    ("instanceof-no-prototype", "({}) instanceof Object.prototype.toString;"),
 ];
 
 /// Cases whose V8 message spells the name of a function or class binding. A
@@ -530,6 +716,12 @@ const NAME_DEPENDENT: &[&str] = &[
     "for-await-call-result-not-function",
     "for-await-call",
     "object-call-null",
+    "object-nested-bare-call-result",
+    "object-nested-bare-call-result-null",
+    "spread-array-call",
+    "spread-new-next-not-function",
+    "class-call",
+    "class-expression-call",
 ];
 
 /// Values the cases share. The class is read without `.constructor` or

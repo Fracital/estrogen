@@ -2,8 +2,9 @@
 //!
 //! A program is `{ layout, consts, functions, mainIndex }`, compatible with
 //! abulxt's shield runtime (its `ShieldProgram`, minus the module descriptor
-//! estrogen does not emit). A function may have an optional `e` map from
-//! iterator opcode offsets to source labels for native-style TypeErrors.
+//! estrogen does not emit). A function may have an optional `e` string that
+//! names, for each call, construct and iterator opcode in code order, its
+//! source label in the program's `L` table, for native-style TypeErrors.
 //! estrogen serializes it, then
 //! wraps the JSON in its own ChaCha20 pool so the bytecode and the string
 //! constants never ship in the clear. The runtime decodes the pool, JSON-parses
@@ -29,20 +30,139 @@ fn encode_code(code: &[i64]) -> String {
             n >= 0,
             "VM code value must be non-negative for unsigned LEB128, got {n}"
         );
-        let mut v = n as u64;
-        loop {
-            let mut byte = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                byte |= 0x80;
-            }
-            bytes.push(byte);
-            if v == 0 {
-                break;
-            }
-        }
+        push_varint(&mut bytes, n as u64);
     }
     STANDARD.encode(&bytes)
+}
+
+fn push_varint(bytes: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        bytes.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// The opcodes that can throw a labeled TypeError, in the runtime's
+/// `SITE_OPS` order. A function's `e` string holds one entry for each of
+/// these in code order, so it carries no code offsets.
+pub const SITE_OPS: &[&str] = &[
+    "CALL",
+    "CALL_METHOD",
+    "CALL_APPLY",
+    "CALL_METHOD_APPLY",
+    "NEW",
+    "NEW_APPLY",
+    "GET_ITERATOR",
+    "GET_ASYNC_ITERATOR",
+    "YIELD_STAR",
+    "ARR_SPREAD",
+    "SUPER_CALL_APPLY",
+];
+
+/// How a program encodes its error sites: which per-build bytes are site
+/// opcodes, every byte's operand count, and each label's rank in the `L`
+/// table, most used first.
+struct SiteCodec {
+    site_byte: [bool; 256],
+    arity: [usize; 256],
+    rank: Vec<u64>,
+}
+
+impl SiteCodec {
+    fn new(layout: &Layout, functions: &[FunctionDef], labels: usize) -> (Self, Vec<usize>) {
+        use super::opcodes::{arity, OP_NAMES};
+        let mut codec = SiteCodec {
+            site_byte: [false; 256],
+            arity: [0; 256],
+            rank: vec![0; labels],
+        };
+        for name in OP_NAMES {
+            codec.arity[layout.byte_of(name) as usize] = arity(name);
+        }
+        for name in SITE_OPS {
+            codec.site_byte[layout.byte_of(name) as usize] = true;
+        }
+        let mut uses = vec![0usize; labels];
+        for function in functions {
+            for &(_, site) in &function.error_sites {
+                uses[site >> 4] += 1;
+            }
+        }
+        let mut order: Vec<usize> = (0..labels).filter(|&l| uses[l] > 0).collect();
+        order.sort_by(|a, b| uses[*b].cmp(&uses[*a]).then(a.cmp(b)));
+        for (rank, &label) in order.iter().enumerate() {
+            codec.rank[label] = rank as u64;
+        }
+        (codec, order)
+    }
+
+    /// The `e` string of one function: base64 varints, one per site opcode in
+    /// code order. 0 is a site without a label; otherwise the label's rank
+    /// plus one, times 2, plus 1 when a nonzero message tail follows as its
+    /// own varint. Trailing zero entries are left out.
+    fn encode(&self, function: &FunctionDef) -> Option<String> {
+        if function.error_sites.is_empty() {
+            return None;
+        }
+        let sites: HashMap<usize, usize> = function.error_sites.iter().copied().collect();
+        let mut bytes = String::new();
+        let mut kept = 0;
+        let mut pos = 0;
+        while pos < function.code.len() {
+            let byte = (function.code[pos] as usize) & 0xff;
+            if self.site_byte[byte] {
+                match sites.get(&pos) {
+                    Some(&site) => {
+                        let (label, tail) = (site >> 4, (site & 15) as u64);
+                        push_site_digits(
+                            &mut bytes,
+                            (self.rank[label] + 1) * 2 + u64::from(tail != 0),
+                        );
+                        if tail != 0 {
+                            push_site_digits(&mut bytes, tail);
+                        }
+                        kept = bytes.len();
+                    }
+                    None => push_site_digits(&mut bytes, 0),
+                }
+            } else {
+                debug_assert!(
+                    !sites.contains_key(&pos),
+                    "estrogen vm: an error site sits on an opcode outside SITE_OPS"
+                );
+            }
+            pos += 1 + self.arity[byte];
+        }
+        bytes.truncate(kept);
+        Some(bytes)
+    }
+}
+
+/// Append `v` to an `e` string as little-endian 5-bit digits, one character
+/// each, with bit 5 set on every digit but the last. A digit `d` is the
+/// character `35 + d`, skipping the backslash, so the string needs no JSON
+/// escape, and each value starts on a character of its own, which keeps a
+/// repeated value a repeated substring for the compressor.
+fn push_site_digits(out: &mut String, mut v: u64) {
+    loop {
+        let mut digit = (v & 31) as u8;
+        v >>= 5;
+        if v != 0 {
+            digit |= 32;
+        }
+        let c = digit + 35;
+        out.push(char::from(c + u8::from(c >= b'\\')));
+        if v == 0 {
+            break;
+        }
+    }
 }
 
 /// One compiled function: a flat code array, plus the metadata the runtime uses
@@ -51,10 +171,10 @@ fn encode_code(code: &[i64]) -> String {
 pub struct FunctionDef {
     /// Opcode bytes and their inline operands, in execution order.
     pub code: Vec<i64>,
-    /// Call, construct and iterator opcode offsets, each with a constant-pool
-    /// label index times 8 plus the runtime's message tail index. The runtime
-    /// reads one only when that opcode throws, to build V8's TypeError text.
-    /// Opcode IDs and arities stay identical to the shield runtime.
+    /// Call, construct and iterator opcode offsets, each with an index into
+    /// [`Program::labels`] times 16 plus the runtime's message tail index. The
+    /// runtime reads one only when that opcode throws, to build V8's TypeError
+    /// text. Opcode IDs and arities stay identical to the shield runtime.
     pub error_sites: Vec<(usize, usize)>,
     /// The function name, or `None` for the anonymous main.
     pub name: Option<String>,
@@ -86,15 +206,11 @@ impl FunctionDef {
     /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy,
     /// `e`=errorSites, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
     /// absent optional map or name are left out.
-    fn to_json(&self) -> Value {
+    fn to_json(&self, sites: &SiteCodec) -> Value {
         let mut obj = Map::new();
         obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
-        if !self.error_sites.is_empty() {
-            let mut names = Map::new();
-            for &(pc, constant) in &self.error_sites {
-                names.insert(pc.to_string(), Value::from(constant as u64));
-            }
-            obj.insert("e".to_string(), Value::Object(names));
+        if let Some(packed) = sites.encode(self) {
+            obj.insert("e".to_string(), Value::from(packed));
         }
         if let Some(name) = &self.name {
             obj.insert("n".to_string(), Value::from(name.clone()));
@@ -336,6 +452,9 @@ pub struct Program {
     /// The constant index of each imported binding's local name, in the order
     /// the wrapper passes their getters (`i`).
     pub import_consts: Vec<usize>,
+    /// The error labels the functions' sites name, interned. They ship as the
+    /// `L` table, most used first.
+    pub labels: Vec<String>,
 }
 
 /// Read access to a free name: the accessor table needs `() => name`.
@@ -375,14 +494,26 @@ impl Program {
         // Short keys, and the unused version tag, a zero main index and empty
         // name slots are left out: `l`=layout, `k`=consts, `f`=functions,
         // `m`=mainIndex, `g`=accessor table names, `x`=export names,
-        // `i`=imported binding names.
+        // `i`=imported binding names, `L`=error labels.
+        let (sites, order) = SiteCodec::new(&self.layout, &self.functions, self.labels.len());
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
         obj.insert(
             "f".to_string(),
-            Value::Array(self.functions.iter().map(FunctionDef::to_json).collect()),
+            Value::Array(self.functions.iter().map(|f| f.to_json(&sites)).collect()),
         );
+        if !order.is_empty() {
+            obj.insert(
+                "L".to_string(),
+                Value::Array(
+                    order
+                        .iter()
+                        .map(|&l| Value::from(self.labels[l].clone()))
+                        .collect(),
+                ),
+            );
+        }
         if self.main_index > 0 {
             obj.insert("m".to_string(), Value::from(self.main_index as u64));
         }
@@ -435,6 +566,26 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime walks a function's code with its own SITE_OPS list to map
+    /// the ordinal `e` entries back to code offsets, so the two lists must
+    /// name the same opcodes.
+    #[test]
+    fn runtime_site_ops_match() {
+        let runtime = include_str!("runtime.js");
+        let start = runtime
+            .find("const SITE_OPS = [")
+            .expect("runtime.js defines SITE_OPS");
+        let body = &runtime[start..];
+        let body = &body[body.find('[').unwrap() + 1..body.find(']').unwrap()];
+        let names: Vec<&str> = body
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("OP_").expect("an OP_ name"))
+            .collect();
+        assert_eq!(names, SITE_OPS, "runtime.js SITE_OPS is out of sync");
+    }
 
     /// The packed base64 form of a representative code array is smaller than the
     /// JSON number array it replaces, and the varints decode back to the input.
