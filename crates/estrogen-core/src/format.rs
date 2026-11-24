@@ -22,8 +22,15 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::collections::{HashMap, HashSet};
 
-use oxc_ast::ast::{BindingIdentifier, IdentifierReference, Program};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{
+    BindingIdentifier, BindingPattern, IdentifierReference, Program, VariableDeclaration,
+    VariableDeclarationKind,
+};
 use oxc_ast_visit::Visit;
+use oxc_diagnostics::Severity;
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
 
 use crate::error::Result;
 use crate::keys::FileKeys;
@@ -109,6 +116,192 @@ impl Pool {
     }
 }
 
+/// Whether `source` carries the decoder and pool shape this module emits, in
+/// its original form or after the standard JavaScript minifier. Header-less
+/// output uses this existing structure to recognize a repeat run. Only a real
+/// variable declaration counts: decoder text inside a string, template, comment
+/// or regular expression is data, not an executable decoder. The key and entries
+/// must decode to their specified binary sizes, so a copied fragment does not
+/// qualify.
+pub(crate) fn has_generated_decoder(source: &str) -> bool {
+    if !source.contains("=(function(){") {
+        return false;
+    }
+    let allocator = Allocator::default();
+    for source_type in [SourceType::mjs(), SourceType::cjs()] {
+        let parsed = Parser::new(&allocator, source, source_type).parse();
+        if parsed
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            continue;
+        }
+        struct Detector<'s> {
+            source: &'s str,
+            found: bool,
+        }
+        impl<'a> Visit<'a> for Detector<'_> {
+            fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+                if self.found {
+                    return;
+                }
+                if declaration.kind == VariableDeclarationKind::Var {
+                    self.found = declaration.declarations.iter().any(|declarator| {
+                        let BindingPattern::BindingIdentifier(id) = &declarator.id else {
+                            return false;
+                        };
+                        let Some(init) = &declarator.init else {
+                            return false;
+                        };
+                        generated_decoder_at(
+                            self.source,
+                            declarator.span.start as usize,
+                            id.name.as_str(),
+                            init.span().start as usize..init.span().end as usize,
+                        )
+                    });
+                }
+                if !self.found {
+                    oxc_ast_visit::walk::walk_variable_declaration(self, declaration);
+                }
+            }
+        }
+        let mut detector = Detector {
+            source,
+            found: false,
+        };
+        detector.visit_program(&parsed.program);
+        return detector.found;
+    }
+    false
+}
+
+fn generated_decoder_name(name: &str) -> bool {
+    let suffix = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'$' | b'_'))
+    };
+    name.strip_prefix('$')
+        .is_some_and(|rest| rest.len() == 4 && suffix(rest))
+        || name.strip_prefix("__frx$").is_some_and(suffix)
+}
+
+fn generated_decoder_at(
+    source: &str,
+    declarator_start: usize,
+    name: &str,
+    init: std::ops::Range<usize>,
+) -> bool {
+    if !generated_decoder_name(name)
+        || source.get(declarator_start..init.start) != Some(format!("{name}=").as_str())
+    {
+        return false;
+    }
+    const KEY: &str = "var K=U(";
+    let Some(key_at) = source
+        .get(init.clone())
+        .and_then(|initializer| initializer.find(KEY))
+        .map(|found| init.start + found + KEY.len())
+    else {
+        return false;
+    };
+    let key_tail = &source[key_at..init.end];
+    let Some(&quote) = key_tail.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return false;
+    }
+    let key_body = &key_tail[1..];
+    let Some(key_end) = key_body.find(char::from(quote)) else {
+        return false;
+    };
+    let key_b64 = &key_body[..key_end];
+    if !STANDARD.decode(key_b64).is_ok_and(|key| key.len() == 32) {
+        return false;
+    }
+    const POOL: &str = "),P=";
+    let pool_start = key_at + 1 + key_end + 1 + POOL.len();
+    if source.get(key_at + 1 + key_end + 1..pool_start) != Some(POOL) {
+        return false;
+    }
+    let Some((entries, pool_len)) = parse_pool_entries(&source[pool_start..init.end]) else {
+        return false;
+    };
+    if !entries.iter().all(|entry| {
+        STANDARD
+            .decode(entry)
+            .is_ok_and(|decoded| decoded.len() >= 12)
+    }) {
+        return false;
+    }
+    let after_pool = pool_start + pool_len;
+    let Some(close) = source[after_pool..init.end].find("})()") else {
+        return false;
+    };
+    let end = after_pool + close + "})()".len();
+    if end != init.end {
+        return false;
+    }
+    let candidate = &source[init];
+    let pool = Pool {
+        key_b64: key_b64.to_string(),
+        entries,
+    };
+    let emitted = [pool.emit_decoder(name), pool.emit_decoder_bytes(name)];
+    let prefix = format!("var {name}=");
+    if emitted.iter().any(|decoder| {
+        decoder
+            .strip_prefix(&prefix)
+            .and_then(|initializer| initializer.strip_suffix(';'))
+            .is_some_and(|initializer| initializer == candidate)
+    }) {
+        return true;
+    }
+    let header = format!("/* {MARKER} */");
+    emitted.iter().any(|decoder| {
+        crate::minify::minify_js(std::path::Path::new("decoder.js"), decoder)
+            .and_then(|line| line.strip_prefix(&header).map(str::to_string))
+            .is_some_and(|line| {
+                line.strip_prefix(&prefix)
+                    .and_then(|initializer| initializer.strip_suffix(';'))
+                    .is_some_and(|initializer| initializer == candidate)
+            })
+    })
+}
+
+/// Parse the pool array after the standard minifier has chosen quotes for its
+/// base64-only strings. Returns the entries and the byte length through `]`.
+fn parse_pool_entries(source: &str) -> Option<(Vec<String>, usize)> {
+    if !source.starts_with('[') {
+        return None;
+    }
+    let mut at = 1;
+    let mut entries = Vec::new();
+    if source[at..].starts_with(']') {
+        return Some((entries, at + 1));
+    }
+    loop {
+        let &quote = source.as_bytes().get(at)?;
+        if !matches!(quote, b'"' | b'\'' | b'`') {
+            return None;
+        }
+        at += 1;
+        let start = at;
+        at += source[at..].find(char::from(quote))?;
+        entries.push(source[start..at].to_string());
+        at += 1;
+        match source.as_bytes().get(at)? {
+            b',' => at += 1,
+            b']' => return Some((entries, at + 1)),
+            _ => return None,
+        }
+    }
+}
+
 /// Builds a [`Pool`] as literals are collected, the port of the reference's
 /// `makeCrypto`. It draws the per-file key once, then [`push`](PoolBuilder::push)
 /// encrypts each unique plaintext into an entry and returns its index; a repeat
@@ -126,7 +319,7 @@ impl PoolBuilder {
     /// Start a pool for one file from its key source. Draws the decoder name and
     /// the per-file key.
     pub fn new(mut keys: FileKeys) -> Result<Self> {
-        let name = keys.decoder_name();
+        let name = keys.decoder_name()?;
         let (key, key_b64) = keys.draw_key()?;
         Ok(PoolBuilder {
             keys,
@@ -161,7 +354,7 @@ impl PoolBuilder {
             if !names.0.contains(pool.name.as_str()) && !program.source_text.contains(&pool.name) {
                 return Ok(pool);
             }
-            pool.name = pool.keys.decoder_name();
+            pool.name = pool.keys.decoder_name()?;
         }
         Err(crate::error::Error::Engine("no unused decoder name found"))
     }
@@ -269,6 +462,7 @@ mod tests {
                 .map(|v| Canary {
                     value: (*v).to_string(),
                     reason: String::new(),
+                    word: false,
                 })
                 .collect(),
             ..Options::default()
@@ -297,7 +491,10 @@ mod tests {
     #[test]
     fn decoder_name_does_not_capture_an_escaped_binding() {
         let opts = seeded(&[]);
-        let first = FileKeys::new(&opts, b"body").unwrap().decoder_name();
+        let first = FileKeys::new(&opts, b"body")
+            .unwrap()
+            .decoder_name()
+            .unwrap();
         let src = format!(r"const \u0024{} = 1;", &first[1..]);
         crate::pass::with_parsed_js(std::path::Path::new("app.js"), &src, |program| {
             let keys = FileKeys::new(&opts, b"body")?;
@@ -318,6 +515,36 @@ mod tests {
         assert!(ds.starts_with("var __frx$abc123=(function(){"));
         assert!(ds.contains(r#"var K=U("KEYB64"),P=["E0","E1"],C=[]"#));
         assert!(ds.ends_with("})();"));
+    }
+
+    #[test]
+    fn generated_decoder_recognition_validates_code_and_the_pool_shape() {
+        let pool = Pool {
+            key_b64: STANDARD.encode([0u8; 32]),
+            entries: vec![STANDARD.encode([0u8; 12])],
+        };
+        for name in ["$a1_b", "__frx$abc123"] {
+            let source = pool.emit_decoder(name);
+            assert!(has_generated_decoder(&source));
+            let minified = crate::minify::minify_js(std::path::Path::new("decoder.js"), &source)
+                .unwrap()
+                .replace(&format!("/* {MARKER} */"), "");
+            assert!(has_generated_decoder(&minified));
+            assert!(has_generated_decoder(&format!("const before = 1;{source}")));
+            assert!(has_generated_decoder(&format!("(()=>{{{source}}})();")));
+            assert!(has_generated_decoder(&format!(
+                "{},after=1;",
+                source.strip_suffix(';').unwrap()
+            )));
+            assert!(!has_generated_decoder(&format!("const copy = `{source}`;")));
+            assert!(!has_generated_decoder(&format!(
+                "// {source}\nconst before = 1;"
+            )));
+            assert!(!has_generated_decoder(&source.replace("C=[]", "C=[1]")));
+        }
+        assert!(!has_generated_decoder("var $a1_b=(function(){});"));
+        assert!(!has_generated_decoder(&pool.emit_decoder("$abcde")));
+        assert!(!has_generated_decoder(&pool.emit_decoder("other$abc123")));
     }
 
     #[test]

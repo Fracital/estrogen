@@ -489,18 +489,19 @@ Falls back (declines, so the literal and name passes run instead):
   holds a handler across a suspension declines the same way a standalone async
   generator does; a sync generator method with a handler across a `yield`
   compiles. Native
-  static imports and reexports work, and a local `export const` (including a
-  destructuring one, `export const { a, b } = o`), an
-  `export { a as b }` list, `export default`, and a declaration-form
-  `export function`/`export class` compile through the hybrid
-  wrapper: the VM writes each binding's final value to the exports object, which
-  the wrapper re-exports. The object is indexed by slot
-  (`export const a=e[0]`), and the encrypted program maps each export name to
-  its slot, so an export name is spelled once, in the `export` statement. An
-  imported binding is passed as a getter in a list, and the program names each,
-  so a local name is spelled in its `import` statement and its getter only. A `let` export reassigned after an importer reads it
-  reflects only that final value, since the full live-binding loader is not
-  ported.
+  static imports and reexports work. Local `export const` declarations
+  (including destructuring), an `export { a as b }` list, `export default`, and
+  declaration-form `export function`/`export class` compile through the hybrid
+  wrapper. Module-root bindings get private names. A shorthand import becomes
+  `import { publicName as privateName }`; a local export uses a fresh wrapper
+  local and `export { privateName as publicName }`. The encrypted program maps
+  each public export to its slot, so the public name is spelled once, in the
+  native export statement. A canary matching that public name still fails:
+  changing it without changing every importer would break the module interface.
+  Named default classes keep a separate immutable inner class-name binding,
+  while the outer module binding stays mutable. Imported bindings remain live.
+  A `let` export reassigned after an importer reads it reflects only that final
+  value, since the full live-binding loader for local exports is not ported.
 - A `break`/`continue` inside a `finally` that leaves it (which would abandon the
   pending completion) still declines. An unlabeled `break`/`continue` that escapes
   a plain loop through a `try`/`catch` or `try`/`finally` compiles: a crossed

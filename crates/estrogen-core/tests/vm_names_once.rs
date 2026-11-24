@@ -131,8 +131,8 @@ fn an_import_binding_is_not_repeated_as_a_property_key() {
     );
     assert_eq!(
         code.matches("wispServer").count(),
-        2,
-        "expected the import statement and its getter only: {code}"
+        1,
+        "expected the public import name only; the getter uses the private local: {code}"
     );
     if !node_available() {
         return;

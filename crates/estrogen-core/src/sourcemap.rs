@@ -187,50 +187,56 @@ fn vlq(out: &mut String, value: i64) {
 }
 
 #[cfg(test)]
+fn decode_vlq(s: &[u8], i: &mut usize) -> i64 {
+    let mut result: i64 = 0;
+    let mut shift = 0;
+    loop {
+        let c = s[*i];
+        *i += 1;
+        let digit = BASE64.iter().position(|&b| b == c).unwrap() as i64;
+        result |= (digit & 0b1_1111) << shift;
+        if digit & 0b10_0000 == 0 {
+            break;
+        }
+        shift += 5;
+    }
+    if result & 1 == 1 {
+        -(result >> 1)
+    } else {
+        result >> 1
+    }
+}
+
+/// Decode a mappings string back to (gen_line, gen_col, src_line, src_col).
+#[cfg(test)]
+pub(crate) fn decode_mappings(mappings: &str) -> Vec<(i64, i64, i64, i64)> {
+    let mut out = Vec::new();
+    let (mut sidx, mut sl, mut sc) = (0i64, 0i64, 0i64);
+    for (line, seg_line) in mappings.split(';').enumerate() {
+        if seg_line.is_empty() {
+            continue;
+        }
+        let mut gc = 0i64;
+        for seg in seg_line.split(',') {
+            let b = seg.as_bytes();
+            let mut i = 0;
+            gc += decode_vlq(b, &mut i);
+            sidx += decode_vlq(b, &mut i);
+            sl += decode_vlq(b, &mut i);
+            sc += decode_vlq(b, &mut i);
+            assert_eq!(sidx, 0, "single source");
+            out.push((line as i64, gc, sl, sc));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn decode_vlq(s: &[u8], i: &mut usize) -> i64 {
-        let mut result: i64 = 0;
-        let mut shift = 0;
-        loop {
-            let c = s[*i];
-            *i += 1;
-            let digit = BASE64.iter().position(|&b| b == c).unwrap() as i64;
-            result |= (digit & 0b1_1111) << shift;
-            if digit & 0b10_0000 == 0 {
-                break;
-            }
-            shift += 5;
-        }
-        if result & 1 == 1 {
-            -(result >> 1)
-        } else {
-            result >> 1
-        }
-    }
-
-    /// Decode a mappings string back to (gen_line, gen_col, src_line, src_col).
     fn decode(mappings: &str) -> Vec<(i64, i64, i64, i64)> {
-        let mut out = Vec::new();
-        let (mut sidx, mut sl, mut sc) = (0i64, 0i64, 0i64);
-        for (line, seg_line) in mappings.split(';').enumerate() {
-            if seg_line.is_empty() {
-                continue;
-            }
-            let mut gc = 0i64;
-            for seg in seg_line.split(',') {
-                let b = seg.as_bytes();
-                let mut i = 0;
-                gc += decode_vlq(b, &mut i);
-                sidx += decode_vlq(b, &mut i);
-                sl += decode_vlq(b, &mut i);
-                sc += decode_vlq(b, &mut i);
-                assert_eq!(sidx, 0, "single source");
-                out.push((line as i64, gc, sl, sc));
-            }
-        }
-        out
+        decode_mappings(mappings)
     }
 
     #[test]

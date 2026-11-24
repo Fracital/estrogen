@@ -632,6 +632,7 @@ mod tests {
                 .map(|v| Canary {
                     value: (*v).to_string(),
                     reason: String::new(),
+                    word: false,
                 })
                 .collect(),
             ..Options::default()

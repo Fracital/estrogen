@@ -52,6 +52,7 @@ editor.setValue(SAMPLE);
 const wrapToggle = byId<HTMLInputElement>('wrapToggle');
 const vmToggle = byId<HTMLInputElement>('vmToggle');
 const topLevelToggle = byId<HTMLInputElement>('topLevelToggle');
+const headerToggle = byId<HTMLInputElement>('headerToggle');
 
 let ready = false;
 
@@ -421,11 +422,13 @@ function runObfuscate(): void {
 				currentSeed(),
 				vmToggle.checked,
 				topLevelToggle.checked,
+				headerToggle.checked,
 			),
 		);
 		const code = result.code as string;
 		const n = result.edits as number;
 		const declined = result.vmDeclined as string | undefined;
+		const skipped = n === 0;
 		setOutputs(
 			[
 				{
@@ -433,7 +436,7 @@ function runObfuscate(): void {
 					bytes: encoder.encode(code),
 					text: code,
 					edits: n,
-					skipped: false,
+					skipped,
 					map: mapOf(result),
 				},
 			],
@@ -441,14 +444,14 @@ function runObfuscate(): void {
 		);
 		// Say which protection the file got: the VM, or the literal pool with the
 		// reason the VM declined, so a fallback never reads as a VM result.
-		const how = result.vm
-			? ', VM'
-			: declined !== undefined
-				? `, literal pool (the VM declined it: ${declined})`
-				: n > 0
-					? ', literal pool'
-					: '';
-		runSummary.textContent = `1 file, ${n > 0 ? 1 : 0} obfuscated${how}, 0 skipped`;
+		const how = skipped
+			? ''
+			: result.vm
+				? ', VM'
+				: declined !== undefined
+					? `, literal pool (the VM declined it: ${declined})`
+					: ', literal pool';
+		runSummary.textContent = `1 file, ${n > 0 ? 1 : 0} obfuscated${how}, ${skipped ? 1 : 0} skipped`;
 		selectTab('output');
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
@@ -661,7 +664,13 @@ async function runFolder(files: NamedFile[]): Promise<void> {
 		if (source !== null) {
 			try {
 				const result = JSON.parse(
-					obfuscate(source, seed, vmToggle.checked, topLevelToggle.checked),
+					obfuscate(
+					source,
+					seed,
+					vmToggle.checked,
+					topLevelToggle.checked,
+					headerToggle.checked,
+				),
 				);
 				const code = result.code as string;
 				const count = (result.edits as number) ?? 0;

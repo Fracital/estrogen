@@ -34,6 +34,8 @@ pub struct Options {
     pub check: bool,
     pub proxy: ProxyConfig,
     pub vendor: Vec<VendorInput>,
+    pub header: bool,
+    pub marker: Option<String>,
 }
 
 impl Default for Options { /* ... */ }
@@ -46,7 +48,10 @@ How one run is configured: the names to rename, the canary list, the source map
 directory (off when `None`), a test seed, the parallelism, the `proxy` config
 (the token vocabulary, the scope, the kept text, the app-shared names, the
 store tokens and allow-list; see [Proxy name rename](PROXY-NAMES.md)),
-and the `vendor` inputs to copy in before obfuscating. The fields mirror the
+and the `vendor` inputs to copy in before obfuscating. `header` controls the
+generated comment and defaults to `true`; `marker` replaces its text. Set
+`header: false` to omit comments, or use the legacy `marker: Some(String::new())`.
+A non-empty marker conflicts with `header: false`. The fields mirror the
 [CLI flags](CLI.md) and the
 [TOML config](https://github.com/Fracital/estrogen/wiki/Configuration). Take
 `Options::default()` and set fields, or load a config with `Options::from_config`.
@@ -74,7 +79,11 @@ file cannot be fully processed it writes none of the walked tree and returns an
 `Error` naming the file and the reason (`Error::Many` when several failed).
 
 Files are independent and processed in parallel up to the job count in
-`Options`. The pass is not idempotent; run it once per build.
+`Options`. A repeat run skips output it recognizes through a comment header,
+the existing pool decoder, or the exact shared-runtime module. Decoder-less
+JavaScript with `header: false` has no non-comment recognition signal and needs
+a fresh build. Run over fresh bundler output when changing options or canary
+lists.
 
 ## Report
 

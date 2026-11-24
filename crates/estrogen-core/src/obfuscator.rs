@@ -77,25 +77,7 @@ impl Obfuscator {
             message: error.to_string(),
         })?;
         let canaries = CanaryScanner::new(&options.canaries, options.canary_ignore_case);
-        if let Some(marker) = &options.marker {
-            crate::watermark::validate_marker(marker).map_err(|message| Error::Config {
-                path: PathBuf::from("--marker"),
-                message,
-            })?;
-            // The marker is written into every file after the canary scan, so
-            // it is checked here instead.
-            if let Some(hit) = canaries
-                .scan(marker.as_bytes())
-                .ok()
-                .and_then(|h| h.into_iter().next())
-            {
-                return Err(Error::Config {
-                    path: PathBuf::from("--marker"),
-                    message: format!("the marker contains the canary {:?}", hit.value),
-                });
-            }
-            crate::watermark::register_marker(marker);
-        }
+        validate_header_options_with(&options, &canaries)?;
         Ok(Obfuscator {
             options,
             proxy,
@@ -187,7 +169,7 @@ impl Obfuscator {
 
     /// Source maps disclose the input source even when the script's
     /// `sourceMappingURL` was removed. A build can contain maps with no link,
-    /// so delete every served `.map`, not only the ones named in comments.
+    /// so delete every served `.map`, even those no comment names.
     /// The private debugging map directory must stay outside the served tree.
     fn prune_served_maps(&self, dir: &Path) -> Result<()> {
         self.validate_private_map_dir(dir)?;
@@ -221,7 +203,8 @@ impl Obfuscator {
         if let Some(filename) = shared {
             let dest = root.join(filename);
             let module = crate::vm::shared_runtime_module();
-            fs::write(&dest, self.marked(&module).as_bytes()).map_err(|e| Error::io(&dest, e))?;
+            let bytes = self.out_bytes(&dest, "", &module)?;
+            fs::write(&dest, bytes).map_err(|e| Error::io(&dest, e))?;
         }
         Ok(())
     }
@@ -449,16 +432,32 @@ impl Obfuscator {
         Ok((FileReport::vendored(&vf.dest, kind, false), counts))
     }
 
-    /// The text with estrogen's header comments swapped for the site marker
-    /// (`--marker`), or unchanged with no marker set.
-    fn marked<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        crate::watermark::apply_marker(text, self.options.marker.as_deref())
+    /// Whether this run writes comment headers. An empty marker is the legacy
+    /// spelling of `header = false`.
+    fn writes_header(&self) -> bool {
+        self.options.header
+            && !self
+                .options
+                .marker
+                .as_deref()
+                .is_some_and(|marker| marker.trim().is_empty())
     }
 
-    /// The bytes to write for a processed file: its BOM kept and the site
-    /// marker applied. The run writes them only once every file has planned.
-    fn out_bytes(&self, original: &str, rewritten: &str) -> Vec<u8> {
-        with_bom(original, &self.marked(rewritten))
+    /// The text with the configured header policy applied. No-header output
+    /// drops the exact generated comments and inserts nothing in their place.
+    fn marked<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        crate::watermark::apply_header(text, self.options.marker.as_deref(), self.options.header)
+    }
+
+    /// The bytes to write for a processed file: its BOM kept and the header
+    /// policy applied. A no-header output is scanned after removing comments,
+    /// whose removal can join text across the old comment boundary.
+    fn out_bytes(&self, path: &Path, original: &str, rewritten: &str) -> Result<Vec<u8>> {
+        let bytes = with_bom(original, &self.marked(rewritten));
+        if !self.writes_header() {
+            self.scan_canaries(path, &bytes)?;
+        }
+        Ok(bytes)
     }
 
     /// Fail closed if any canary appears in `bytes`, in any form the scanner
@@ -600,7 +599,7 @@ impl Obfuscator {
         }
         let source = fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
         if let Some(rewritten) = crate::watermark::rewrite_legacy_headers(&source, kind) {
-            let bytes = self.out_bytes(&source, &rewritten);
+            let bytes = self.out_bytes(path, &source, &rewritten)?;
             self.scan_canaries(path, &bytes)?;
             planned.write = Some((path.to_path_buf(), bytes));
         }
@@ -806,7 +805,7 @@ impl Obfuscator {
                 return Ok(Planned::write(
                     FileReport::obfuscated(path, kind).with_protection(Protection::Minified),
                     path,
-                    self.out_bytes(&source, &opt),
+                    self.out_bytes(path, &source, &opt)?,
                 ));
             }
             // Fail closed here too: a file no pass touched still ships, so no
@@ -830,6 +829,9 @@ impl Obfuscator {
             Some(text) => text,
             None => edits.apply(base)?,
         };
+        // Scan and parse the text after the header policy. A no-header run must
+        // not reject the generated comment that its final output removes.
+        let rewritten = self.marked(&rewritten).into_owned();
         // Fail closed: a JS chunk that no longer parses is a pass bug, and estrogen
         // never writes a broken chunk over a working one.
         if kind == FileKind::Js {
@@ -855,7 +857,7 @@ impl Obfuscator {
         let mut report = FileReport::obfuscated(path, kind).with_protection(protection);
         report.stringified = stringified;
         report.plain_names = plain_names;
-        let mut planned = Planned::write(report, path, self.out_bytes(&source, output));
+        let mut planned = Planned::write(report, path, self.out_bytes(path, &source, output)?);
         // A missing file is fine: another chunk may have named the same map.
         planned.remove = orphan_map;
         // The private map traces edits against the source text. A VM chunk is
@@ -869,7 +871,7 @@ impl Obfuscator {
             && renamed.is_none()
             && !markup_was_renamed
         {
-            planned.sourcemap = self.sourcemap_for(path, root, &source, &edits);
+            planned.sourcemap = self.sourcemap_for(path, root, &source, &edits, output);
         }
         Ok(planned)
     }
@@ -1052,7 +1054,7 @@ impl Obfuscator {
             Ok(Planned::write(
                 FileReport::obfuscated(path, kind).with_protection(protection),
                 path,
-                self.out_bytes(&source, shipped),
+                self.out_bytes(path, &source, shipped)?,
             ))
         } else {
             Ok(Planned::report(FileReport::skipped(
@@ -1118,6 +1120,7 @@ impl Obfuscator {
         root: &Path,
         source: &str,
         edits: &EditSet,
+        output: &str,
     ) -> Option<(PathBuf, String)> {
         let dir = self.options.sourcemap_dir.as_ref()?;
         let rel = path
@@ -1125,6 +1128,12 @@ impl Obfuscator {
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| PathBuf::from(path.file_name().unwrap_or(path.as_os_str())));
         let source_name = rel.to_string_lossy().replace('\\', "/");
+        let edits = apply_header_to_edits(edits, &self.options);
+        // Header replacement in untouched source text is outside the edit list.
+        // Omit the map rather than ship positions for different output bytes.
+        if edits.apply(source).ok()?.as_str() != output {
+            return None;
+        }
         let json = crate::sourcemap::build_v3(&source_name, source, &edits.sorted());
         let map_path = dir.join(format!("{}.map", rel.to_string_lossy()));
         Some((map_path, json))
@@ -1138,6 +1147,63 @@ impl Obfuscator {
         }
         Ok(combined)
     }
+}
+
+/// Validate the header and marker options for an in-memory run.
+pub(crate) fn validate_header_options(options: &Options) -> Result<()> {
+    let canaries = CanaryScanner::new(&options.canaries, options.canary_ignore_case);
+    validate_header_options_with(options, &canaries)
+}
+
+/// Validate marker syntax, header conflicts, and canaries in a custom marker.
+fn validate_header_options_with(options: &Options, canaries: &CanaryScanner) -> Result<()> {
+    if !options.header
+        && options
+            .marker
+            .as_deref()
+            .is_some_and(|marker| !marker.trim().is_empty())
+    {
+        return Err(Error::Config {
+            path: PathBuf::from("--no-header"),
+            message: "--no-header cannot be combined with a non-empty marker".into(),
+        });
+    }
+    if let Some(marker) = &options.marker {
+        crate::watermark::validate_marker(marker).map_err(|message| Error::Config {
+            path: PathBuf::from("--marker"),
+            message,
+        })?;
+        // Reject a marker that would reintroduce a canary before writing output.
+        if let Some(hit) = canaries
+            .scan(marker.as_bytes())
+            .ok()
+            .and_then(|h| h.into_iter().next())
+        {
+            return Err(Error::Config {
+                path: PathBuf::from("--marker"),
+                message: format!("the marker contains the canary {:?}", hit.value),
+            });
+        }
+        crate::watermark::register_marker(marker);
+    }
+    Ok(())
+}
+
+/// Apply the header policy inside each replacement so source-map generated
+/// columns describe the output after header removal or marker substitution.
+pub(crate) fn apply_header_to_edits(edits: &EditSet, options: &Options) -> EditSet {
+    let mut adjusted = EditSet::new();
+    for edit in edits.edits() {
+        let mut edit = edit.clone();
+        edit.replacement = crate::watermark::apply_header(
+            &edit.replacement,
+            options.marker.as_deref(),
+            options.header,
+        )
+        .into_owned();
+        adjusted.push(edit);
+    }
+    adjusted
 }
 
 /// An edit that deletes a trailing bundler `sourceMappingURL` comment, or
@@ -1434,21 +1500,263 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_marker_writes_no_header() {
+    fn no_header_output_repeats_and_checks_without_a_comment() {
+        for legacy_empty_marker in [false, true] {
+            let dir = tmp_dir();
+            fs::write(dir.join("app.js"), "globalThis.a = 'hello world';\n").unwrap();
+            fs::write(
+                dir.join("index.html"),
+                "<!doctype html><title>t</title><script>globalThis.k = 'secretvalue';</script>",
+            )
+            .unwrap();
+            fs::write(
+                dir.join("cloak.svg"),
+                "<?xml version=\"1.0\"?><svg><script>globalThis.svg = 'svg secret';</script></svg>",
+            )
+            .unwrap();
+            let opts = Options {
+                seed: Some(b"no-header-seed".to_vec()),
+                header: legacy_empty_marker,
+                marker: legacy_empty_marker.then(String::new),
+                ..Options::default()
+            };
+            Obfuscator::new(opts.clone())
+                .unwrap()
+                .obfuscate_dir(&dir)
+                .unwrap();
+            for name in ["app.js", "index.html"] {
+                let out = fs::read_to_string(dir.join(name)).unwrap();
+                assert!(!out.contains("estro.help"), "{name}: {out}");
+                assert!(!out.contains("/* generated by"), "{name}: {out}");
+                assert!(!out.contains("<!-- generated by"), "{name}: {out}");
+            }
+            let once = snapshot(&dir);
+
+            // A new obfuscator recognizes the generated structure, not process
+            // state, just as a repeat CLI or watch pass does.
+            let again = Obfuscator::new(opts.clone())
+                .unwrap()
+                .obfuscate_dir(&dir)
+                .unwrap();
+            assert!(
+                again.files.iter().all(|file| matches!(
+                    file.status,
+                    FileStatus::Skipped(SkipReason::AlreadyProcessed)
+                )),
+                "{:#?}",
+                again.files
+            );
+            assert_eq!(snapshot(&dir), once);
+
+            let checked = Obfuscator::new(Options {
+                check: true,
+                ..opts
+            })
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+            assert!(checked.check_failures().is_empty());
+            assert!(checked.files.iter().all(|file| matches!(
+                file.status,
+                FileStatus::Skipped(SkipReason::AlreadyProcessed)
+            )));
+            assert_eq!(snapshot(&dir), once);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn no_header_scans_the_output_after_removing_generated_comments() {
         let dir = tmp_dir();
         fs::write(dir.join("app.js"), "globalThis.a = 'hello world';\n").unwrap();
-        let obf = Obfuscator::new(Options {
-            seed: Some(b"marker-seed".to_vec()),
-            marker: Some(String::new()),
+        fs::write(
+            dir.join("index.html"),
+            "<!doctype html><title>t</title><script>globalThis.k = 'secretvalue';</script>",
+        )
+        .unwrap();
+        Obfuscator::new(Options {
+            seed: Some(b"header-canary".to_vec()),
+            header: false,
+            canaries: vec![canary("estro.help")],
             ..Options::default()
         })
+        .unwrap()
+        .obfuscate_dir(&dir)
         .unwrap();
-        obf.obfuscate_dir(&dir).unwrap();
-        let out = fs::read_to_string(dir.join("app.js")).unwrap();
-        assert!(
-            !out.contains("estro.help") && !out.starts_with("/*"),
-            "{out}"
+        for name in ["app.js", "index.html"] {
+            let out = fs::read_to_string(dir.join(name)).unwrap();
+            assert!(!out.contains("estro.help"), "{name}: {out}");
+        }
+        fs::remove_dir_all(&dir).ok();
+
+        let dir = tmp_dir();
+        let path = dir.join("app.js");
+        let source = "const leakedIdent = 'hello world';";
+        fs::write(&path, source).unwrap();
+        let err = Obfuscator::new(Options {
+            header: false,
+            vm: false,
+            minify: false,
+            canaries: vec![canary("leakedIdent")],
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap_err();
+        assert!(matches!(err, Error::Canary { .. }), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_header_decoder_less_javascript_inserts_no_fingerprint() {
+        let source =
+            "function add(first, second) { return first + second; }\nvar result = add(1, 2);";
+        let mut outputs = Vec::new();
+        for header in [true, false] {
+            let dir = tmp_dir();
+            let path = dir.join("app.cjs");
+            fs::write(&path, source).unwrap();
+            Obfuscator::new(Options {
+                seed: Some(b"decoder-less-seed".to_vec()),
+                header,
+                vm: false,
+                ..Options::default()
+            })
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+            outputs.push(fs::read_to_string(&path).unwrap());
+            fs::remove_dir_all(&dir).ok();
+        }
+        let without = outputs.pop().unwrap();
+        let with_header = outputs.pop().unwrap();
+        assert_eq!(
+            without,
+            with_header.replacen(&format!("/* {} */", crate::format::MARKER), "", 1)
         );
+        assert!(!crate::format::has_generated_decoder(&without));
+        assert!(!crate::watermark::marked_js(&without));
+        crate::pass::ensure_js_reparses(Path::new("app.cjs"), &without).unwrap();
+    }
+
+    #[test]
+    fn no_header_shared_runtime_is_recognized_on_a_repeat_run() {
+        let dir = tmp_dir();
+        fs::write(dir.join("app.mjs"), "export const answer = 42;").unwrap();
+        let opts = Options {
+            seed: Some(b"shared-no-header".to_vec()),
+            header: false,
+            shared_runtime: true,
+            ..Options::default()
+        };
+        Obfuscator::new(opts.clone())
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+        let shared = dir.join(crate::vm::shared_runtime_filename());
+        let runtime = fs::read_to_string(&shared).unwrap();
+        assert!(runtime.starts_with("export const V="));
+        assert!(!runtime.contains(crate::format::MARKER));
+        let once = snapshot(&dir);
+
+        let again = Obfuscator::new(opts.clone())
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+        assert!(again.files.iter().all(|file| matches!(
+            file.status,
+            FileStatus::Skipped(SkipReason::AlreadyProcessed)
+        )));
+        assert_eq!(snapshot(&dir), once);
+
+        let checked = Obfuscator::new(Options {
+            check: true,
+            ..opts
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        assert!(checked.check_failures().is_empty());
+        assert_eq!(snapshot(&dir), once);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_header_markup_only_output_is_naturally_idempotent() {
+        let dir = tmp_dir();
+        let html = dir.join("index.html");
+        let svg = dir.join("cloak.svg");
+        fs::write(&html, "<title>Fracital</title><p>plain</p>").unwrap();
+        fs::write(
+            &svg,
+            "<svg><title>Fracital</title><path d=\"M0 0h1\"/></svg>",
+        )
+        .unwrap();
+        let opts = Options {
+            header: false,
+            minify_html: false,
+            optimize_svg: false,
+            canaries: vec![canary("Fracital")],
+            ..Options::default()
+        };
+        Obfuscator::new(opts.clone())
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&html).unwrap(),
+            "<title>Workspace</title><p>plain</p>"
+        );
+        assert_eq!(
+            fs::read_to_string(&svg).unwrap(),
+            "<svg><title>Workspace</title><path d=\"M0 0h1\"/></svg>"
+        );
+        let once = snapshot(&dir);
+        let checked = Obfuscator::new(Options {
+            check: true,
+            ..opts
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        assert!(checked.check_failures().is_empty());
+        assert!(checked
+            .files
+            .iter()
+            .all(|file| matches!(file.status, FileStatus::Skipped(SkipReason::NothingToHide))));
+        assert_eq!(snapshot(&dir), once);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_no_header_file_is_still_canary_scanned_when_recognized() {
+        let dir = tmp_dir();
+        let path = dir.join("app.js");
+        fs::write(&path, "globalThis.a = 'hello world';").unwrap();
+        Obfuscator::new(Options {
+            header: false,
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{}\nglobalThis.leak = 'latecanary';",
+                fs::read_to_string(&path).unwrap()
+            ),
+        )
+        .unwrap();
+        let err = Obfuscator::new(Options {
+            canaries: vec![canary("latecanary")],
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap_err();
+        assert!(matches!(err, Error::Canary { .. }), "{err}");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1468,12 +1776,22 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
         .err()
         .expect("refused");
         assert!(err.to_string().contains("Fracital"), "{err}");
+
+        let err = Obfuscator::new(Options {
+            header: false,
+            marker: Some("build 7f3a".to_string()),
+            ..Options::default()
+        })
+        .err()
+        .expect("conflicting header settings refused");
+        assert!(err.to_string().contains("--no-header"), "{err}");
     }
 
     #[test]
@@ -1519,6 +1837,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -1538,6 +1857,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -2113,6 +2433,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         };
@@ -2126,6 +2447,7 @@ mod tests {
         crate::options::Canary {
             value: value.to_string(),
             reason: String::new(),
+            word: false,
         }
     }
 
@@ -2608,10 +2930,12 @@ mod tests {
                 crate::options::Canary {
                     value: "topSecretValue".to_string(),
                     reason: String::new(),
+                    word: false,
                 },
                 crate::options::Canary {
                     value: "secretBrand".to_string(),
                     reason: String::new(),
+                    word: false,
                 },
             ],
             ..Options::default()
@@ -2687,6 +3011,86 @@ mod tests {
         assert_eq!(v["sources"][0], "app.js");
         assert_eq!(v["sourcesContent"][0], src);
         assert!(!v["mappings"].as_str().unwrap().is_empty());
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&maps).ok();
+    }
+
+    #[test]
+    fn sourcemap_columns_follow_header_removal_and_marker_replacement() {
+        let source = "export const greeting = 'hello world';\nconsole.log(greeting);\n";
+        let run = |header: bool, marker: Option<&str>| {
+            let dir = tmp_dir();
+            let maps = tmp_dir();
+            let js = dir.join("app.js");
+            fs::write(&js, source).unwrap();
+            Obfuscator::new(Options {
+                seed: Some(b"header-map".to_vec()),
+                sourcemap_dir: Some(maps.clone()),
+                minify: false,
+                vm: false,
+                header,
+                marker: marker.map(str::to_string),
+                ..Options::default()
+            })
+            .unwrap()
+            .obfuscate_dir(&dir)
+            .unwrap();
+            let code = fs::read_to_string(&js).unwrap();
+            let map = fs::read_to_string(maps.join("app.js.map")).unwrap();
+            fs::remove_dir_all(&dir).ok();
+            fs::remove_dir_all(&maps).ok();
+            (code, map)
+        };
+        let default_header = format!("/* {} */", crate::format::MARKER);
+        for (header, marker, prefix) in [
+            (true, None, default_header),
+            (false, None, String::new()),
+            (true, Some("map build"), "/* map build */".to_string()),
+        ] {
+            let (code, map) = run(header, marker);
+            if prefix.is_empty() {
+                assert!(!code.starts_with("/*"));
+            } else {
+                assert!(code.starts_with(&prefix), "{code}");
+            }
+            let value: serde_json::Value = serde_json::from_str(&map).unwrap();
+            let decoded = crate::sourcemap::decode_mappings(value["mappings"].as_str().unwrap());
+            assert!(
+                decoded.contains(&(0, prefix.len() as i64, 0, 0)),
+                "decoder start should follow the {prefix:?} header: {decoded:?}"
+            );
+        }
+        let (_, with_header) = run(true, None);
+        let (_, without_header) = run(false, None);
+        assert_ne!(with_header, without_header);
+    }
+
+    #[test]
+    fn sourcemap_is_omitted_when_header_removal_changes_unedited_text() {
+        let dir = tmp_dir();
+        let maps = tmp_dir();
+        let js = dir.join("app.js");
+        fs::write(
+            &js,
+            format!(
+                "const greeting = 'hello world'; // /* {} */\n",
+                crate::format::MARKER
+            ),
+        )
+        .unwrap();
+        Obfuscator::new(Options {
+            seed: Some(b"header-outside-edits".to_vec()),
+            sourcemap_dir: Some(maps.clone()),
+            minify: false,
+            vm: false,
+            header: false,
+            ..Options::default()
+        })
+        .unwrap()
+        .obfuscate_dir(&dir)
+        .unwrap();
+        assert!(!maps.join("app.js.map").exists());
+        crate::pass::ensure_js_reparses(&js, &fs::read_to_string(&js).unwrap()).unwrap();
         fs::remove_dir_all(&dir).ok();
         fs::remove_dir_all(&maps).ok();
     }
@@ -2831,6 +3235,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -2913,6 +3318,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -2991,6 +3397,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -3040,6 +3447,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         })
@@ -3235,6 +3643,7 @@ mod tests {
             canaries: vec![crate::options::Canary {
                 value: "Fracital".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..vendor_opts(vec![input(&pkg, "v", VendorMode::Verbatim, false)])
         };

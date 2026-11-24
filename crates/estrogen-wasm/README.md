@@ -28,15 +28,21 @@ const { code, edits } = JSON.parse(
 	obfuscate("const x = 'hi';", /* optional seed */ undefined),
 );
 
-console.log(version()); // the engine version, e.g. "0.5.5"
+console.log(version()); // the engine version, e.g. "0.5.6"
 console.log(edits); // number of byte-range edits
 console.log(code); // the obfuscated source
 ```
 
-`obfuscate(source, seed)` returns a JSON string, so parse it. `code` is the
-obfuscated source and `edits` counts the byte-range changes, including local
-renames and generated code. It throws on a JavaScript parse error; keep your
-previous output.
+`obfuscate(source, seed, vm, topLevel, header)` returns a JSON string, so parse
+it. `code` is the obfuscated source and `edits` counts the byte-range changes,
+including local renames and generated code. `vm` reports whether the result is a
+VM chunk; `vmDeclined` gives the fallback reason when the VM was on but declined
+the source. It throws on a JavaScript parse error; keep your previous output.
+
+The last four arguments are optional. `vm` and `header` default to true;
+`topLevel` defaults to false. Set `vm` to false to use the literal pool, and
+`header` to false to omit the generated comment. `topLevel` applies only to the
+literal-pool path.
 
 A seed makes the output deterministic: the same source and seed give
 byte-identical output. Pass `undefined` or an empty string to draw fresh keys

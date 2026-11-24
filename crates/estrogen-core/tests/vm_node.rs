@@ -1388,7 +1388,7 @@ fn vm_module_context_matches_native() {
         // through the re-exported native binding.
         (
             "export const a = 6, b = a * 7; globalThis.__r = [a, b];",
-            "[globalThis.__r, a, b]",
+            "globalThis.__r",
         ),
         // dynamic import with top-level await: the wrapper awaits the async main.
         (

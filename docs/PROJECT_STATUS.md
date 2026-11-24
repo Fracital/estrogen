@@ -2,11 +2,10 @@
 
 ## Completed baseline
 
-`main` at `205102d` includes VM fixes for sloppy plain-call `this` binding,
-logical assignment used as a call argument, and an IIFE around the Astro demo
-site runtime. Earlier commits are `96790e3`, `1b17dc4`, `eefbf00` and
-`205102d`. The last published estro.help production release was built from
-that baseline. Deployment is separate from source work and requires the user's
+estro.help production was redeployed from `96edbc4` on 2026-11-23. The
+playground reports whether each result came from the VM or fell back to the
+literal pool, and its browser smoke test requires the default sample to compile
+to the VM. Deployment is separate from source work and requires the user's
 authorization. Rebuild the release CLI and run the site's VM verifier before
 any new deployment.
 
@@ -218,8 +217,8 @@ execution parity. Browser-sensitive changes need a real browser check.
 
 The Astro demo site uses `target/release/estrogen` in its build. To validate
 a new site release, first build the release CLI, then run the site's Astro
-build and `scripts/verify-vm.mjs`. The last published deployment was
-`https://da1bb5e4.estro-help.pages.dev`; do not assume this URL remains the
+build and `scripts/verify-vm.mjs`. The 2026-11-23 deployment was
+`https://be4f1fa5.estro-help.pages.dev`; do not assume this URL remains the
 latest production deployment without checking the Cloudflare project.
 
 No commits or deployments are authorized by this status document.

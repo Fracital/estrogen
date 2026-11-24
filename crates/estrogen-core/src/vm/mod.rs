@@ -27,7 +27,7 @@ pub mod opcodes;
 mod program;
 pub mod stringified;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use oxc_allocator::Allocator;
@@ -39,7 +39,7 @@ use oxc_diagnostics::Severity;
 use oxc_mangler::{MangleOptions, Mangler, ManglerReturn};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType};
 use sha2::{Digest, Sha256};
 
 use crate::error::Result;
@@ -152,7 +152,8 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
         return None;
     }
     let found = stringified::scan(&ret.program, source, true);
-    match compiler::compile_program(&ret.program, seed, true, found.sources) {
+    let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
+    match compiler::compile_program(&ret.program, seed, true, module_names, found.sources) {
         Ok(program) => Some(program.into_json_string()),
         Err(_) => None,
     }
@@ -228,7 +229,11 @@ fn compile_chunk(
             "does not parse as a module".to_string(),
         ));
     }
-    let Some(imports) = NativeImports::collect(&ret.program, source) else {
+    let module_names = match compiler::module_binding_names(&ret.program, source) {
+        Ok(names) => names,
+        Err(reason) => return Ok(VmOutcome::Declined(reason.0.to_string())),
+    };
+    let Some(imports) = NativeImports::collect(&ret.program, source, &module_names) else {
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
             eprintln!(
@@ -242,21 +247,26 @@ fn compile_chunk(
     };
     let seed = layout_seed(options, source);
     let found = stringified::scan(&ret.program, source, options.function_source);
-    let mut program =
-        match compiler::compile_program(&ret.program, &seed, known_module, found.sources) {
-            Ok(p) => p,
-            Err(_reason) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
-                    eprintln!(
-                        "estrogen VM fallback ({} bytes): {}",
-                        source.len(),
-                        _reason.0
-                    );
-                }
-                return Ok(VmOutcome::Declined(_reason.0.to_string()));
+    let mut program = match compiler::compile_program(
+        &ret.program,
+        &seed,
+        known_module,
+        module_names,
+        found.sources,
+    ) {
+        Ok(p) => p,
+        Err(_reason) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var_os("ESTROGEN_VM_TRACE").is_some() {
+                eprintln!(
+                    "estrogen VM fallback ({} bytes): {}",
+                    source.len(),
+                    _reason.0
+                );
             }
-        };
+            return Ok(VmOutcome::Declined(_reason.0.to_string()));
+        }
+    };
     let module = ModuleContext {
         needs_meta: program.uses_import_meta,
         needs_import: program.uses_dynamic_import,
@@ -340,32 +350,54 @@ struct NativeImports {
 }
 
 impl NativeImports {
-    fn collect(program: &AstProgram<'_>, source: &str) -> Option<Self> {
+    fn collect(
+        program: &AstProgram<'_>,
+        source: &str,
+        module_names: &HashMap<String, String>,
+    ) -> Option<Self> {
         let mut out = Self::default();
         for statement in &program.body {
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
             let span = match statement {
                 Statement::ImportDeclaration(decl) => {
                     if decl.phase.is_some() || decl.import_kind != ImportOrExportKind::Value {
                         return None;
                     }
                     for specifier in decl.specifiers.iter().flatten() {
-                        let name = match specifier {
+                        let local = match specifier {
                             ImportDeclarationSpecifier::ImportSpecifier(spec) => {
                                 if spec.import_kind != ImportOrExportKind::Value {
                                     return None;
                                 }
-                                spec.local.name.as_str()
+                                &spec.local
                             }
-                            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
-                                spec.local.name.as_str()
-                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => &spec.local,
                             ImportDeclarationSpecifier::ImportNamespaceSpecifier(spec) => {
-                                spec.local.name.as_str()
+                                &spec.local
                             }
+                        };
+                        let name = local.name.as_str();
+                        let renamed = module_names.get(name)?;
+                        // The native import local is now private. A shorthand
+                        // import must gain an alias so its imported, public name
+                        // does not change with the local binding.
+                        let replacement = match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(spec)
+                                if spec.imported.span() == local.span =>
+                            {
+                                format!(
+                                    "{} as {}",
+                                    source
+                                        .get(local.span.start as usize..local.span.end as usize)?,
+                                    renamed
+                                )
+                            }
+                            _ => renamed.clone(),
                         };
                         // The wrapper and the runtime use these builtins, so
                         // imported bindings must not shadow their names.
                         if runtime_free_names().contains(name)
+                            || runtime_free_names().contains(renamed)
                             || matches!(
                                 name,
                                 "Object"
@@ -384,7 +416,12 @@ impl NativeImports {
                         {
                             return None;
                         }
-                        out.bindings.push(name.to_string());
+                        edits.push((
+                            local.span.start as usize,
+                            local.span.end as usize,
+                            replacement,
+                        ));
+                        out.bindings.push(renamed.clone());
                     }
                     decl.span
                 }
@@ -404,8 +441,17 @@ impl NativeImports {
                 }
                 _ => continue,
             };
-            let text = source.get(span.start as usize..span.end as usize)?;
-            out.statements.push_str(text);
+            let start = span.start as usize;
+            let end = span.end as usize;
+            let mut cursor = start;
+            let mut text = String::new();
+            for (edit_start, edit_end, replacement) in edits {
+                text.push_str(source.get(cursor..edit_start)?);
+                text.push_str(&replacement);
+                cursor = edit_end;
+            }
+            text.push_str(source.get(cursor..end)?);
+            out.statements.push_str(&text);
             out.statements.push('\n');
         }
         Some(out)
@@ -432,7 +478,7 @@ fn emit_chunk(
     // (mirroring [`FileKeys::decoder_name`]). The chunk is a full replacement, so
     // the only other top-level name is the pool decoder; draw the helper name
     // first, then the pool, and guard against the astronomically unlikely clash.
-    let mut vm_name = keys.decoder_name();
+    let mut vm_name = keys.decoder_name()?;
     let mut pool = PoolBuilder::new(keys)?;
     let mut pool_name = pool.name().to_string();
     while source.contains(&vm_name) || vm_name == pool_name {
@@ -577,16 +623,9 @@ fn emit_chunk(
         setup.push_str(&format!("const {exports_name}=Object.create(null);"));
         opts.push(format!("exports:{exports_name}"));
         // The VM wrote each export's final value into the exports object during
-        // the run above; re-export them so a consumer links to them. A plain
-        // identifier name re-exports as a const binding, which also makes the
-        // name readable in the module (as `export const` does). `default`, a
-        // reserved word, a string export name, or a name an import already binds
-        // (a public name equal to an import local, as in `import { D as t }` with
-        // `export { m as t }`) cannot be a const binding, since the const would
-        // redeclare it, so each binds a fresh local and re-exports through a
-        // specifier, and `default` through `export default`. The value is settled
-        // by here.
-        let mut const_bindings = Vec::new();
+        // the run above. Re-export each through a fresh native local so the
+        // module's public name stays stable while its internal binding is
+        // private. `default` uses the default-export form.
         let mut spec_decls = Vec::new();
         let mut spec_exports = Vec::new();
         let mut default_slot = None;
@@ -596,19 +635,11 @@ fn emit_chunk(
         for (i, name) in module.exports.iter().enumerate() {
             if name == "default" {
                 default_slot = Some(i);
-            } else if is_plain_identifier_name(name)
-                && !is_reserved_word(name)
-                && !imports.bindings.iter().any(|b| b == name)
-            {
-                const_bindings.push(format!("{name}={exports_name}[{i}]"));
             } else {
                 let tmp = fresh(&format!("{exports_name}x{i}"), source, &pool_name);
                 spec_decls.push(format!("{tmp}={exports_name}[{i}]"));
                 spec_exports.push(format!("{tmp} as {}", export_name_token(name)));
             }
-        }
-        if !const_bindings.is_empty() {
-            export_tail.push_str(&format!("export const {};", const_bindings.join(",")));
         }
         if !spec_decls.is_empty() {
             export_tail.push_str(&format!(
@@ -672,7 +703,7 @@ fn emit_chunk(
     }
     Ok(Ok((
         format!(
-        "/* {MARKER} */{runtime_import}{imports}{runtime_binding}{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
+            "/* {MARKER} */{runtime_import}{imports}{runtime_binding}{decoder}{decompress_prologue}{setup}{await_kw}{vm_name}(JSON.parse({program_arg}){argument})();{export_tail}",
             imports = imports.statements,
         ),
         shape,
@@ -899,58 +930,6 @@ fn export_name_token(name: &str) -> String {
     } else {
         serde_json::to_string(name).expect("export name JSON")
     }
-}
-
-/// Whether `name` cannot be a `const` binding in the module wrapper, so it needs
-/// the specifier export form. Covers the JS reserved words and the strict-mode
-/// restricted names (`eval`, `arguments`); the wrapper is always a strict module.
-/// A few contextual words are included conservatively, which only chooses the
-/// specifier form for them, never wrong output.
-fn is_reserved_word(name: &str) -> bool {
-    matches!(
-        name,
-        "do" | "if"
-            | "in"
-            | "for"
-            | "let"
-            | "new"
-            | "try"
-            | "var"
-            | "case"
-            | "else"
-            | "enum"
-            | "eval"
-            | "null"
-            | "this"
-            | "true"
-            | "void"
-            | "with"
-            | "await"
-            | "break"
-            | "catch"
-            | "class"
-            | "const"
-            | "false"
-            | "super"
-            | "throw"
-            | "while"
-            | "yield"
-            | "delete"
-            | "export"
-            | "import"
-            | "return"
-            | "static"
-            | "switch"
-            | "typeof"
-            | "default"
-            | "extends"
-            | "finally"
-            | "continue"
-            | "debugger"
-            | "function"
-            | "arguments"
-            | "instanceof"
-    )
 }
 
 /// Whether `name` is a plain ASCII identifier the wrapper can write bare. A

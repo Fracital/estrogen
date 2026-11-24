@@ -46,6 +46,8 @@ struct Output {
 /// (absent or `Some(true)`) compiles a covered chunk to bytecode. `top_level`,
 /// when `Some(true)`, renames a classic script's top-level names too (the
 /// edit-and-splice path only); the default keeps them, since they can be globals.
+/// `header`, when `Some(false)`, drops the generated comment header; the default
+/// keeps it.
 ///
 /// Returns a JSON string `{"code":...,"edits":...,"map":...,"vm":...,
 /// "vmDeclined":...}` for the caller to parse; `map` is present only on an
@@ -59,6 +61,7 @@ pub fn obfuscate(
     seed: Option<String>,
     vm: Option<bool>,
     top_level: Option<bool>,
+    header: Option<bool>,
 ) -> Result<String, JsValue> {
     let mut options = Options::default();
     if let Some(seed) = seed {
@@ -68,6 +71,7 @@ pub fn obfuscate(
     }
     options.vm = vm.unwrap_or(true);
     options.top_level_names = top_level.unwrap_or(false);
+    options.header = header.unwrap_or(true);
 
     let out = estrogen_core::obfuscate_js(source, &options)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;

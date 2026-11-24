@@ -19,6 +19,10 @@
 //! encoded blobs. A plain match of one inside a run of at least [`BLOB_RUN`]
 //! base64 alphabet characters is ignored; outside such a run (`wispURL`,
 //! `"wisp"`) it still fails the build.
+//!
+//! A canary with `word` set is not substring-scanned, including its encoded
+//! forms. It is only a constraint on names estrogen generates, so a short word
+//! does not false-positive inside VM bytecode.
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -103,12 +107,14 @@ pub struct CanaryScanner {
 }
 
 impl CanaryScanner {
-    /// Build the scanner. Empty values are dropped. `ignore_case` makes the
-    /// plain and percent-decoded forms match without regard to ASCII case; the
-    /// base64 forms are always exact.
+    /// Build the scanner. Empty values are dropped, and so is a `word` canary:
+    /// that value is not a substring to find, in any form. `ignore_case` makes
+    /// the plain and percent-decoded forms match without regard to ASCII case;
+    /// the base64 forms are always exact.
     pub fn new(canaries: &[Canary], ignore_case: bool) -> Self {
         let values: Vec<String> = canaries
             .iter()
+            .filter(|c| !c.word)
             .map(|c| c.value.clone())
             .filter(|v| !v.is_empty())
             .collect();
@@ -344,6 +350,7 @@ mod tests {
             .map(|v| Canary {
                 value: v.to_string(),
                 reason: String::new(),
+                word: false,
             })
             .collect();
         CanaryScanner::new(&list, ignore_case)
@@ -355,6 +362,37 @@ mod tests {
             .into_iter()
             .map(|h| (h.value, h.form.label(), h.gzip))
             .collect()
+    }
+
+    #[test]
+    fn a_word_canary_is_not_scanned_inside_text_that_contains_it() {
+        let text = b"vm bytecode uv xuvy still has the letters";
+        let word = Canary {
+            value: "uv".to_string(),
+            reason: "short word".to_string(),
+            word: true,
+        };
+        let plain = Canary {
+            value: "uv".to_string(),
+            reason: String::new(),
+            word: false,
+        };
+        assert!(CanaryScanner::new(std::slice::from_ref(&word), false)
+            .scan(text)
+            .unwrap()
+            .is_empty());
+        let hits = found(&CanaryScanner::new(&[plain], false), text);
+        assert_eq!(hits, [("uv".to_string(), "plain", false)]);
+        let other = Canary {
+            value: "plaincanary".to_string(),
+            reason: String::new(),
+            word: false,
+        };
+        let mixed = found(
+            &CanaryScanner::new(&[word, other], false),
+            b"uv sits beside plaincanary",
+        );
+        assert_eq!(mixed, [("plaincanary".to_string(), "plain", false)]);
     }
 
     #[test]

@@ -69,12 +69,106 @@ enum FnBody<'a> {
     Expr(&'a Expression<'a>),
 }
 
+/// Give every ES-module root binding a private spelling. The wrapper uses the
+/// same map for native import locals. A candidate already present anywhere in
+/// the source is skipped, which also keeps the generated names apart from every
+/// original binding and free name.
+pub(super) fn module_binding_names(
+    program: &Program<'_>,
+    source: &str,
+) -> R<HashMap<String, String>> {
+    let mut names = Vec::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ImportDeclaration(decl) => {
+                for specifier in decl.specifiers.iter().flatten() {
+                    let id = match specifier {
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportSpecifier(spec) => {
+                            &spec.local
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportDefaultSpecifier(spec) => {
+                            &spec.local
+                        }
+                        oxc_ast::ast::ImportDeclarationSpecifier::ImportNamespaceSpecifier(
+                            spec,
+                        ) => &spec.local,
+                    };
+                    names.push(id.name.as_str().to_string());
+                }
+            }
+            Statement::VariableDeclaration(decl) => {
+                for declarator in &decl.declarations {
+                    collect_pattern_names(&declarator.id, &mut names)?;
+                }
+            }
+            Statement::FunctionDeclaration(func) => {
+                if let Some(id) = &func.id {
+                    names.push(id.name.as_str().to_string());
+                }
+            }
+            Statement::ClassDeclaration(class) => {
+                if let Some(id) = &class.id {
+                    names.push(id.name.as_str().to_string());
+                }
+            }
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::VariableDeclaration(decl) => {
+                    for declarator in &decl.declarations {
+                        collect_pattern_names(&declarator.id, &mut names)?;
+                    }
+                }
+                Declaration::FunctionDeclaration(func) => {
+                    if let Some(id) = &func.id {
+                        names.push(id.name.as_str().to_string());
+                    }
+                }
+                Declaration::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        names.push(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                    if let Some(id) = &func.id {
+                        names.push(id.name.as_str().to_string());
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        names.push(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            },
+            other => collect_function_var_stmt(other, &mut names)?,
+        }
+    }
+
+    let mut renamed = HashMap::new();
+    for name in names {
+        if renamed.contains_key(&name) {
+            continue;
+        }
+        let mut index = renamed.len();
+        let mut candidate = format!("$m{index}");
+        while source.contains(&candidate) || renamed.values().any(|name| name == &candidate) {
+            index += 1;
+            candidate = format!("$m{index}");
+        }
+        renamed.insert(name, candidate);
+    }
+    Ok(renamed)
+}
+
 /// Compile a parsed module into a VM program, or report the first construct
 /// outside the subset. `seed` keys the opcode layout.
 pub fn compile_program(
     program: &Program<'_>,
     seed: &str,
     known_module: bool,
+    module_names: HashMap<String, String>,
     sources: HashMap<u32, String>,
 ) -> R<VmProgram> {
     let mut c = Compiler {
@@ -87,6 +181,7 @@ pub fn compile_program(
         uses_dynamic_import: false,
         exports: Vec::new(),
         export_writes: Vec::new(),
+        module_names,
         keep_names: names_observable(program),
         strict: false,
         classic: None,
@@ -228,9 +323,15 @@ struct Compiler {
     /// Each deferred export writeback as `(local binding, public name)`. The main
     /// loads the local binding and stores it under the public name at the end of
     /// the run. An aliased `export { a as b }` loads `a` and exports `b`; a plain
-    /// `export const a` or `export { a }` has the two the same. `export default`
-    /// is written inline at its statement, so it is not in this list.
+    /// `export const a` or `export { a }` has the two the same. An anonymous
+    /// `export default` is written inline at its statement, so it is not in this
+    /// list. A named default declaration has a root binding and is written back
+    /// here too.
     export_writes: Vec<(String, String)>,
+    /// Private spellings for an ES module's root bindings. Imports resolve
+    /// through the wrapper's renamed native locals; all other root declarations
+    /// use these names in their slots. Classic scripts clear this map.
+    module_names: HashMap<String, String>,
     /// Whether the chunk observes a callable's name. When false, every function
     /// and class name is dropped from the emitted program, so a decoded program
     /// carries no original identifier and `fn.name`/`constructor.name` read as
@@ -349,6 +450,7 @@ impl Compiler {
                 .iter()
                 .any(|d| d.directive == "use strict");
         if !allow_module_var {
+            self.module_names.clear();
             if has_top_level_await(program) {
                 // Only a module can await at its top level, so this chunk runs
                 // as one and keeps the plain module wrapper. Its kind is still
@@ -395,8 +497,9 @@ impl Compiler {
         // After the body runs, write each exported binding's final value to the
         // module exports object the wrapper re-exports. A `const`/`let`/`function`
         // binding has settled by here; a `let` reassigned later is exported as its
-        // final value, which the snapshot model approximates. `export default` is
-        // not in this list; it was written inline at its own statement.
+        // final value, which the snapshot model approximates. An anonymous
+        // `export default` is not in this list; it was written inline at its own
+        // statement.
         for (local, public) in self.export_writes.clone() {
             self.emit_load_name(&local)?;
             let idx = self.consts.add_str(&public);
@@ -989,10 +1092,9 @@ impl Compiler {
         Ok(())
     }
 
-    /// Compile the value of an `export default` declaration onto the stack. A
-    /// function or class declares no module binding here (its name is only
-    /// self-referential), so it compiles as a value; every other form is an
-    /// expression.
+    /// Compile an anonymous `export default` declaration onto the stack. Named
+    /// function and class defaults are root bindings handled by the main body's
+    /// declaration pass. Every other form is an expression.
     fn compile_export_default(&mut self, decl: &ExportDefaultDeclarationKind<'_>) -> R<()> {
         match decl {
             ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
@@ -1042,13 +1144,14 @@ impl Compiler {
         let mut var_names = Vec::new();
         collect_function_vars(stmts, &mut var_names)?;
         for name in var_names {
+            let local_name = self.current_scope_name(&name);
             let existing = self
                 .scopes
                 .last()
                 .expect("base scope")
                 .names
                 .iter()
-                .position(|n| n == &name);
+                .position(|n| n == local_name);
             let slot = match existing {
                 Some(slot) => slot,
                 None => {
@@ -1110,13 +1213,14 @@ impl Compiler {
                         .name
                         .as_str()
                         .to_string();
+                    let local_name = self.current_scope_name(&name);
                     let slot = self
                         .scopes
                         .last()
                         .expect("scope")
                         .names
                         .iter()
-                        .position(|existing| existing == &name)
+                        .position(|existing| existing == local_name)
                         .unwrap_or_else(|| self.add_local(&name));
                     hoisted.push((slot, func));
                 }
@@ -1131,6 +1235,40 @@ impl Compiler {
                     let slot = self.add_local(name.name.as_str());
                     self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 1);
                 }
+                Statement::ExportDefaultDeclaration(ex) if top_level => match &ex.declaration {
+                    // A named default function has a module binding and hoists
+                    // like any other function declaration.
+                    ExportDefaultDeclarationKind::FunctionDeclaration(func)
+                        if func.id.is_some() =>
+                    {
+                        let name = func.id.as_ref().expect("named default function");
+                        let name = name.name.as_str().to_string();
+                        let local_name = self.current_scope_name(&name);
+                        let slot = self
+                            .scopes
+                            .last()
+                            .expect("scope")
+                            .names
+                            .iter()
+                            .position(|existing| existing == local_name)
+                            .unwrap_or_else(|| self.add_local(&name));
+                        hoisted.push((slot, func));
+                        self.exports.push("default".to_string());
+                        self.export_writes.push((name, "default".to_string()));
+                    }
+                    // A named default class has a module binding in TDZ until
+                    // its declaration evaluates, in addition to the class's own
+                    // name used by its methods.
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) if class.id.is_some() => {
+                        let name = class.id.as_ref().expect("named default class");
+                        let name = name.name.as_str().to_string();
+                        let slot = self.add_local(&name);
+                        self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 1);
+                        self.exports.push("default".to_string());
+                        self.export_writes.push((name, "default".to_string()));
+                    }
+                    _ => {}
+                },
                 Statement::ExportDeclaration(ex) if top_level => match &ex.declaration {
                     // `export function h() {}` hoists like a plain function
                     // declaration and records `h` as an export the wrapper writes
@@ -1243,6 +1381,14 @@ impl Compiler {
             }
             if let Statement::ExportDeclaration(ex) = stmt {
                 if matches!(&ex.declaration, Declaration::FunctionDeclaration(_)) {
+                    continue;
+                }
+            }
+            if let Statement::ExportDefaultDeclaration(ex) = stmt {
+                if matches!(
+                    &ex.declaration,
+                    ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_some()
+                ) {
                     continue;
                 }
             }
@@ -1488,15 +1634,38 @@ impl Compiler {
                 }
                 Ok(())
             }
-            // `export default <expr|function|class>`. Evaluate the value here, in
-            // module order, and write it to the exports object under `default`.
-            Statement::ExportDefaultDeclaration(ex) if top_level => {
-                self.compile_export_default(&ex.declaration)?;
-                let idx = self.consts.add_str("default");
-                self.emit1("EXPORT_BINDING", idx as i64);
-                self.exports.push("default".to_string());
-                Ok(())
-            }
+            // `export default <expr|function|class>`. A named function was
+            // hoisted above. A named class initializes its root binding here.
+            // Every other form writes the `default` export immediately.
+            Statement::ExportDefaultDeclaration(ex) if top_level => match &ex.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) if func.id.is_some() => {
+                    Ok(())
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(class) if class.id.is_some() => {
+                    let name = class.id.as_ref().expect("named default class");
+                    let (depth, outer_slot) = self
+                        .resolve(name.name.as_str())
+                        .ok_or(Unsupported("default class binding"))?;
+                    // The outer module binding is mutable, but methods capture a
+                    // separate immutable class-name binding. Build with that inner
+                    // binding in scope, then initialize the outer binding with the
+                    // class value left on the stack.
+                    self.open_scope();
+                    let inner_slot = self.add_local(name.name.as_str());
+                    self.emit1("DECLARE_SLOT", ((inner_slot as i64) << 2) | 2);
+                    self.compile_class(class, None, Some(pack_addr(0, inner_slot)))?;
+                    self.close_scope();
+                    self.emit1("INIT_SLOT", pack_addr(depth, outer_slot));
+                    Ok(())
+                }
+                _ => {
+                    self.compile_export_default(&ex.declaration)?;
+                    let idx = self.consts.add_str("default");
+                    self.emit1("EXPORT_BINDING", idx as i64);
+                    self.exports.push("default".to_string());
+                    Ok(())
+                }
+            },
             Statement::ForOfStatement(s) => {
                 // An async generator also suspends across its for-await
                 // iterator close. The compiler's finally closure is resumable
@@ -3646,10 +3815,21 @@ impl Compiler {
 
     // ---- name resolution ----
 
+    fn current_scope_name<'a>(&'a self, name: &'a str) -> &'a str {
+        let module_root =
+            self.scopes.len() == 1 && self.fns.last().is_some_and(|frame| frame.is_module_main);
+        if module_root {
+            self.module_names.get(name).map_or(name, String::as_str)
+        } else {
+            name
+        }
+    }
+
     fn add_local(&mut self, name: &str) -> usize {
+        let name = self.current_scope_name(name).to_string();
         let scope = self.scopes.last_mut().expect("a scope is open");
         let idx = scope.names.len();
-        scope.names.push(name.to_string());
+        scope.names.push(name);
         idx
     }
 
@@ -4001,7 +4181,14 @@ impl Compiler {
     fn resolve(&self, name: &str) -> Option<(usize, usize)> {
         let top = self.scopes.len();
         for (i, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some(pos) = scope.names.iter().position(|n| n == name) {
+            // Inner declarations shadow a root binding under its original name.
+            // Only the module-root scope uses the private spelling.
+            let local = if i == 0 {
+                self.module_names.get(name).map_or(name, String::as_str)
+            } else {
+                name
+            };
+            if let Some(pos) = scope.names.iter().position(|n| n == local) {
                 return Some((top - 1 - i, pos));
             }
         }
@@ -4020,6 +4207,8 @@ impl Compiler {
         match self.resolve(name) {
             Some((depth, slot)) => self.emit1("LOAD_SLOT", pack_addr(depth, slot)),
             None => {
+                let renamed = self.module_names.get(name).cloned();
+                let name = renamed.as_deref().unwrap_or(name);
                 self.note_global(name, GLOBAL_READ);
                 let i = self.consts.add_str(name);
                 self.emit1("LOAD_GLOBAL", i as i64);
@@ -4032,6 +4221,8 @@ impl Compiler {
         match self.resolve(name) {
             Some((depth, slot)) => self.emit1("STORE_SLOT", pack_addr(depth, slot)),
             None => {
+                let renamed = self.module_names.get(name).cloned();
+                let name = renamed.as_deref().unwrap_or(name);
                 let i = self.consts.add_str(name);
                 // Strict code in a classic script must not create a global for
                 // an unresolvable name; it takes the strict accessor.
@@ -4050,6 +4241,8 @@ impl Compiler {
         match self.resolve(name) {
             Some((depth, slot)) => self.emit1("TYPEOF_SLOT", pack_addr(depth, slot)),
             None => {
+                let renamed = self.module_names.get(name).cloned();
+                let name = renamed.as_deref().unwrap_or(name);
                 self.note_global(name, GLOBAL_TYPEOF);
                 let i = self.consts.add_str(name);
                 self.emit1("TYPEOF_GLOBAL", i as i64);

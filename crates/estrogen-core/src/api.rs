@@ -26,9 +26,9 @@ pub struct Obfuscated {
     /// Number of byte-range edits, including generated code and the watermark.
     pub edits: usize,
     /// The V3 source map JSON tracing the output back to `source`, when the
-    /// result came from the edit-and-splice path. A VM chunk is a whole-file
-    /// replacement with no edit list, so it carries no map, and unchanged input
-    /// carries none either.
+    /// result came from the edit-and-splice path and the header-adjusted edits
+    /// reproduce the final output. A VM chunk is a whole-file replacement with
+    /// no edit list, so it carries no map, and unchanged input carries none either.
     pub map: Option<String>,
     /// Whether the result is a VM chunk.
     pub vm: bool,
@@ -51,6 +51,7 @@ pub struct Obfuscated {
 /// This raises the cost of reading the code. It is not secrecy: the pool key
 /// ships in the output, right next to the decoder, so anyone can run it back.
 pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
+    crate::obfuscator::validate_header_options(options)?;
     let path = Path::new("input.js");
 
     // The VM path: a whole-file replacement, the default for a chunk it covers.
@@ -58,6 +59,8 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
     if options.vm {
         match crate::vm::try_compile_chunk_reporting(source, options, None, false)? {
             crate::vm::VmOutcome::Compiled { code, .. } => {
+                let code = output_header(&code, options);
+                ensure_js_reparses(path, &code)?;
                 check_canaries(path, &code, options)?;
                 return Ok(Obfuscated {
                     code,
@@ -87,6 +90,7 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
 
     let count = edits.len();
     let rewritten = edits.apply(source)?;
+    let rewritten = output_header(&rewritten, options);
     ensure_js_reparses(path, &rewritten)?;
     check_canaries(path, &rewritten, options)?;
 
@@ -97,8 +101,11 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
     if options.minify {
         if let Some(minified) = crate::minify::minify_js(path, &rewritten) {
             if check_canaries(path, &minified, options).is_ok() {
+                let code = output_header(&minified, options);
+                ensure_js_reparses(path, &code)?;
+                check_canaries(path, &code, options)?;
                 return Ok(Obfuscated {
-                    code: minified,
+                    code,
                     edits: count,
                     map: None,
                     vm: false,
@@ -108,14 +115,30 @@ pub fn obfuscate_js(source: &str, options: &Options) -> Result<Obfuscated> {
         }
     }
 
-    let map = crate::sourcemap::build_v3("input.js", source, &edits.sorted());
+    let edits = crate::obfuscator::apply_header_to_edits(&edits, options);
+    let map = match edits.apply(source) {
+        Ok(mapped) if mapped == rewritten => Some(crate::sourcemap::build_v3(
+            "input.js",
+            source,
+            &edits.sorted(),
+        )),
+        // Header replacement in untouched source text is outside the edit list.
+        // Omit the map rather than ship positions for different output bytes.
+        _ => None,
+    };
     Ok(Obfuscated {
         code: rewritten,
         edits: count,
-        map: Some(map),
+        map,
         vm: false,
         vm_declined,
     })
+}
+
+/// Apply the same header policy as the directory walk. The wasm demo uses this
+/// in-memory path, so its header toggle must not stop at the CLI.
+fn output_header(code: &str, options: &Options) -> String {
+    crate::watermark::apply_header(code, options.marker.as_deref(), options.header).into_owned()
 }
 
 /// Fail closed when a configured canary survives in the output.
@@ -205,6 +228,157 @@ mod tests {
     }
 
     #[test]
+    fn header_option_applies_to_vm_and_literal_pool_output() {
+        for vm in [true, false] {
+            let out = obfuscate_js(
+                "const greeting = 'header test'; console.log(greeting);",
+                &Options {
+                    seed: Some(b"header-api".to_vec()),
+                    vm,
+                    header: false,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            assert!(out.edits > 0);
+            assert_eq!(out.vm, vm);
+            assert!(
+                !out.code.contains(crate::format::MARKER),
+                "header survived with vm = {vm}"
+            );
+            assert!(!out.code.starts_with("/*"));
+        }
+    }
+
+    #[test]
+    fn marker_options_match_directory_validation() {
+        let cases = [
+            (
+                Options {
+                    marker: Some("bad */".to_string()),
+                    ..Options::default()
+                },
+                "--marker",
+            ),
+            (
+                Options {
+                    header: false,
+                    marker: Some("build 7f3a".to_string()),
+                    ..Options::default()
+                },
+                "--no-header",
+            ),
+            (
+                Options {
+                    marker: Some("built by Fracital".to_string()),
+                    canaries: vec![crate::options::Canary {
+                        value: "Fracital".to_string(),
+                        reason: String::new(),
+                        word: false,
+                    }],
+                    ..Options::default()
+                },
+                "--marker",
+            ),
+        ];
+        for (options, setting) in cases {
+            let expected = crate::Obfuscator::new(options.clone())
+                .err()
+                .expect("directory validation must refuse the options");
+            let err = obfuscate_js("const greeting = 'hello world';", &options)
+                .expect_err("in-memory validation must refuse the options");
+            assert!(matches!(err, Error::Config { .. }), "{err}");
+            assert_eq!(err.to_string(), expected.to_string());
+            let Error::Config { path, .. } = err else {
+                unreachable!()
+            };
+            assert_eq!(path, Path::new(setting));
+        }
+    }
+
+    #[test]
+    fn custom_marker_output_reparses_on_every_path() {
+        for vm in [true, false] {
+            for minify in [true, false] {
+                let out = obfuscate_js(
+                    "const greeting = 'header test'; console.log(greeting);",
+                    &Options {
+                        seed: Some(b"marker-api".to_vec()),
+                        marker: Some("build 7f3a".to_string()),
+                        vm,
+                        minify,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+                assert!(out.code.starts_with("/* build 7f3a */"));
+                assert!(!out.code.contains(crate::format::MARKER));
+                ensure_js_reparses(Path::new("input.js"), &out.code).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn source_map_columns_follow_the_header_policy() {
+        let default_header = format!("/* {} */", crate::format::MARKER);
+        let cases = [
+            (None, true, default_header.clone()),
+            (None, false, String::new()),
+            (
+                Some("map build".to_string()),
+                true,
+                "/* map build */".to_string(),
+            ),
+        ];
+        let mut maps = Vec::new();
+        for (marker, header, prefix) in cases {
+            let out = obfuscate_js(
+                "export const greeting = 'hello world';\nconsole.log(greeting);\n",
+                &Options {
+                    marker,
+                    header,
+                    ..literal_opts(b"header-map")
+                },
+            )
+            .unwrap();
+            if prefix.is_empty() {
+                assert!(!out.code.starts_with("/*"));
+            } else {
+                assert!(out.code.starts_with(&prefix), "{}", out.code);
+            }
+            let map = out.map.expect("unminified literal output has a map");
+            let value: serde_json::Value = serde_json::from_str(&map).unwrap();
+            let decoded = crate::sourcemap::decode_mappings(value["mappings"].as_str().unwrap());
+            assert!(
+                decoded.contains(&(0, prefix.len() as i64, 0, 0)),
+                "decoder start should follow the {prefix:?} header: {decoded:?}"
+            );
+            maps.push(map);
+        }
+        assert_ne!(maps[0], maps[1], "header removal must move mappings");
+        assert_ne!(maps[0], maps[2], "marker substitution must move mappings");
+    }
+
+    #[test]
+    fn a_map_is_omitted_when_header_removal_changes_unedited_text() {
+        let source = format!(
+            "const greeting = 'hello world'; // /* {} */\n",
+            crate::format::MARKER
+        );
+        let out = obfuscate_js(
+            &source,
+            &Options {
+                header: false,
+                ..literal_opts(b"header-outside-edits")
+            },
+        )
+        .unwrap();
+        ensure_js_reparses(Path::new("input.js"), &out.code).unwrap();
+        assert!(!out.code.contains(crate::format::MARKER));
+        assert!(out.map.is_none());
+    }
+
+    #[test]
     fn source_with_no_literal_is_unchanged() {
         // No string, number, or boolean to disguise, so the pass makes no edits.
         let out = obfuscate_js("const a = b + c;", &literal_opts(b"x")).unwrap();
@@ -230,6 +404,7 @@ mod tests {
         opts.canaries = vec![crate::options::Canary {
             value: "secretIdent".to_string(),
             reason: String::new(),
+            word: false,
         }];
         let err = obfuscate_js("const secretIdent = 'x';", &opts).unwrap_err();
         assert!(matches!(err, Error::Canary { .. }));

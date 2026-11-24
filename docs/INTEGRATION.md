@@ -13,15 +13,18 @@ estrogen runs once per build, over fresh bundler output. For watch builds,
 `estrogen --watch` re-runs on change and protects only the chunks the bundler
 just wrote.
 
-A second run over protected output does not redo it. Every file estrogen wrote
-starts with its header (or the `--marker` text), and a run skips those files as
-`already obfuscated`, VM chunks included. Adding a canary, changing an option or
-moving a file onto the VM therefore needs a fresh, unprotected build. When the
-bundler is slow to rerun, keep a copy of its output (STomp's demo keeps
-`<out>.native`) and run estrogen over a new copy of that each time. A canary
-still fails a second run: skipped files are scanned too. With `--marker ""`
-there is no header, so a second run cannot tell output from source and must not
-happen.
+A second run over protected output does not redo it. By default a protected file
+starts with its header (or the `--marker` text) and is skipped as `already
+obfuscated`. With `--no-header` or `--marker ""`, the run recognizes the existing
+pool decoder and the exact shared runtime instead, including inline scripts.
+Decoder-less JavaScript, such as a proxy-only rename, has no non-comment
+recognition signal; regenerate it from a fresh build. A markup-only repeat is
+skipped as `nothing to hide`.
+
+Adding a canary, changing an option or moving a file onto the VM needs a fresh,
+unprotected build. When the bundler is slow to rerun, keep a copy of its output
+(STomp's demo keeps `<out>.native`) and run estrogen over a new copy each time.
+A canary still fails a repeat run: skipped files are scanned too.
 
 ## esbuild
 

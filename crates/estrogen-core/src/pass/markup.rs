@@ -624,6 +624,7 @@ mod tests {
                 .map(|v| Canary {
                     value: (*v).to_string(),
                     reason: String::new(),
+                    word: false,
                 })
                 .collect(),
             ..Options::default()
@@ -649,6 +650,7 @@ mod tests {
             canaries: vec![Canary {
                 value: "powerMouse".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         };
@@ -676,6 +678,7 @@ mod tests {
             canaries: vec![Canary {
                 value: "powerMouse".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         };
@@ -743,6 +746,7 @@ mod tests {
             canaries: vec![Canary {
                 value: "Scramjet".to_string(),
                 reason: String::new(),
+                word: false,
             }],
             ..Options::default()
         };
