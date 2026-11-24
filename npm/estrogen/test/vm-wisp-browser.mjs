@@ -26,10 +26,24 @@ if (!endpoint) {
 	process.exit(0);
 }
 
+// WISP_TEST_DEPS names the package that has holywisp and playwright-core
+// installed, WISP_TEST_WORKER the powerMouse service worker, and
+// ESTROGEN_BINARY the CLI. The defaults are sibling checkouts and the debug
+// build.
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
-const require = createRequire(resolve(repo, '../Fracital/package.json'));
-const workerSource = resolve(repo, '../powerMouse/dist/serviceWorker.js');
-const cli = resolve(repo, 'target/debug/estrogen');
+const require = createRequire(
+	resolve(
+		process.env.WISP_TEST_DEPS ?? resolve(repo, '../Fracital'),
+		'package.json',
+	),
+);
+const workerSource = resolve(
+	process.env.WISP_TEST_WORKER ??
+		resolve(repo, '../powerMouse/dist/serviceWorker.js'),
+);
+const cli = resolve(
+	process.env.ESTROGEN_BINARY ?? resolve(repo, 'target/debug/estrogen'),
+);
 let holyWispPath;
 try {
 	holyWispPath = require.resolve('holywisp');
@@ -134,7 +148,9 @@ try {
 	);
 
 	echo = createTcpServer((socket) =>
-		socket.on('data', (bytes) => socket.write(bytes)),
+		// The relay resets the TCP stream when a page closes; without a
+		// handler that ECONNRESET crashes the test.
+		socket.on('data', (bytes) => socket.write(bytes)).on('error', () => {}),
 	);
 	const listen = (instance) =>
 		new Promise((ok, fail) => {

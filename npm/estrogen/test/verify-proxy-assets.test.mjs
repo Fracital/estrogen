@@ -48,3 +48,54 @@ test('the coverage gate inventories js, mjs and cjs and rejects fallbacks', () =
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test('the coverage gate reads a build written with --no-header by its code', () => {
+	const root = mkdtempSync(join(tmpdir(), 'estrogen-proxy-headerless-'));
+	const source = join(root, 'native');
+	const protectedDir = join(root, 'protected');
+	const runtime = '=(function(){const e=Reflect.apply;const t=Reflect.ownKeys;';
+	const shapes = {
+		// An ES module chunk, a CommonJS chunk, and a classic script whose
+		// page globals keep native stubs ahead of the VM.
+		'module.mjs': `const $V6wg${runtime}`,
+		'lib.cjs': `(()=>{const $1Xw0${runtime}`,
+		'page.js': `var g;function h(){}(()=>{const $9Rof${runtime}`,
+		'shared.mjs': 'import{V as $Ab1c}from"./estrogen-vm.mjs";',
+	};
+	try {
+		mkdirSync(source);
+		mkdirSync(protectedDir);
+		for (const [file, code] of Object.entries(shapes)) {
+			writeFileSync(join(source, file), 'console.log(1);');
+			writeFileSync(join(protectedDir, file), code);
+		}
+		const run = () =>
+			spawnSync(
+				process.execPath,
+				[cli, source, protectedDir, '--require-full-vm'],
+				{ encoding: 'utf8' },
+			);
+		const full = run();
+		assert.equal(full.status, 0, full.stderr);
+		assert.equal(JSON.parse(full.stdout).vm, 4);
+
+		writeFileSync(
+			join(protectedDir, 'lib.cjs'),
+			'var $eKAn=(function(){function U(s){',
+		);
+		const fallback = run();
+		assert.notEqual(fallback.status, 0);
+		assert.equal(JSON.parse(fallback.stdout).fallback, 1);
+
+		// Native code ahead of the VM leaves the file outside it.
+		writeFileSync(
+			join(protectedDir, 'page.js'),
+			`var g=1;(()=>{const $9Rof${runtime}`,
+		);
+		const unprotected = run();
+		assert.notEqual(unprotected.status, 0);
+		assert.equal(JSON.parse(unprotected.stdout).unprotected, 1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

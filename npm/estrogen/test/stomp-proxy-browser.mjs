@@ -7,7 +7,8 @@
 // browser context and a fresh upstream HTTP fixture on an ephemeral port.
 //
 // STOMP_TEST_ORIGIN=http://127.0.0.1:8141 STOMP_TEST_REPO=... \
-// STOMP_EXPECT_WORKER_SHA256=... ESTROGEN_CDP=http://127.0.0.1:9357 \
+// STOMP_EXPECT_WORKER_SHA256=... STOMP_TEST_SCOPE=/stomp/ \
+// ESTROGEN_CDP=http://127.0.0.1:9357 \
 // node npm/estrogen/test/stomp-proxy-browser.mjs
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -26,6 +27,9 @@ if (!origin || !cdp) {
 	process.exit(0);
 }
 
+// The path the demo proxies under. Builds that rename the proxy route set
+// STOMP_TEST_SCOPE, for example /d9d402b1/.
+const scope = process.env.STOMP_TEST_SCOPE ?? '/stomp/';
 const configuredOrigin = new URL(origin);
 if (
 	configuredOrigin.protocol !== 'http:' ||
@@ -66,7 +70,7 @@ try {
 	});
 	const target = `http://127.0.0.1:${upstream.address().port}/`;
 	const workerResponse = await fetch(
-		new URL('/stomp/serviceWorker.js', origin),
+		new URL(`${scope}serviceWorker.js`, origin),
 	);
 	assert.equal(
 		workerResponse.status,
@@ -122,7 +126,7 @@ try {
 	let frameUrl;
 	for (let attempt = 0; attempt < 120; attempt++) {
 		for (const frame of page.frames()) {
-			if (!frame.url().includes('/stomp/')) continue;
+			if (!frame.url().includes(scope)) continue;
 			try {
 				const result = await frame.evaluate(() => ({
 					title: document.title,
@@ -175,7 +179,7 @@ try {
 	assert.equal(frameResult.title, 'STomp Wisp Fixture');
 	assert.equal(frameResult.data, 'wisp-upstream-payload-42');
 	assert.ok(
-		frameUrl.includes('/stomp/'),
+		frameUrl.includes(scope),
 		'navigation must use the proxied worker route',
 	);
 	assert.ok(
@@ -196,7 +200,7 @@ try {
 	assert.ok(
 		workers.some(
 			(worker) =>
-				worker.active?.endsWith('/stomp/serviceWorker.js') &&
+				worker.active?.endsWith(`${scope}serviceWorker.js`) &&
 				worker.state === 'activated',
 		),
 		'powerMouse service worker must activate',
