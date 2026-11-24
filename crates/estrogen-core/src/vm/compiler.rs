@@ -49,6 +49,7 @@ use std::collections::HashMap;
 use oxc_ast_visit::Visit;
 use oxc_span::GetSpan;
 
+use super::call_site;
 use super::layout::Layout;
 use super::program::{
     ClassicGlobals, ConstPool, FunctionDef, Program as VmProgram, TemplateCooked, GLOBAL_READ,
@@ -185,9 +186,11 @@ pub fn compile_program(
         export_writes: Vec::new(),
         module_names,
         keep_names: names_observable(program),
+        callable_names: callable_names(program),
         strict: false,
         classic: None,
         sources,
+        call_site: None,
     };
     let main_index = c.compile_main(program, known_module)?;
     Ok(VmProgram {
@@ -228,7 +231,7 @@ enum BindMode {
 
 struct FnState {
     code: Vec<i64>,
-    iterator_error_names: Vec<(usize, usize)>,
+    error_sites: Vec<(usize, usize)>,
     loops: Vec<LoopState>,
     is_module_main: bool,
     base_scope_index: usize,
@@ -344,6 +347,10 @@ struct Compiler {
     /// the empty string, which nothing observes. When true, names are kept so
     /// reflection keeps working.
     keep_names: bool,
+    /// The names of the chunk's function and class bindings. While
+    /// `keep_names` is false, an error label that spells one of them is left
+    /// out, so the program carries no callable name through its labels either.
+    callable_names: std::collections::HashSet<String>,
     /// Whether the chunk runs in strict mode: a module is always strict, and a
     /// classic script with a top-level `"use strict"` is too. In a sloppy chunk a
     /// plain function call binds `this` to the global object, not undefined, so
@@ -360,6 +367,148 @@ struct Compiler {
     /// by the start of its body. A function found here keeps that text as its
     /// `toString` result, so code that rebuilds it from its text still works.
     sources: HashMap<u32, String>,
+    /// The error label for the call or construct about to compile, when its
+    /// value feeds an iteration that changes V8's message (see
+    /// [`Compiler::compile_iterated_operand`]). Taken by the first call site.
+    call_site: Option<CallLabel>,
+}
+
+/// How the next call or construct names itself in its TypeError: the label
+/// (`None` prints the callee) and the runtime message tail.
+#[derive(Clone)]
+struct CallLabel {
+    label: Option<String>,
+    tail: u8,
+}
+
+// Indices into the runtime's ERROR_TAILS. A site records its label constant
+// index times 8 plus one of these.
+const TAIL_CALL: u8 = 0;
+const TAIL_NEW: u8 = 1;
+const TAIL_ITER: u8 = 2;
+const TAIL_CALL_ITER: u8 = 3;
+const TAIL_NO_LOAD: u8 = 4;
+const TAIL_ASYNC: u8 = 5;
+const TAIL_CALL_ASYNC: u8 = 6;
+/// An array pattern under an object pattern property: a destructure message
+/// for null and undefined, else the no-load message.
+const TAIL_PROPERTY_ITER: u8 = 7;
+
+/// The label V8 gives the value of a `for...of` declaration head.
+const FOR_LABEL: &str = ".for";
+/// The label of a formal parameter with a default, which V8 desugars to a
+/// conditional.
+const PARAM_DEFAULT_LABEL: &str = "(intermediate value)(intermediate value)(intermediate value)";
+
+/// How V8 names the value an object pattern destructures, which decides its
+/// TypeError for null and undefined.
+#[derive(Clone)]
+enum ObjectSource {
+    /// A source label: `const { a } = x` reports "of 'x'".
+    Label(String),
+    /// A formal parameter: V8 names the value by its type ("object null").
+    Typed,
+    /// A pattern V8 does not trace, which reports the failed property read.
+    Plain,
+    /// A property value of a traced object pattern: the outer key (`None` when
+    /// computed) and the outer pattern's source, which must not be `Plain`.
+    Property(Option<String>, Box<ObjectSource>),
+}
+
+/// Where a destructuring pattern's value comes from, for its TypeErrors.
+#[derive(Clone)]
+struct PatternSource {
+    object: ObjectSource,
+    /// The GET_ITERATOR label and tail for an array pattern, or `None` for
+    /// V8's typed fallback.
+    array: Option<(String, u8)>,
+}
+
+impl PatternSource {
+    fn plain() -> Self {
+        PatternSource {
+            object: ObjectSource::Plain,
+            array: None,
+        }
+    }
+
+    /// A pattern V8 names with an internal variable: `.for` or `.catch`.
+    fn internal(label: &str, array: bool) -> Self {
+        PatternSource {
+            object: ObjectSource::Label(label.to_string()),
+            array: array.then(|| (label.to_string(), TAIL_ITER)),
+        }
+    }
+
+    /// The value of an assignment `pattern = value`. A declaration also names
+    /// its array source; an assignment expression reports the typed fallback.
+    fn assigned(value: &Expression<'_>, declaration: bool) -> Self {
+        PatternSource {
+            object: call_site::render(value).map_or(ObjectSource::Plain, ObjectSource::Label),
+            array: if declaration {
+                declaration_array_label(value)
+            } else {
+                None
+            },
+        }
+    }
+
+    /// A formal parameter, with its default value if it has one.
+    fn parameter(default: Option<&Expression<'_>>) -> Self {
+        match default {
+            None => PatternSource {
+                object: ObjectSource::Typed,
+                array: None,
+            },
+            Some(default) => PatternSource {
+                object: ObjectSource::Label(PARAM_DEFAULT_LABEL.to_string()),
+                array: match strip_parens(default) {
+                    Expression::CallExpression(call) if !call.optional => {
+                        call_site::render(&call.callee).map(|l| (l, TAIL_NO_LOAD))
+                    }
+                    Expression::NewExpression(new) => {
+                        call_site::render(&new.callee).map(|l| (l, TAIL_NO_LOAD))
+                    }
+                    _ => None,
+                },
+            },
+        }
+    }
+
+    /// The source of a pattern that is a property value of this object pattern,
+    /// under `key` (`None` when computed). Only a pattern V8 traces passes its
+    /// source on.
+    fn property(&self, key: Option<String>) -> Self {
+        match &self.object {
+            ObjectSource::Label(label) => PatternSource {
+                object: ObjectSource::Property(key, Box::new(self.object.clone())),
+                array: Some((label.clone(), TAIL_PROPERTY_ITER)),
+            },
+            ObjectSource::Typed => PatternSource {
+                object: ObjectSource::Property(key, Box::new(ObjectSource::Typed)),
+                array: Some((String::new(), TAIL_PROPERTY_ITER)),
+            },
+            ObjectSource::Plain | ObjectSource::Property(..) => PatternSource::plain(),
+        }
+    }
+
+    /// The source of a nested pattern that has a default value. V8 traces an
+    /// object pattern to the default expression.
+    fn defaulted(default: &Expression<'_>) -> Self {
+        PatternSource::assigned(default, false)
+    }
+}
+
+/// How an object pattern's first property makes V8 word its TypeError.
+enum FirstProperty {
+    /// A static key read into a binding or a nested pattern: "property 'a'".
+    Named(String),
+    /// A static key with a default or a member target: V8 reports the read.
+    Read,
+    /// No property, or a computed first key.
+    Bare,
+    /// A rest element first.
+    Rest,
 }
 
 impl Compiler {
@@ -480,7 +629,7 @@ impl Compiler {
         }
         self.fns.push(FnState {
             code: Vec::new(),
-            iterator_error_names: Vec::new(),
+            error_sites: Vec::new(),
             loops: Vec::new(),
             is_module_main: true,
             base_scope_index: self.scopes.len(),
@@ -517,7 +666,7 @@ impl Compiler {
         let st = self.fns.pop().expect("main frame");
         Ok(self.add_function(FunctionDef {
             code: st.code,
-            iterator_error_names: st.iterator_error_names,
+            error_sites: st.error_sites,
             name: None,
             is_async: st.is_async,
             is_arrow: false,
@@ -541,7 +690,7 @@ impl Compiler {
     ) -> R<usize> {
         self.fns.push(FnState {
             code: Vec::new(),
-            iterator_error_names: Vec::new(),
+            error_sites: Vec::new(),
             loops: Vec::new(),
             is_module_main: false,
             base_scope_index: self.scopes.len(),
@@ -602,7 +751,7 @@ impl Compiler {
         let st = self.fns.pop().expect("function frame");
         let idx = self.add_function(FunctionDef {
             code: st.code,
-            iterator_error_names: st.iterator_error_names,
+            error_sites: st.error_sites,
             name,
             is_async: st.is_async,
             is_arrow,
@@ -659,7 +808,8 @@ impl Compiler {
                     if let Some(init) = initializer {
                         self.apply_default(init)?;
                     }
-                    self.destructure_binding(pattern, BindMode::Lexical)?;
+                    let source = PatternSource::parameter(initializer.as_deref());
+                    self.destructure_binding(pattern, BindMode::Lexical, &source)?;
                 }
             }
         }
@@ -677,7 +827,7 @@ impl Compiler {
                 pattern => {
                     self.declare_pattern_slots(pattern, 0)?;
                     self.emit1("LOAD_ARGS_FROM", from);
-                    self.destructure_binding(pattern, BindMode::Lexical)?;
+                    self.destructure_binding(pattern, BindMode::Lexical, &PatternSource::plain())?;
                 }
             }
         }
@@ -809,7 +959,7 @@ impl Compiler {
     fn compile_field_initializer(&mut self, value: &Expression<'_>, name: &str) -> R<usize> {
         self.fns.push(FnState {
             code: Vec::new(),
-            iterator_error_names: Vec::new(),
+            error_sites: Vec::new(),
             loops: Vec::new(),
             is_module_main: false,
             base_scope_index: self.scopes.len(),
@@ -827,7 +977,7 @@ impl Compiler {
         let state = self.fns.pop().expect("field frame");
         Ok(self.add_function(FunctionDef {
             code: state.code,
-            iterator_error_names: state.iterator_error_names,
+            error_sites: state.error_sites,
             name: None,
             is_async: false,
             is_arrow: false,
@@ -846,7 +996,7 @@ impl Compiler {
     fn compile_static_block(&mut self, stmts: &[Statement<'_>]) -> R<usize> {
         self.fns.push(FnState {
             code: Vec::new(),
-            iterator_error_names: Vec::new(),
+            error_sites: Vec::new(),
             loops: Vec::new(),
             handlers: Vec::new(),
             finally_floors: Vec::new(),
@@ -865,7 +1015,7 @@ impl Compiler {
         let state = self.fns.pop().expect("static block frame");
         Ok(self.add_function(FunctionDef {
             code: state.code,
-            iterator_error_names: state.iterator_error_names,
+            error_sites: state.error_sites,
             name: None,
             is_async: false,
             is_arrow: false,
@@ -1447,8 +1597,7 @@ impl Compiler {
                             .ok_or(Unsupported("export const without an initializer"))?;
                         let BindingPattern::BindingIdentifier(id) = &d.id else {
                             // The hoist pass declared a slot for every leaf.
-                            self.compile_expr(init)?;
-                            self.destructure_binding(&d.id, BindMode::Lexical)?;
+                            self.compile_declared(init, &d.id, BindMode::Lexical)?;
                             continue;
                         };
                         let (_, slot) = self
@@ -1485,8 +1634,7 @@ impl Compiler {
                                 let init = d.init.as_ref().ok_or(Unsupported(
                                     "destructuring var without an initializer",
                                 ))?;
-                                self.compile_expr(init)?;
-                                self.destructure_binding(&d.id, BindMode::Var)?;
+                                self.compile_declared(init, &d.id, BindMode::Var)?;
                             }
                         }
                     }
@@ -1513,8 +1661,11 @@ impl Compiler {
                                 let init = d.init.as_ref().ok_or(Unsupported(
                                     "destructuring binding without an initializer",
                                 ))?;
-                                self.compile_expr(init)?;
-                                self.destructure_binding(&d.id, BindMode::GlobalLexical(is_const))?;
+                                self.compile_declared(
+                                    init,
+                                    &d.id,
+                                    BindMode::GlobalLexical(is_const),
+                                )?;
                             }
                         }
                     }
@@ -1527,8 +1678,7 @@ impl Compiler {
                             let init = d.init.as_ref().ok_or(Unsupported(
                                 "destructuring binding without an initializer",
                             ))?;
-                            self.compile_expr(init)?;
-                            self.destructure_binding(&d.id, BindMode::Lexical)?;
+                            self.compile_declared(init, &d.id, BindMode::Lexical)?;
                             continue;
                         }
                     };
@@ -1761,7 +1911,8 @@ impl Compiler {
                     // thrown value as a `let` pattern would be, so a default
                     // that reads a later name still hits its TDZ.
                     self.declare_pattern_slots(&parameter.pattern, 1)?;
-                    self.destructure_binding(&parameter.pattern, BindMode::Lexical)?;
+                    let source = PatternSource::internal(".catch", false);
+                    self.destructure_binding(&parameter.pattern, BindMode::Lexical, &source)?;
                 }
             } else {
                 self.emit0("POP");
@@ -2101,22 +2252,19 @@ impl Compiler {
         }
         let iterator = self.add_local("\0iterator");
         self.emit1("DECLARE_SLOT", (iterator as i64) << 2);
-        self.compile_expr(right)?;
         if for_in {
+            self.compile_expr(right)?;
             self.emit0("FOR_IN_KEYS");
-        }
-        if !for_in {
-            if let Some(subject) = for_of_error_subject(right) {
-                // Native engines include simple source expressions in for-of
-                // TypeErrors. Keep the name with its opcode site so the
-                // interpreter does not change GET_ITERATOR's arity or stack.
-                let constant = self.consts.add_str(&subject);
-                let pc = self.code_len();
-                self.fns
-                    .last_mut()
-                    .expect("frame")
-                    .iterator_error_names
-                    .push((pc, constant));
+        } else {
+            // V8 names the subject in a for-of TypeError. The label rides with
+            // the opcode site, so GET_ITERATOR keeps its arity and stack.
+            let call = CallLabel {
+                label: None,
+                tail: TAIL_CALL_ITER,
+            };
+            self.compile_iterated_operand(right, Some(call), None)?;
+            if let Some((label, tail)) = for_of_label(right) {
+                self.note_site(&label, tail);
             }
         }
         self.emit0("GET_ITERATOR");
@@ -2150,7 +2298,8 @@ impl Compiler {
                 }
                 None => {
                     self.declare_pattern_slots(head, kind)?;
-                    self.destructure_binding(head, BindMode::Lexical)?;
+                    let source = PatternSource::internal(FOR_LABEL, true);
+                    self.destructure_binding(head, BindMode::Lexical, &source)?;
                 }
             }
         } else if let Some(head) = head {
@@ -2160,13 +2309,16 @@ impl Compiler {
                     self.emit_store_name(name);
                     self.emit0("POP");
                 }
-                None => self.destructure_binding(head, BindMode::Var)?,
+                None => {
+                    let source = PatternSource::internal(FOR_LABEL, true);
+                    self.destructure_binding(head, BindMode::Var, &source)?
+                }
             }
         } else {
             // An assignment target head stores the yielded value into the place
             // that already exists (a member, an outer binding, or a destructuring
             // pattern over existing targets).
-            self.assign_leaf(target.expect("assignment target"))?;
+            self.assign_leaf(target.expect("assignment target"), &PatternSource::plain())?;
         }
 
         // Push an iterator handler over the body. On any abrupt completion that
@@ -2277,18 +2429,19 @@ impl Compiler {
         let step = self.declare_temp();
         let ret = self.declare_temp();
 
-        self.compile_expr(right)?;
-        if let Some(subject) = for_of_error_subject(right) {
-            // for-await-of shares the source-label metadata with for-of.
-            // The opcode layout stays unchanged, and errors can use V8's
-            // expression name without evaluating the RHS again.
-            let constant = self.consts.add_str(&subject);
-            let pc = self.code_len();
-            self.fns
-                .last_mut()
-                .expect("frame")
-                .iterator_error_names
-                .push((pc, constant));
+        // V8 names a for-await subject that produces the value by a call with
+        // the whole call, `f(...)`, and a construct as an intermediate value.
+        let call = call_site::render(right).map(|label| CallLabel {
+            label: Some(label),
+            tail: TAIL_CALL_ASYNC,
+        });
+        let new = CallLabel {
+            label: Some(call_site::INTERMEDIATE.to_string()),
+            tail: TAIL_NEW,
+        };
+        self.compile_iterated_operand(right, call, Some(new))?;
+        if let Some((label, tail)) = for_await_label(right) {
+            self.note_site(&label, tail);
         }
         self.emit0("GET_ASYNC_ITERATOR");
         self.emit1("INIT_SLOT", pack_addr(0, it));
@@ -2359,7 +2512,8 @@ impl Compiler {
             if let Some(slot) = identifier_slot {
                 self.emit1("INIT_SLOT", pack_addr(0, slot));
             } else {
-                self.destructure_binding(head, BindMode::Lexical)?;
+                let source = PatternSource::internal(FOR_LABEL, true);
+                self.destructure_binding(head, BindMode::Lexical, &source)?;
             }
         } else {
             self.emit1("LOAD_SLOT", pack_addr(0, step));
@@ -2374,10 +2528,12 @@ impl Compiler {
                     self.emit_store_name(id.name.as_str());
                     self.emit0("POP");
                 } else {
-                    self.destructure_binding(head, BindMode::Var)?;
+                    let source = PatternSource::internal(FOR_LABEL, true);
+                    self.destructure_binding(head, BindMode::Var, &source)?;
                 }
             } else {
-                self.assign_leaf(left.as_assignment_target().expect("assignment target"))?;
+                let target = left.as_assignment_target().expect("assignment target");
+                self.assign_leaf(target, &PatternSource::plain())?;
             }
         }
 
@@ -2833,8 +2989,10 @@ impl Compiler {
             }
             Expression::CallExpression(call) => self.compile_call(call)?,
             Expression::NewExpression(new) => {
+                let site = self.call_label(&new.callee, TAIL_NEW);
                 self.compile_expr(&new.callee)?;
                 let (argc, spread) = self.compile_args(&new.arguments)?;
+                self.note_call(&site);
                 if spread {
                     self.emit0("NEW_APPLY");
                 } else {
@@ -3015,6 +3173,42 @@ impl Compiler {
                 // Async delegation uses a native async generator adapter in
                 // the runtime, preserving AsyncFromSyncIterator semantics.
                 match &y.argument {
+                    Some(arg) if y.delegate => {
+                        // V8 reports a failed delegation, and a failed call or
+                        // construct of the operand, as `yield* (intermediate
+                        // value)`, unless the operand is a plain name or literal.
+                        // V8 rewrites each try region around the yield* (a try
+                        // with catch and finally is two), and each one adds an
+                        // intermediate value to the printed label.
+                        let frame = self.fns.last().expect("frame");
+                        let tail = if frame.is_async {
+                            TAIL_ASYNC
+                        } else {
+                            TAIL_ITER
+                        };
+                        let tries = frame
+                            .handlers
+                            .iter()
+                            .filter(|h| !matches!(h, HandlerKind::Iterator))
+                            .count();
+                        let site = format!(
+                            "{YIELD_STAR_LABEL}{}",
+                            call_site::INTERMEDIATE.repeat(tries)
+                        );
+                        let label = || Some(site.clone());
+                        let call = CallLabel {
+                            label: label(),
+                            tail,
+                        };
+                        let new = CallLabel {
+                            label: label(),
+                            tail: TAIL_NEW,
+                        };
+                        self.compile_iterated_operand(arg, Some(call), Some(new))?;
+                        if yield_star_traced(arg) {
+                            self.note_site(&site, tail);
+                        }
+                    }
                     Some(arg) => self.compile_expr(arg)?,
                     None => self.emit0("PUSH_UNDEF"),
                 }
@@ -3265,9 +3459,18 @@ impl Compiler {
                 | AssignmentTarget::ObjectAssignmentTarget(_) => {
                     // The assignment value is the right side; keep a copy as the
                     // expression result and destructure the duplicate.
-                    self.compile_expr(&node.right)?;
+                    if matches!(node.left, AssignmentTarget::ArrayAssignmentTarget(_)) {
+                        let call = CallLabel {
+                            label: None,
+                            tail: TAIL_CALL_ITER,
+                        };
+                        self.compile_iterated_operand(&node.right, Some(call), None)?;
+                    } else {
+                        self.compile_expr(&node.right)?;
+                    }
                     self.emit0("DUP");
-                    self.destructure_assign(&node.left)?;
+                    let source = PatternSource::assigned(&node.right, false);
+                    self.destructure_assign(&node.left, &source)?;
                 }
                 other => {
                     let me = other
@@ -3519,6 +3722,8 @@ impl Compiler {
     }
 
     fn compile_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>) -> R<()> {
+        // Taken first, so a call nested in the callee or arguments never sees it.
+        let site = self.call_label(&call.callee, TAIL_CALL);
         if call.optional {
             return Err(Unsupported("optional call"));
         }
@@ -3564,8 +3769,10 @@ impl Compiler {
                     // `this` and the super-prototype method already on the stack,
                     // apply the method, the same as a spread call on an ordinary
                     // member: `super.m(...a)` is `superProto.m.apply(this, a)`.
+                    self.note_call(&site);
                     self.emit0("CALL_METHOD_APPLY");
                 } else {
+                    self.note_call(&site);
                     self.emit1("CALL_METHOD", argc as i64);
                 }
             }
@@ -3576,8 +3783,10 @@ impl Compiler {
                 self.emit1("GET_PROP", i as i64);
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
+                    self.note_call(&site);
                     self.emit0("CALL_METHOD_APPLY");
                 } else {
+                    self.note_call(&site);
                     self.emit1("CALL_METHOD", argc as i64);
                 }
             }
@@ -3593,8 +3802,10 @@ impl Compiler {
                 self.emit0("GET_PROP_DYN");
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
+                    self.note_call(&site);
                     self.emit0("CALL_METHOD_APPLY");
                 } else {
+                    self.note_call(&site);
                     self.emit1("CALL_METHOD", argc as i64);
                 }
             }
@@ -3607,8 +3818,10 @@ impl Compiler {
                 self.emit1("GET_PRIVATE", i as i64);
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
+                    self.note_call(&site);
                     self.emit0("CALL_METHOD_APPLY");
                 } else {
+                    self.note_call(&site);
                     self.emit1("CALL_METHOD", argc as i64);
                 }
             }
@@ -3616,8 +3829,10 @@ impl Compiler {
                 self.compile_expr(callee)?;
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
+                    self.note_call(&site);
                     self.emit0("CALL_APPLY");
                 } else {
+                    self.note_call(&site);
                     self.emit1("CALL", argc as i64);
                 }
             }
@@ -3657,6 +3872,7 @@ impl Compiler {
             .map(|q| q.value.raw.as_str().to_string())
             .collect();
         let strings = self.consts.add_template(&cooked, &raw);
+        let site = self.call_label(tag, TAIL_CALL);
         let is_method = match tag {
             Expression::StaticMemberExpression(m) if !m.optional => {
                 self.compile_expr(&m.object)?;
@@ -3682,6 +3898,7 @@ impl Compiler {
             self.compile_expr(expr)?;
         }
         let argc = (quasi.expressions.len() + 1) as i64;
+        self.note_call(&site);
         if is_method {
             self.emit1("CALL_METHOD", argc);
         } else {
@@ -3807,11 +4024,13 @@ impl Compiler {
         call: &oxc_ast::ast::CallExpression<'_>,
         exits: &mut Vec<usize>,
     ) -> R<()> {
+        let site = call_site::render(&call.callee).map(|label| (label, TAIL_CALL));
         self.compile_chain_inner(&call.callee, exits)?;
         if call.optional {
             self.optional_chain_guard(exits);
         }
         let (count, spread) = self.compile_args(&call.arguments)?;
+        self.note_call(&site);
         if spread {
             self.emit0("CALL_METHOD_APPLY");
         } else {
@@ -3930,67 +4149,212 @@ impl Compiler {
         Ok(())
     }
 
+    /// Compile a declarator's initializer and destructure it into `pattern`.
+    fn compile_declared(
+        &mut self,
+        init: &Expression<'_>,
+        pattern: &BindingPattern<'_>,
+        mode: BindMode,
+    ) -> R<()> {
+        if matches!(pattern, BindingPattern::ArrayPattern(_)) {
+            let call = CallLabel {
+                label: None,
+                tail: TAIL_CALL_ITER,
+            };
+            self.compile_iterated_operand(init, Some(call), None)?;
+        } else {
+            self.compile_expr(init)?;
+        }
+        self.destructure_binding(pattern, mode, &PatternSource::assigned(init, true))
+    }
+
+    /// Compile the value an iteration consumes. When a call or construct makes
+    /// that value, V8 words its own TypeError for the iteration, so its site
+    /// takes `call` or `new` instead of the plain label.
+    fn compile_iterated_operand(
+        &mut self,
+        expr: &Expression<'_>,
+        call: Option<CallLabel>,
+        new: Option<CallLabel>,
+    ) -> R<()> {
+        match strip_parens(expr) {
+            Expression::CallExpression(c) if !c.optional => self.call_site = call,
+            Expression::TaggedTemplateExpression(_) => self.call_site = call,
+            Expression::NewExpression(_) => self.call_site = new,
+            _ => {}
+        }
+        self.compile_expr(expr)
+    }
+
+    /// `label` as shipped, or `None` when it prints a callable name the
+    /// program drops.
+    fn finish_label(&self, label: &str) -> Option<String> {
+        call_site::finish(label, |name| {
+            !self.keep_names && self.callable_names.contains(name)
+        })
+    }
+
+    /// Record the error label of the opcode emitted next. A label that spells
+    /// a dropped callable name is left out, and the runtime uses V8's typed
+    /// fallback text instead.
+    fn note_site(&mut self, label: &str, tail: u8) {
+        let Some(label) = self.finish_label(label) else {
+            return;
+        };
+        let constant = self.consts.add_str(&label);
+        let pc = self.code_len();
+        self.fns
+            .last_mut()
+            .expect("frame")
+            .error_sites
+            .push((pc, constant * 8 + tail as usize));
+    }
+
+    fn note_call(&mut self, site: &Option<(String, u8)>) {
+        if let Some((label, tail)) = site {
+            self.note_site(label, *tail);
+        }
+    }
+
+    /// The label and tail for a call or construct of `callee`, taking a label
+    /// [`compile_iterated_operand`](Self::compile_iterated_operand) left.
+    fn call_label(&mut self, callee: &Expression<'_>, tail: u8) -> Option<(String, u8)> {
+        match self.call_site.take() {
+            Some(CallLabel {
+                label: Some(label),
+                tail,
+            }) => Some((label, tail)),
+            Some(CallLabel { label: None, tail }) => {
+                call_site::render_iterated(callee).map(|l| (l, tail))
+            }
+            None => call_site::render(callee).map(|l| (l, tail)),
+        }
+    }
+
+    /// Emit an object pattern's null check, worded as V8 words it for this
+    /// source and first property. A first property V8 reports as a plain read
+    /// needs no check: the read throws that message itself.
+    fn require_object(&mut self, source: &ObjectSource, first: FirstProperty) {
+        let named = |key: &str, label: &str| format!("property '{key}' of '{label}'");
+        let first_key = match &first {
+            FirstProperty::Named(key) => Some(key.clone()),
+            _ => None,
+        };
+        let (text, form) = match (source, first) {
+            (_, FirstProperty::Read) => return,
+            (ObjectSource::Label(label), FirstProperty::Named(key)) => (named(&key, label), 0),
+            (ObjectSource::Label(label), _) => (format!("'{label}'"), 0),
+            (ObjectSource::Typed, FirstProperty::Named(key)) => {
+                (format!("property '{key}' of "), 1)
+            }
+            (ObjectSource::Typed, _) => (String::new(), 1),
+            (ObjectSource::Property(..) | ObjectSource::Plain, FirstProperty::Named(_)) => return,
+            (ObjectSource::Property(key, outer), FirstProperty::Bare) => {
+                match (key, outer.as_ref()) {
+                    (Some(key), ObjectSource::Label(label)) => (named(key, label), 0),
+                    (None, ObjectSource::Label(label)) => (format!("'{label}'"), 0),
+                    (Some(key), ObjectSource::Typed) => (format!("property '{key}' of "), 1),
+                    (None, ObjectSource::Typed) => (String::new(), 1),
+                    _ => (String::new(), 2),
+                }
+            }
+            (ObjectSource::Property(..) | ObjectSource::Plain, _) => (String::new(), 2),
+        };
+        // A label that spells a dropped callable name falls back to the typed
+        // form, which names the value by its type.
+        let (text, form) = match (self.finish_label(&text), first_key) {
+            (Some(text), _) => (text, form),
+            (None, Some(key)) => (format!("property '{key}' of "), 1),
+            (None, None) => (String::new(), 1),
+        };
+        let index = self.consts.add_str(&text);
+        self.emit1("REQUIRE_OBJECT", ((index as i64) << 2) | form);
+    }
+
     /// Destructure the value on top of the stack into a binding pattern,
     /// consuming it. Leaves bind through [`bind_leaf`]. Array patterns walk the
     /// iterator protocol; object patterns read named properties and copy the
-    /// remainder for `...rest`.
-    fn destructure_binding(&mut self, pat: &BindingPattern<'_>, mode: BindMode) -> R<()> {
+    /// remainder for `...rest`. `source` says how V8 names the value in a
+    /// TypeError.
+    fn destructure_binding(
+        &mut self,
+        pat: &BindingPattern<'_>,
+        mode: BindMode,
+        source: &PatternSource,
+    ) -> R<()> {
         match pat {
             BindingPattern::BindingIdentifier(id) => {
                 self.bind_leaf(id.name.as_str(), mode);
             }
             BindingPattern::AssignmentPattern(ap) => {
                 self.apply_default(&ap.right)?;
-                self.destructure_binding(&ap.left, mode)?;
+                self.destructure_binding(&ap.left, mode, &PatternSource::defaulted(&ap.right))?;
             }
             BindingPattern::ArrayPattern(arr) => {
+                if let Some((label, tail)) = &source.array {
+                    self.note_site(label, *tail);
+                }
                 self.emit0("GET_ITERATOR");
-                for element in &arr.elements {
-                    match element {
+                let element = PatternSource::plain();
+                for element_pattern in &arr.elements {
+                    match element_pattern {
                         None => {
                             self.emit0("ITER_NEXT_PUSH");
                             self.emit0("POP");
                         }
                         Some(target) => {
                             self.emit0("ITER_NEXT_PUSH");
-                            self.destructure_binding(target, mode)?;
+                            self.destructure_binding(target, mode, &element)?;
                         }
                     }
                 }
                 if let Some(rest) = &arr.rest {
                     self.emit0("ITER_REST_PUSH");
-                    self.destructure_binding(&rest.argument, mode)?;
+                    self.destructure_binding(&rest.argument, mode, &element)?;
                 }
                 self.emit0("POP");
             }
             BindingPattern::ObjectPattern(obj) => {
+                let first = match obj.properties.first() {
+                    None if obj.rest.is_some() => FirstProperty::Rest,
+                    None => FirstProperty::Bare,
+                    Some(prop) if prop.computed => FirstProperty::Bare,
+                    Some(prop) => match (static_key(&prop.key), &prop.value) {
+                        (Some(_), BindingPattern::AssignmentPattern(_)) => FirstProperty::Read,
+                        (Some(key), _) => FirstProperty::Named(key),
+                        (None, _) => FirstProperty::Bare,
+                    },
+                };
+                self.require_object(&source.object, first);
                 let has_computed = obj.properties.iter().any(|prop| prop.computed);
                 if obj.rest.is_some() && has_computed {
-                    return self.destructure_object_rest_dynamic(obj, mode);
+                    return self.destructure_object_rest_dynamic(obj, mode, source);
                 }
                 let mut excluded: Vec<String> = Vec::new();
                 for prop in &obj.properties {
                     self.emit0("DUP");
-                    if prop.computed {
+                    let key = if prop.computed {
                         let key = prop
                             .key
                             .as_expression()
                             .ok_or(Unsupported("object pattern computed key"))?;
                         self.compile_expr(key)?;
                         self.emit0("GET_PROP_DYN");
+                        None
                     } else {
                         let key = static_key(&prop.key).ok_or(Unsupported("object pattern key"))?;
                         let index = self.consts.add_str(&key);
-                        excluded.push(key);
+                        excluded.push(key.clone());
                         self.emit1("GET_PROP", index as i64);
-                    }
-                    self.destructure_binding(&prop.value, mode)?;
+                        Some(key)
+                    };
+                    self.destructure_binding(&prop.value, mode, &source.property(key))?;
                 }
                 if let Some(rest) = &obj.rest {
                     let json = serde_json::to_string(&excluded).expect("string list serializes");
                     let index = self.consts.add_str(&json);
                     self.emit1("OBJ_REST", index as i64);
-                    self.destructure_binding(&rest.argument, mode)?;
+                    self.destructure_binding(&rest.argument, mode, &PatternSource::plain())?;
                 } else {
                     self.emit0("POP");
                 }
@@ -4006,23 +4370,26 @@ impl Compiler {
         &mut self,
         obj: &oxc_ast::ast::ObjectPattern<'_>,
         mode: BindMode,
+        source: &PatternSource,
     ) -> R<()> {
         let excluded = self.declare_temp();
         self.emit0("ARR_EMPTY");
         self.emit1("INIT_SLOT", pack_addr(0, excluded));
         for prop in &obj.properties {
             let key_tmp = self.declare_temp();
-            if prop.computed {
+            let key = if prop.computed {
                 let key = prop
                     .key
                     .as_expression()
                     .ok_or(Unsupported("object pattern computed key"))?;
                 self.compile_expr(key)?;
+                None
             } else {
                 let key = static_key(&prop.key).ok_or(Unsupported("object pattern key"))?;
                 let index = self.consts.add_str(&key);
                 self.emit1("PUSH_CONST", index as i64);
-            }
+                Some(key)
+            };
             self.emit1("INIT_SLOT", pack_addr(0, key_tmp));
             self.emit1("LOAD_SLOT", pack_addr(0, excluded));
             self.emit1("LOAD_SLOT", pack_addr(0, key_tmp));
@@ -4031,12 +4398,12 @@ impl Compiler {
             self.emit0("DUP");
             self.emit1("LOAD_SLOT", pack_addr(0, key_tmp));
             self.emit0("GET_PROP_DYN");
-            self.destructure_binding(&prop.value, mode)?;
+            self.destructure_binding(&prop.value, mode, &source.property(key))?;
         }
         let rest = obj.rest.as_ref().expect("dynamic rest path has a rest");
         self.emit1("LOAD_SLOT", pack_addr(0, excluded));
         self.emit0("OBJ_REST_DYN");
-        self.destructure_binding(&rest.argument, mode)?;
+        self.destructure_binding(&rest.argument, mode, &PatternSource::plain())?;
         Ok(())
     }
 
@@ -4044,29 +4411,65 @@ impl Compiler {
     /// pattern (`[a, b] = v`, `({ a } = v)`), consuming it. Leaves store to an
     /// existing identifier or member, mirroring [`destructure_binding`] but
     /// targeting places rather than fresh bindings.
-    fn destructure_assign(&mut self, target: &AssignmentTarget<'_>) -> R<()> {
+    fn destructure_assign(
+        &mut self,
+        target: &AssignmentTarget<'_>,
+        source: &PatternSource,
+    ) -> R<()> {
         match target {
             AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                if let Some((label, tail)) = &source.array {
+                    self.note_site(label, *tail);
+                }
                 self.emit0("GET_ITERATOR");
-                for element in &arr.elements {
-                    match element {
+                let element = PatternSource::plain();
+                for element_target in &arr.elements {
+                    match element_target {
                         None => {
                             self.emit0("ITER_NEXT_PUSH");
                             self.emit0("POP");
                         }
                         Some(target) => {
                             self.emit0("ITER_NEXT_PUSH");
-                            self.assign_maybe_default(target)?;
+                            self.assign_maybe_default(target, &element)?;
                         }
                     }
                 }
                 if let Some(rest) = &arr.rest {
                     self.emit0("ITER_REST_PUSH");
-                    self.assign_leaf(&rest.target)?;
+                    self.assign_leaf(&rest.target, &element)?;
                 }
                 self.emit0("POP");
             }
             AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                let first = match obj.properties.first() {
+                    None if obj.rest.is_some() => FirstProperty::Rest,
+                    None => FirstProperty::Bare,
+                    Some(AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(id)) => {
+                        if id.init.is_some() {
+                            FirstProperty::Read
+                        } else {
+                            FirstProperty::Named(id.binding.name.as_str().to_string())
+                        }
+                    }
+                    Some(AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp)) => {
+                        match (pp.computed, static_key(&pp.name), &pp.binding) {
+                            (false, Some(_), binding)
+                                if matches!(
+                                    binding,
+                                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(_)
+                                ) || binding
+                                    .as_assignment_target()
+                                    .is_some_and(|t| t.as_member_expression().is_some()) =>
+                            {
+                                FirstProperty::Read
+                            }
+                            (false, Some(key), _) => FirstProperty::Named(key),
+                            _ => FirstProperty::Bare,
+                        }
+                    }
+                };
+                self.require_object(&source.object, first);
                 let mut excluded: Vec<String> = Vec::new();
                 for prop in &obj.properties {
                     match prop {
@@ -4084,21 +4487,23 @@ impl Compiler {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyProperty(pp) => {
                             self.emit0("DUP");
-                            if pp.computed {
+                            let key = if pp.computed {
                                 let key = pp
                                     .name
                                     .as_expression()
                                     .ok_or(Unsupported("object assign computed key"))?;
                                 self.compile_expr(key)?;
                                 self.emit0("GET_PROP_DYN");
+                                None
                             } else {
                                 let key =
                                     static_key(&pp.name).ok_or(Unsupported("object assign key"))?;
                                 let index = self.consts.add_str(&key);
-                                excluded.push(key);
+                                excluded.push(key.clone());
                                 self.emit1("GET_PROP", index as i64);
-                            }
-                            self.assign_maybe_default(&pp.binding)?;
+                                Some(key)
+                            };
+                            self.assign_maybe_default(&pp.binding, &source.property(key))?;
                         }
                     }
                 }
@@ -4106,40 +4511,47 @@ impl Compiler {
                     let json = serde_json::to_string(&excluded).expect("string list serializes");
                     let index = self.consts.add_str(&json);
                     self.emit1("OBJ_REST", index as i64);
-                    self.assign_leaf(&rest.target)?;
+                    self.assign_leaf(&rest.target, &PatternSource::plain())?;
                 } else {
                     self.emit0("POP");
                 }
             }
-            simple => self.assign_leaf(simple)?,
+            simple => self.assign_leaf(simple, source)?,
         }
         Ok(())
     }
 
     /// One array or object element target, which may carry a default and may
     /// itself be a nested pattern. Value on top of the stack, consumed.
-    fn assign_maybe_default(&mut self, mb: &AssignmentTargetMaybeDefault<'_>) -> R<()> {
+    fn assign_maybe_default(
+        &mut self,
+        mb: &AssignmentTargetMaybeDefault<'_>,
+        source: &PatternSource,
+    ) -> R<()> {
         match mb {
             AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(wd) => {
                 self.apply_default(&wd.init)?;
-                self.assign_leaf(&wd.binding)
+                self.assign_leaf(&wd.binding, &PatternSource::defaulted(&wd.init))
             }
             other => {
                 let target = other
                     .as_assignment_target()
                     .ok_or(Unsupported("assignment target element"))?;
-                self.assign_leaf(target)
+                self.assign_leaf(target, source)
             }
         }
     }
 
     /// Store the value on top of the stack into an assignment target, consuming
-    /// it. A nested pattern recurses; an identifier stores by name; a member
-    /// stashes the value, rebuilds the reference, and sets the property.
-    fn assign_leaf(&mut self, target: &AssignmentTarget<'_>) -> R<()> {
+    /// it. A nested pattern recurses with `source`; an identifier stores by
+    /// name; a member stashes the value, rebuilds the reference, and sets the
+    /// property.
+    fn assign_leaf(&mut self, target: &AssignmentTarget<'_>, source: &PatternSource) -> R<()> {
         match target {
             AssignmentTarget::ArrayAssignmentTarget(_)
-            | AssignmentTarget::ObjectAssignmentTarget(_) => self.destructure_assign(target),
+            | AssignmentTarget::ObjectAssignmentTarget(_) => {
+                self.destructure_assign(target, source)
+            }
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 self.emit_store_name(id.name.as_str());
                 self.emit0("POP");
@@ -4882,6 +5294,43 @@ fn assigns_anonymous_callable(program: &Program<'_>) -> bool {
     scan.0
 }
 
+/// The binding names of every function and class in `program`: declarations,
+/// named expressions, and variables initialized with a function, arrow or
+/// class.
+fn callable_names(program: &Program<'_>) -> std::collections::HashSet<String> {
+    struct Scan(std::collections::HashSet<String>);
+    impl<'a> Visit<'a> for Scan {
+        fn visit_function(&mut self, it: &Function<'a>, flags: oxc_semantic::ScopeFlags) {
+            if let Some(id) = &it.id {
+                self.0.insert(id.name.to_string());
+            }
+            oxc_ast_visit::walk::walk_function(self, it, flags);
+        }
+        fn visit_class(&mut self, it: &oxc_ast::ast::Class<'a>) {
+            if let Some(id) = &it.id {
+                self.0.insert(id.name.to_string());
+            }
+            oxc_ast_visit::walk::walk_class(self, it);
+        }
+        fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'a>) {
+            if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
+                if matches!(
+                    strip_parens(init),
+                    Expression::FunctionExpression(_)
+                        | Expression::ArrowFunctionExpression(_)
+                        | Expression::ClassExpression(_)
+                ) {
+                    self.0.insert(id.name.to_string());
+                }
+            }
+            oxc_ast_visit::walk::walk_variable_declarator(self, it);
+        }
+    }
+    let mut scan = Scan(Default::default());
+    scan.visit_program(program);
+    scan.0
+}
+
 fn names_observable(program: &Program<'_>) -> bool {
     struct Scan {
         found: bool,
@@ -5051,26 +5500,133 @@ fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     }
 }
 
-/// The label V8 uses in a `for...of` TypeError for source forms that have
-/// stable, simple names. Do not infer a label for call expressions, optional
-/// chains or computed keys: V8's errors for those forms are different. The
-/// label is encrypted in the program along with the ordinary constant pool.
-fn for_of_error_subject(expr: &Expression<'_>) -> Option<String> {
-    let subject = match expr {
-        Expression::Identifier(id) => id.name.to_string(),
-        Expression::NullLiteral(_) => "null".to_string(),
-        Expression::BooleanLiteral(lit) => lit.value.to_string(),
-        Expression::NumericLiteral(lit) => lit.value.to_string(),
-        Expression::ThisExpression(_) => "this".to_string(),
-        Expression::ParenthesizedExpression(p) => for_of_error_subject(&p.expression)?,
-        Expression::StaticMemberExpression(m) => {
-            format!("{}.{}", for_of_error_subject(&m.object)?, m.property.name)
+/// The label V8 puts in an iteration TypeError for a `yield*` operand it traces.
+const YIELD_STAR_LABEL: &str = "yield* (intermediate value)";
+
+fn strip_parens<'a, 'b>(mut expr: &'a Expression<'b>) -> &'a Expression<'b> {
+    while let Expression::ParenthesizedExpression(p) = expr {
+        expr = &p.expression;
+    }
+    expr
+}
+
+/// The GET_ITERATOR label of an array declaration `const [a] = value`. V8
+/// names the value only when the expression's own position is where the
+/// initializer starts: a name, a literal or a prefix operator, a call of a
+/// plain name, or a construct. A member read, a method call or a parenthesized
+/// value report the typed fallback.
+fn declaration_array_label(value: &Expression<'_>) -> Option<(String, u8)> {
+    match value {
+        Expression::Identifier(_)
+        | Expression::NullLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::ThisExpression(_)
+        | Expression::ObjectExpression(_)
+        | Expression::FunctionExpression(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::ClassExpression(_)
+        | Expression::ConditionalExpression(_)
+        | Expression::AwaitExpression(_)
+        | Expression::UnaryExpression(_) => {
+            call_site::render_iterated(value).map(|l| (l, TAIL_ITER))
         }
-        _ => return None,
-    };
-    // A long user-supplied expression should not inflate the encrypted
-    // program for an error that might never be thrown.
-    (subject.len() <= 128).then_some(subject)
+        Expression::CallExpression(call)
+            if !call.optional && matches!(call.callee, Expression::Identifier(_)) =>
+        {
+            call_site::render_iterated(&call.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        // A call of a call of a plain name, `h()()`, reports the no-load text.
+        Expression::CallExpression(call) if !call.optional && called_name(&call.callee) => {
+            call_site::render_iterated(&call.callee).map(|l| (l, TAIL_NO_LOAD))
+        }
+        Expression::NewExpression(new) => {
+            call_site::render_iterated(&new.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a chain of calls that starts at a plain name: `h()`,
+/// `h()()`.
+fn called_name(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::CallExpression(call) if !call.optional => {
+            matches!(call.callee, Expression::Identifier(_)) || called_name(&call.callee)
+        }
+        _ => false,
+    }
+}
+
+/// The GET_ITERATOR label of a `for...of` subject. A call or construct names
+/// its callee, a call in an optional chain reports the no-load message, and a
+/// conditional or a `||`/`&&` operand, or a member read in an optional chain,
+/// reports the typed fallback.
+fn for_of_label(subject: &Expression<'_>) -> Option<(String, u8)> {
+    let subject = strip_parens(subject);
+    match subject {
+        Expression::CallExpression(call) if !call.optional => {
+            call_site::render_iterated(&call.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        Expression::TaggedTemplateExpression(tagged) => {
+            call_site::render_iterated(&tagged.tag).map(|l| (l, TAIL_CALL_ITER))
+        }
+        Expression::NewExpression(new) => {
+            call_site::render_iterated(&new.callee).map(|l| (l, TAIL_CALL_ITER))
+        }
+        Expression::ChainExpression(chain) => match &chain.expression {
+            ChainElement::CallExpression(call) => {
+                call_site::render_iterated(&call.callee).map(|l| (l, TAIL_NO_LOAD))
+            }
+            _ => None,
+        },
+        Expression::ConditionalExpression(_) | Expression::CallExpression(_) => None,
+        Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => None,
+        _ => call_site::render_iterated(subject).map(|l| (l, TAIL_ITER)),
+    }
+}
+
+/// The GET_ASYNC_ITERATOR label of a `for await...of` subject. V8 prints a call
+/// or construct whole here, `f(...)`, with the call message.
+fn for_await_label(subject: &Expression<'_>) -> Option<(String, u8)> {
+    let subject = strip_parens(subject);
+    match subject {
+        Expression::CallExpression(call) if call.optional => None,
+        Expression::CallExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::NewExpression(_) => call_site::render(subject).map(|l| (l, TAIL_CALL_ASYNC)),
+        Expression::ChainExpression(_) | Expression::ConditionalExpression(_) => None,
+        Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => None,
+        _ => call_site::render(subject).map(|l| (l, TAIL_ASYNC)),
+    }
+}
+
+/// Whether V8 traces a `yield*` operand to its own position, which reports
+/// `yield* (intermediate value)`. A name, a literal, `this`, an object or
+/// array literal, a conditional, a logical operator and an optional chain do
+/// not, and report the typed fallback.
+fn yield_star_traced(operand: &Expression<'_>) -> bool {
+    match strip_parens(operand) {
+        Expression::StaticMemberExpression(_)
+        | Expression::ComputedMemberExpression(_)
+        | Expression::PrivateFieldExpression(_)
+        | Expression::CallExpression(_)
+        | Expression::NewExpression(_)
+        | Expression::TaggedTemplateExpression(_)
+        | Expression::SequenceExpression(_)
+        | Expression::UpdateExpression(_)
+        | Expression::AssignmentExpression(_) => true,
+        Expression::UnaryExpression(u) => !matches!(
+            strip_parens(&u.argument),
+            Expression::NumericLiteral(_)
+                | Expression::StringLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+        ),
+        _ => false,
+    }
 }
 
 // ---- closure detection (for the for-loop lexical-head soundness guard) ----

@@ -138,16 +138,30 @@ as finished without testing the actual framework integrations.
   cases** under both Node 20 and Node 24, with no fallbacks for accepted syntax.
   The other two candidates, decorators and optional assignment targets, are
   rejected by both versions of native Node and are not VM parity failures.
-  `GET_ITERATOR` and `GET_ASYNC_ITERATOR` now have optional per-function
-  source-name metadata. Their simple `for...of` and `for await...of` TypeError
-  messages match V8 for literals, identifiers and static members, including
-  null/undefined async operands. Opcode bytes, arities and stack behavior did
-  not change. Error labels for calls, computed keys, array destructuring and
-  yield delegation are not yet fully matched. Direct eval still declines to
-  the literal-pool pass. Every `break`, `continue` and `return` that crosses
-  finally blocks or open iterators, or leaves a finally body, now compiles;
-  `tests/vm_abrupt_completion_parity.rs` checks 110 such programs against
-  native Node, including `return()` call order and finally order. The default
+  The VM's TypeError messages match V8 for calls and constructs of a
+  non-function, property reads of null and undefined, array destructuring of a
+  non-iterable (declarations, assignments, nested patterns, parameters and
+  `for...of` heads), object destructuring of null and undefined, and `yield*`
+  on a non-iterable in sync and async generators.
+  `crates/estrogen-core/src/vm/call_site.rs` ports V8's `CallPrinter`, and each
+  label rides in the per-function `e` map with the site that throws it.
+  `tests/vm_error_message_parity.rs` compares the class and exact message of
+  360 cases against native Node, with callable names kept and dropped. A
+  chunk that drops callable names also leaves out any label that spells one,
+  so 30 cases such as `const [a] = f()` (V8: "f is not a function or its
+  return value is not iterable") get V8's typed fallback ("object is not
+  iterable (cannot read property Symbol(Symbol.iterator))") there. The name
+  check is not scope aware: a non-callable binding that shares a name with a
+  callable one loses its label too. Object destructuring gained one opcode,
+  `REQUIRE_OBJECT`: before it, `const {} = null` and `const { ...r } = null`
+  did not throw, and a computed key ran before the null check. Labels over
+  128 characters and a binary operator V8 folds at parse time (`(1 + 2)()`)
+  use the typed fallback, and spread (`[...x]`, `f(...x)`) messages are not
+  covered. Direct eval still declines to the literal-pool pass. Every `break`,
+  `continue` and `return` that crosses finally blocks or open iterators, or
+  leaves a finally body, now compiles; `tests/vm_abrupt_completion_parity.rs`
+  checks 110 such programs against native Node, including `return()` call
+  order and finally order. The default
   name/base64 behavior of WASM rewriting remains a separate audit item.
   A `data:` module import in the VM parity fixtures contained two raw ternary
   `?` characters. Node 20 treated the first as a URL query delimiter and

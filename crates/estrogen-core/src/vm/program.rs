@@ -51,10 +51,11 @@ fn encode_code(code: &[i64]) -> String {
 pub struct FunctionDef {
     /// Opcode bytes and their inline operands, in execution order.
     pub code: Vec<i64>,
-    /// GET_ITERATOR bytecode offsets and the constant-pool indices of their
-    /// source expression names. These are used only when an iterable check
-    /// throws. Opcode IDs and arities stay identical to the shield runtime.
-    pub iterator_error_names: Vec<(usize, usize)>,
+    /// Call, construct and iterator opcode offsets, each with a constant-pool
+    /// label index times 8 plus the runtime's message tail index. The runtime
+    /// reads one only when that opcode throws, to build V8's TypeError text.
+    /// Opcode IDs and arities stay identical to the shield runtime.
+    pub error_sites: Vec<(usize, usize)>,
     /// The function name, or `None` for the anonymous main.
     pub name: Option<String>,
     /// Whether the function body is async (top-level await). Always false in the
@@ -83,14 +84,14 @@ impl FunctionDef {
     /// function costs the fewest bytes in the encrypted program. The runtime
     /// defaults every omitted field: `c`=code, `n`=name, `a`=isAsync,
     /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy,
-    /// `e`=iteratorErrorNames, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
+    /// `e`=errorSites, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
     /// absent optional map or name are left out.
     fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
-        if !self.iterator_error_names.is_empty() {
+        if !self.error_sites.is_empty() {
             let mut names = Map::new();
-            for &(pc, constant) in &self.iterator_error_names {
+            for &(pc, constant) in &self.error_sites {
                 names.insert(pc.to_string(), Value::from(constant as u64));
             }
             obj.insert("e".to_string(), Value::Object(names));

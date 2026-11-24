@@ -622,7 +622,7 @@
 			OP_BUILD_CLASS_DYN = _n++, OP_PUSH_ITERATOR = _n++, OP_GET_ASYNC_ITERATOR = _n++,
 				OP_DEBUGGER = _n++, OP_SET_FUNCTION_NAME = _n++,
 				OP_TO_PROPERTY_KEY = _n++, OP_STORE_GLOBAL_STRICT = _n++,
-				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++;
+				OP_SUPER_BASE = _n++, OP_OBJ_LITERAL = _n++, OP_REQUIRE_OBJECT = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -687,6 +687,76 @@
 			return arguments;
 		}.apply(null, args);
 	}
+
+	// V8's TypeError text for a failed call, construct or iteration. The
+	// compiler records, per opcode site, a constant-pool label (the source
+	// expression as V8 prints it) times 8 plus an index into ERROR_TAILS. A
+	// site without a record gets V8's fallback: the value's type, and the
+	// value itself for null, booleans, numbers and strings.
+	const ERROR_TAILS = [
+		' is not a function',
+		' is not a constructor',
+		' is not iterable',
+		' is not a function or its return value is not iterable',
+		' is not iterable (cannot read property Symbol(Symbol.iterator))',
+		' is not async iterable',
+		' is not a function or its return value is not async iterable',
+	];
+	const callSite = (v) => {
+		const t = typeof v;
+		return v === null
+			? 'object null'
+			: t === 'string'
+				? t + ' "' + v + '"'
+				: t === 'number' || t === 'boolean'
+					? t + ' ' + v
+					: t;
+	};
+	// `back` is the opcode's distance behind frame.pc: 1, plus 1 for an operand.
+	// Tail 7 is an array pattern under an object pattern property, which V8
+	// reports as a failed destructure when the value is null or undefined. An
+	// empty label there stands for the fallback name.
+	const siteError = (frame, consts, back, v, tail) => {
+		const site = frame.errorSites?.[frame.pc - back];
+		let label = callSite(v);
+		if (site !== undefined) {
+			label = consts[site >> 3] || label;
+			tail = site & 7;
+		}
+		return new TypeError(
+			tail < 7
+				? label + ERROR_TAILS[tail]
+				: v == null
+					? "Cannot destructure property 'Symbol(Symbol.iterator)' of '" +
+						label +
+						"' as it is " +
+						v +
+						'.'
+					: label + ERROR_TAILS[4],
+		);
+	};
+	const callee = (frame, consts, back, fn) => {
+		if (typeof fn !== 'function') throw siteError(frame, consts, back, fn, 0);
+		return fn;
+	};
+	// Reflect.construct checks IsConstructor before it runs anything, so a
+	// throw from it is either that check or the constructor's own error. A
+	// proxy over the target has [[Construct]] exactly when the target does.
+	const CONSTRUCT_TRAP = { construct: () => ({}) };
+	const construct = (frame, consts, back, ctor, args) => {
+		if (typeof ctor === 'function')
+			try {
+				return Reflect.construct(ctor, args);
+			} catch (error) {
+				try {
+					new new Proxy(ctor, CONSTRUCT_TRAP)();
+				} catch {
+					throw siteError(frame, consts, back, ctor, 1);
+				}
+				throw error;
+			}
+		throw siteError(frame, consts, back, ctor, 1);
+	};
 
 	// Opcode handlers, indexed by stable opcode index. Each receives
 	// (frame, arg, consts, functions, globals, createClosure, callValue, doReturn)
@@ -1362,7 +1432,7 @@
 		const s = frame.stack;
 		const args = new Array(arg);
 		for (let i = arg - 1; i >= 0; i--) args[i] = s.pop();
-		const fn = s.pop();
+		const fn = callee(frame, consts, 2, s.pop());
 		s.push(callValue(fn, undefined, args));
 	};
 	HANDLERS[OP_CALL_METHOD] = function (
@@ -1377,7 +1447,7 @@
 		const s = frame.stack;
 		const args = new Array(arg);
 		for (let i = arg - 1; i >= 0; i--) args[i] = s.pop();
-		const fn = s.pop();
+		const fn = callee(frame, consts, 2, s.pop());
 		const recv = s.pop();
 		s.push(callValue(fn, recv, args));
 	};
@@ -1392,7 +1462,7 @@
 	) {
 		const s = frame.stack;
 		const args = s.pop();
-		const fn = s.pop();
+		const fn = callee(frame, consts, 1, s.pop());
 		s.push(callValue(fn, undefined, args));
 	};
 	HANDLERS[OP_CALL_METHOD_APPLY] = function (
@@ -1406,26 +1476,20 @@
 	) {
 		const s = frame.stack;
 		const args = s.pop();
-		const fn = s.pop();
+		const fn = callee(frame, consts, 1, s.pop());
 		const recv = s.pop();
 		s.push(callValue(fn, recv, args));
 	};
-	HANDLERS[OP_NEW] = (frame, arg) => {
+	HANDLERS[OP_NEW] = (frame, arg, consts) => {
 		const s = frame.stack;
 		const args = new Array(arg);
 		for (let i = arg - 1; i >= 0; i--) args[i] = s.pop();
-		const ctor = s.pop();
-		if (typeof ctor !== 'function')
-			throw new TypeError(String(ctor) + ' is not a constructor');
-		s.push(Reflect.construct(ctor, args));
+		s.push(construct(frame, consts, 2, s.pop(), args));
 	};
-	HANDLERS[OP_NEW_APPLY] = (frame) => {
+	HANDLERS[OP_NEW_APPLY] = (frame, arg, consts) => {
 		const s = frame.stack;
 		const args = s.pop();
-		const ctor = s.pop();
-		if (typeof ctor !== 'function')
-			throw new TypeError(String(ctor) + ' is not a constructor');
-		s.push(Reflect.construct(ctor, args));
+		s.push(construct(frame, consts, 1, s.pop(), args));
 	};
 	HANDLERS[OP_MAKE_FUNC] = function (
 		frame,
@@ -1681,6 +1745,25 @@
 		s.length = base;
 		s.push(obj);
 	};
+	// An object pattern's RequireObjectCoercible, before any key evaluates. The
+	// operand is a constant index times 4 plus a form: 0 is "Cannot destructure
+	// <text> as it is <v>.", 1 puts V8's fallback name for the value after the
+	// text, and 2 is "Cannot read properties of <v><text>".
+	HANDLERS[OP_REQUIRE_OBJECT] = (frame, arg, consts) => {
+		const v = frame.stack[frame.stack.length - 1];
+		if (v != null) return;
+		const text = consts[arg >> 2];
+		throw new TypeError(
+			(arg & 3) > 1
+				? 'Cannot read properties of ' + v + text
+				: 'Cannot destructure ' +
+						text +
+						(arg & 3 ? "'" + callSite(v) + "'" : '') +
+						' as it is ' +
+						v +
+						'.',
+		);
+	};
 	HANDLERS[OP_OBJ_SET_DYN] = (frame) => {
 		const s = frame.stack;
 		const v = s.pop();
@@ -1763,23 +1846,20 @@
 	// close method implements IteratorClose for exceptional loop completion.
 	HANDLERS[OP_GET_ITERATOR] = (frame, arg, consts) => {
 		const value = frame.stack.pop();
-		const hintIndex = frame.iteratorErrorNames?.[frame.pc - 1];
-		const sourceName = hintIndex === undefined ? null : consts[hintIndex];
-		if (value == null && sourceName !== null)
-			throw new TypeError(sourceName + ' is not iterable');
-		const iteratorMethod = value[Symbol.iterator];
-		if (typeof iteratorMethod !== 'function')
-			throw new TypeError(
-				sourceName === null
-					? 'Value is not iterable'
-					: sourceName + ' is not iterable',
-			);
+		let iteratorMethod;
+		if (
+			value == null ||
+			typeof (iteratorMethod = value[Symbol.iterator]) !== 'function'
+		)
+			throw siteError(frame, consts, 1, value, 4);
 		const iterator = nativeReflectApply(iteratorMethod, value, []);
 		if (
 			iterator == null ||
 			(typeof iterator !== 'object' && typeof iterator !== 'function')
 		)
-			throw new TypeError('Iterator method must return an object');
+			throw new TypeError(
+				'Result of the Symbol.iterator method is not an object',
+			);
 		const next = iterator.next;
 		frame.stack.push({
 			nextStep() {
@@ -1819,35 +1899,32 @@
 					String(obj) +
 					" (reading 'Symbol(Symbol.asyncIterator)')",
 			);
-		const hintIndex = frame.iteratorErrorNames?.[frame.pc - 1];
-		const sourceName = hintIndex === undefined ? null : consts[hintIndex];
 		const asyncMethod = obj[Symbol.asyncIterator];
 		if (asyncMethod != null) {
-			if (typeof asyncMethod !== 'function')
-				throw new TypeError(
-					sourceName === null
-						? 'Value is not async iterable'
-						: sourceName + ' is not async iterable',
-				);
-			const it = nativeReflectApply(asyncMethod, obj, []);
+			const it = nativeReflectApply(
+				callee(frame, consts, 1, asyncMethod),
+				obj,
+				[],
+			);
 			if (it == null || (typeof it !== 'object' && typeof it !== 'function'))
-				throw new TypeError('Iterator method must return an object');
+				throw new TypeError(
+					'Result of the Symbol.asyncIterator method is not an object',
+				);
 			frame.stack.push(it);
 			return;
 		}
-		const syncMethod = obj[Symbol.iterator];
-		if (typeof syncMethod !== 'function')
-			throw new TypeError(
-				sourceName === null
-					? 'Value is not async iterable'
-					: sourceName + ' is not async iterable',
-			);
-		const sync = nativeReflectApply(syncMethod, obj, []);
+		const sync = nativeReflectApply(
+			callee(frame, consts, 1, obj[Symbol.iterator]),
+			obj,
+			[],
+		);
 		if (
 			sync == null ||
 			(typeof sync !== 'object' && typeof sync !== 'function')
 		)
-			throw new TypeError('Iterator method must return an object');
+			throw new TypeError(
+				'Result of the Symbol.iterator method is not an object',
+			);
 		const wrap = (r) => {
 			if (r == null || (typeof r !== 'object' && typeof r !== 'function'))
 				throw new TypeError('Iterator result must be an object');
@@ -2073,7 +2150,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101';
+			'0000000100000111111111111111111111111111000000000000000000000000000001010101111111111100010000001001110010000011001101010101011111110000000001000101011';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -2131,7 +2208,7 @@
 		// rewritten to an internal opcode past the byte table that runs both
 		// and skips the second. The second keeps its own words, so a jump to
 		// it still runs it alone: jump targets, handler offsets and the
-		// iterator error table stay valid. The cases follow the INLINE ones,
+		// error site table stay valid. The cases follow the INLINE ones,
 		// in this order, and must stay copies of the handlers they fuse.
 		const FUSED = [
 			[OP_LOAD_SLOT, OP_LOAD_SLOT],
@@ -2201,7 +2278,7 @@
 		) {
 			return {
 				code: def.c,
-				iteratorErrorNames: def.e,
+				errorSites: def.e,
 				pc: 0,
 				stack: [],
 				handlers: [],
@@ -3090,15 +3167,21 @@
 				}
 				if (sig.type === SIG_YIELD) return { value: sig.value, done: false };
 				if (sig.type === SIG_YIELD_STAR) {
-					const method = sig.value[Symbol.iterator];
-					if (typeof method !== 'function')
-						throw new TypeError('Value is not iterable');
-					delegate = nativeReflectApply(method, sig.value, []);
+					const value = sig.value;
+					let method;
+					if (
+						value == null ||
+						typeof (method = value[Symbol.iterator]) !== 'function'
+					)
+						throw siteError(frame, consts, 1, value, 4);
+					delegate = nativeReflectApply(method, value, []);
 					if (
 						delegate == null ||
 						(typeof delegate !== 'object' && typeof delegate !== 'function')
 					)
-						throw new TypeError('Iterator method must return an object');
+						throw new TypeError(
+							'Result of the Symbol.iterator method is not an object',
+						);
 					return driveDelegate(undefined, 'next');
 				}
 				done = true;
@@ -3457,7 +3540,23 @@
 					return;
 				}
 				if (sig.type === SIG_YIELD_STAR) {
-					delegate = nativeAsyncDelegate(sig.value);
+					// The adapter's getter makes GetIterator's reads of the value
+					// once each, so a missing or uncallable method throws V8's
+					// message for this site from inside the native delegation.
+					const value = sig.value;
+					let syncMethod;
+					delegate = nativeAsyncDelegate({
+						get [Symbol.asyncIterator]() {
+							const method = value[Symbol.asyncIterator];
+							if (method == null) {
+								syncMethod = callee(frame, consts, 1, value[Symbol.iterator]);
+								return;
+							}
+							callee(frame, consts, 1, method);
+							return () => nativeReflectApply(method, value, []);
+						},
+						[Symbol.iterator]: () => nativeReflectApply(syncMethod, value, []),
+					});
 					driveDelegate(undefined, 'next');
 					return;
 				}

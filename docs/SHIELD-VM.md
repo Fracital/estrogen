@@ -71,10 +71,16 @@ does not emit yet. The keys are single characters and a default field is left
 out, to keep the encrypted payload small: `l`=layout, `k`=consts, `f`=functions,
 `m`=mainIndex (omitted when 0); a function is `c`=code, `n`=name, `a`=isAsync,
 `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy, each omitted when false,
-null, or 0. An optional `e` map gives bytecode offsets of `GET_ITERATOR` and
-`GET_ASYNC_ITERATOR` to the constant-pool indices of their source labels. The
-runtime uses those labels only for native-style TypeError messages; an old
-program without `e` still loads. `s` marks a sloppy-mode function, whose plain
+null, or 0. An optional `e` map gives the bytecode offset of a call,
+construct, `GET_ITERATOR`, `GET_ASYNC_ITERATOR` or `yield*` site to its error
+label: the constant-pool index of the source text V8 prints, times 8, plus a
+message tail (0 "is not a function", 1 "is not a constructor", 2 to 7 the
+iterator forms). The runtime reads it only when that instruction throws, to
+word the TypeError as V8 does; an old program without `e` still loads. Object
+destructuring adds one opcode, `REQUIRE_OBJECT`, whose operand is a label
+constant times 4 plus a form. It checks the value before the first property is
+read, so `const {} = null` and `({ ...r } = null)` throw, and throw before a
+computed key runs. `s` marks a sloppy-mode function, whose plain
 call binds `this` to the
 global object; a module, a `"use strict"` function, and every class body are strict,
 so they omit `s`.

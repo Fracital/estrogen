@@ -20,6 +20,7 @@
 //! the same way abulxt's shield degrades a chunk to `@no-vm`. Nothing breaks; a
 //! chunk the VM cannot compile is still protected by the other passes.
 
+mod call_site;
 mod compiler;
 mod compress;
 mod layout;

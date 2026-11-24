@@ -174,6 +174,10 @@ pub const OP_NAMES: &[&str] = &[
     // from the values on the stack, in one step. The operand is the constant
     // index of its key list.
     "OBJ_LITERAL",
+    // Estrogen extension: throw V8's object pattern TypeError when the value
+    // on top of the stack is null or undefined, before any key evaluates. The
+    // operand is a message constant index times 4 plus its form.
+    "REQUIRE_OBJECT",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -229,6 +233,8 @@ pub fn arity(name: &str) -> usize {
         | "OBJ_SET"
         // Constant index of the literal's key list.
         | "OBJ_LITERAL"
+        // Message constant index times 4 plus the message form.
+        | "REQUIRE_OBJECT"
         | "OBJ_DEFINE_GETTER"
         | "OBJ_DEFINE_SETTER"
         | "OBJ_REST"
