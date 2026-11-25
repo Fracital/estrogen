@@ -383,6 +383,35 @@ falls back. The subset:
   `super()` binds `this`: the constructor frame carries the field initializers
   and `SUPER_CALL` runs them on the new receiver, and an implicit derived
   constructor runs them on the `Reflect.construct` result.
+- Class checks follow V8, checked against native Node in
+  `crates/estrogen-core/tests/vm_class_param_parity.rs`. BUILD_CLASS checks
+  the heritage after every computed key and before any static element, the
+  order V8 uses, and reads its `prototype` once. A value that is not a
+  constructor or `null` throws "Class extends value X is not a constructor or
+  null", where X is a function's source text, an object's `#<Ctor>` or
+  `[object Tag]`, or the primitive. A `prototype` that is not an object or
+  `null` throws "Class extends value does not have valid prototype property
+  X". `new` of a class that extends `null` throws "Super constructor null of
+  C is not a constructor" from its default constructor and from `super()`,
+  naming the class or arrow that runs the call, or "of anonymous class".
+  `super(...)` runs V8's search for a non-default constructor: it skips each
+  default derived constructor of a VM class with no instance field or private
+  method, and when the chain ends at a VM default base constructor it builds
+  the instance without evaluating a final spread argument. SUPER_FIND does
+  the search before the spread and jumps past it. V8 drops the skip once its
+  array iterator protector breaks; the runtime drops it for good once
+  `Array.prototype[Symbol.iterator]` or `%ArrayIteratorPrototype%.next` holds
+  a different function. `super()` in an arrow inside the constructor binds
+  the constructor's `this` and runs its field initializers, and a second
+  `super()` throws after it constructs, as in V8.
+- Class names in messages follow V8 while names are kept. A brand check
+  names the class by its own binding: "Receiver must be an instance of class
+  C", or "Receiver must be class C" for a static member. A class named only by
+  its context, such as `const C = class {}`, prints "anonymous" for an
+  instance member and "." for a static one, as V8 does. When `keep_names` is
+  false the descriptor name is `""`, so a brand check prints the unnamed form,
+  "Super constructor null of C" becomes "of anonymous class", and a `#<C>` in
+  a heritage message becomes `[object Object]`.
 - Every other `super` reference follows V8's order, checked against native
   Node in `crates/estrogen-core/tests/vm_super_class_parity.rs`. `this` is
   checked first, so a reference before `super()` throws V8's ReferenceError
@@ -524,11 +553,37 @@ falls back. The subset:
 - Function-local `var` with declaration hoisting through nested blocks, loops
   and switch cases. Module-root `var` only when a native import or export
   declaration proves ES module semantics.
+- A read or write of a `let`, `const` or `class` binding in its temporal
+  dead zone throws V8's "Cannot access 'x' before initialization". The name
+  costs bytes, so the compiler ships it only for a cell a read can reach
+  uninitialized: it tracks each lexical cell from its DECLARE_SLOT to its
+  INIT_SLOT, and the first LOAD_SLOT, STORE_SLOT or TYPEOF_SLOT in between,
+  in the same function or a closure compiled in between, adds the name's
+  constant index plus 1, times 2^18, to the DECLARE_SLOT operand. A switch
+  resets every cell of its block at each case, and a class binding is in its
+  TDZ only for the heritage and computed keys. Any other cell keeps the
+  unnamed message, "Cannot access a lexical binding before initialization".
+  When `keep_names` is false, a binding the chunk declares as a function or
+  class keeps the unnamed message too, so the name stays out of the program.
 - Parameters and the arguments object: default parameters (evaluated only when
-  the argument is `undefined`, and able to read an earlier parameter), rest
-  parameters bound to a real array, and `Function.length` counting the leading
-  plain parameters. A non-arrow function reads an unmapped `arguments` object; an
-  arrow inherits the enclosing function's. Named function expressions bind their
+  the argument is `undefined`), rest parameters bound to a real array, and
+  `Function.length` counting the leading plain parameters. From the first
+  parameter with an expression on, each later parameter that an expression
+  reads starts in its TDZ, so `function f(a = b, b) {}` throws "Cannot access
+  'b' before initialization" in a function, arrow, method or destructured
+  parameter, and a closure in a default reads the later parameter once it
+  binds. With parameter expressions, a body `var` or function that shares a
+  parameter's name lives in its own scope that starts from the parameter's
+  value, so a closure in a default keeps reading the parameter
+  (FunctionDeclarationInstantiation step 28). A sloppy function with only
+  plain parameters gets a mapped `arguments` object from MAP_ARGUMENTS, where
+  each passed index reads and writes its parameter; a list of more than 8
+  parameters, a duplicate name, or a body function declaration over a
+  parameter declines. Every other non-arrow function reads an unmapped
+  `arguments` object; an arrow inherits the enclosing function's. A generator
+  or async generator binds its parameters at the call: its prologue ends with
+  a YIELD the driver runs to when it makes the generator object, so a default
+  that throws throws from the call. Named function expressions bind their
   own name to the function inside the body, so recursion works and the name does
   not leak out.
 - Destructuring, as a `let`/`const`/`var` binding, an assignment target, a
@@ -635,7 +690,8 @@ Falls back (declines, so the literal and name passes run instead):
   including a symbol key, whose `get <key>`/`set <key>` name renders a symbol as
   `[<description>]`. A computed object-literal getter or setter key compiles too.
   A spread in
-  `super()` compiles through SUPER_CALL_APPLY and a spread in a `super.method(...)`
+  `super()` compiles through SUPER_CALL_APPLY, after SUPER_FIND when the spread
+  is the last argument, and a spread in a `super.method(...)`
   call through CALL_METHOD_APPLY, and an anonymous class expression
   compiles, taking its name from an identifier assignment, a declarator, or a
   static object-property key, and the empty string in a bare position, the way a

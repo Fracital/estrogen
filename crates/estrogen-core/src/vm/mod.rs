@@ -1111,11 +1111,12 @@ fn prune_handlers(src: &str, used_opcodes: &HashSet<&'static str>) -> String {
         let line = lines[i];
         // A helper only some handlers call follows a `\t// Pruned with A B`
         // line naming them, and goes when none of them is used. It is one
-        // statement in the same single-line or `\t};` block form.
+        // statement: a single line ending in `;`, or a block that closes on
+        // a line that is exactly `\t};`.
         if let Some(names) = line.strip_prefix("\t// Pruned with ") {
             if !names.split(' ').any(|name| used_opcodes.contains(name)) {
                 i += 1;
-                if i < lines.len() && !lines[i].trim_end().ends_with("};") {
+                if i < lines.len() && !lines[i].trim_end().ends_with(';') {
                     while i < lines.len() && lines[i] != "\t};" {
                         i += 1;
                     }

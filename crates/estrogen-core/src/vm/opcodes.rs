@@ -214,6 +214,14 @@ pub const OP_NAMES: &[&str] = &[
     "ITER_CLOSE",
     // Estrogen extension: `delete super.x`, which throws a ReferenceError.
     "DELETE_SUPER",
+    // Estrogen extension: find the target of a constructor's own
+    // `super(...)` with a final spread before the spread runs. The operand is
+    // the jump target past the call, taken when no spread is needed.
+    "SUPER_FIND",
+    // Estrogen extension: a sloppy function's mapped arguments object. The
+    // operand is the first parameter's slot times 256 plus the parameter
+    // count.
+    "MAP_ARGUMENTS",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -300,7 +308,11 @@ pub fn arity(name: &str) -> usize {
         // 1 when an awaited disposal rejected.
         | "DISPOSE"
         // The name's constant index.
-        | "DEFINE_GLOBAL_FUNC" => 1,
+        | "DEFINE_GLOBAL_FUNC"
+        // The jump target past the super call.
+        | "SUPER_FIND"
+        // The first parameter's slot times 256 plus the parameter count.
+        | "MAP_ARGUMENTS" => 1,
         // nullary.
         "HALT"
         | "NOP"

@@ -629,7 +629,8 @@
 				OP_MAKE_METHOD = _n++, OP_SUPER_SET_DYN_SLOPPY = _n++,
 				OP_TO_NUMERIC = _n++, OP_INC = _n++, OP_DEC = _n++,
 				OP_USING_ADD = _n++, OP_DISPOSE = _n++, OP_DEFINE_GLOBAL_FUNC = _n++, OP_ITER_SKIP = _n++,
-				OP_ITER_CLOSE = _n++, OP_DELETE_SUPER = _n++;
+				OP_ITER_CLOSE = _n++, OP_DELETE_SUPER = _n++,
+				OP_SUPER_FIND = _n++, OP_MAP_ARGUMENTS = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -681,11 +682,28 @@
 		return scope;
 	}
 	const TDZ_READ = 'Cannot access a lexical binding before initialization';
+	// A cell in its TDZ holds its name in `v` when the compiler found a read
+	// that can reach it there (see DECLARE_SLOT), so the error names it as V8
+	// does. A cell without one never throws this, or hides a dropped name.
+	const tdzError = (b) =>
+		new ReferenceError(
+			b.v === undefined
+				? TDZ_READ
+				: "Cannot access '" + b.v + "' before initialization",
+		);
 	const SUPER_FIRST =
 		"Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
 	// A derived-class constructor's `this` is uninitialized until super() runs.
 	// The frame holds this sentinel until SUPER_CALL constructs the instance.
 	const THIS_TDZ = {};
+	// A frame that holds THIS_TDZ reads the binding its derived constructor
+	// shares with the arrows inside it, so a super() in an arrow binds `this`
+	// for the constructor and for every arrow made before it.
+	const thisOf = (frame) => {
+		const d = frame.derived;
+		if (!d || d.t === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
+		return (frame.thisVal = d.t);
+	};
 	const NativeRegExp = /(?:)/.constructor;
 	// Build a real arguments object from the call arguments. Applying a strict
 	// helper with no parameters yields an unmapped arguments object, so the
@@ -816,14 +834,14 @@
 	};
 	// An object as V8 prints it in a failed write: `#<Ctor>` when it keeps the
 	// default toString and has a named constructor, else its `[object Tag]`.
-	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN
 	const dataOf = (o, key) => {
 		for (; o !== null; o = getPrototypeOf(o)) {
 			const d = getOwnDescriptor(o, key);
 			if (d) return d.value;
 		}
 	};
-	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN
 	const objectText = (o) => {
 		const ctor = dataOf(o, 'constructor');
 		return dataOf(o, 'toString') === OBJECT_PROTO.toString &&
@@ -937,13 +955,14 @@
 		frame.stack.push(false);
 	};
 	HANDLERS[OP_PUSH_THIS] = (frame) => {
-		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
-		frame.stack.push(frame.thisVal);
+		frame.stack.push(
+			frame.thisVal === THIS_TDZ ? thisOf(frame) : frame.thisVal,
+		);
 	};
 
 	HANDLERS[OP_LOAD_SLOT] = (frame, arg) => {
 		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (!b.init) throw new ReferenceError(TDZ_READ);
+		if (!b.init) throw tdzError(b);
 		frame.stack.push(b.v);
 	};
 	HANDLERS[OP_STORE_SLOT] = (frame, arg) => {
@@ -955,7 +974,7 @@
 					? 'Assignment to using variable.'
 					: 'Assignment to constant variable.',
 			);
-		if (!b.init) throw new ReferenceError(TDZ_READ);
+		if (!b.init) throw tdzError(b);
 		b.v = v;
 		frame.stack.push(v);
 	};
@@ -967,12 +986,14 @@
 	};
 	HANDLERS[OP_TYPEOF_SLOT] = (frame, arg) => {
 		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (!b.init) throw new ReferenceError(TDZ_READ);
+		if (!b.init) throw tdzError(b);
 		frame.stack.push(typeof b.v);
 	};
-	HANDLERS[OP_DECLARE_SLOT] = (frame, arg) => {
-		frame.scope.slots[arg >>> 2] = {
-			v: undefined,
+	// arg packs slot<<2 | kind, plus the TDZ name's const index + 1 times
+	// 2**18 for a cell a read can find uninitialized.
+	HANDLERS[OP_DECLARE_SLOT] = (frame, arg, consts) => {
+		frame.scope.slots[(arg >>> 2) & 0xffff] = {
+			v: consts[Math.floor(arg / 262144) - 1],
 			kind: arg & 3,
 			init: (arg & 3) === 0,
 		};
@@ -1000,6 +1021,56 @@
 	// iterator, and is not an Array, matching a strict function's `arguments`.
 	HANDLERS[OP_LOAD_ARGUMENTS] = (frame) => {
 		frame.stack.push(buildArguments(frame.args));
+	};
+	// A sloppy function with simple parameters has a mapped arguments object:
+	// writing a parameter changes the matching index and the reverse, until
+	// the index is deleted or redefined. Only a sloppy native function makes
+	// one, so this helper's own parameters carry the mapping and the VM's cells
+	// reach them by index. The compiler maps at most its eight parameters.
+	// Pruned with MAP_ARGUMENTS
+	const mappedArguments = function (a, b, c, d, e, f, g, h) {
+		return [
+			arguments,
+			[() => a, () => b, () => c, () => d, () => e, () => f, () => g, () => h],
+			[
+				(v) => (a = v),
+				(v) => (b = v),
+				(v) => (c = v),
+				(v) => (d = v),
+				(v) => (e = v),
+				(v) => (f = v),
+				(v) => (g = v),
+				(v) => (h = v),
+			],
+		];
+	};
+	// Push a sloppy function's mapped arguments object, with the function as
+	// its callee, and turn each parameter the call passed into a view of its
+	// index. The operand is the first parameter's slot times 256 plus the
+	// parameter count.
+	HANDLERS[OP_MAP_ARGUMENTS] = (frame, arg) => {
+		const [o, get, set] = nativeReflectApply(
+			mappedArguments,
+			undefined,
+			frame.args,
+		);
+		defineProperty(o, 'callee', { value: frame.callee });
+		const slots = frame.scope.slots;
+		for (let i = Math.min(arg & 255, frame.args.length); i-- > 0;) {
+			const read = get[i];
+			const write = set[i];
+			slots[(arg >>> 8) + i] = {
+				get v() {
+					return read();
+				},
+				set v(x) {
+					write(x);
+				},
+				kind: 0,
+				init: true,
+			};
+		}
+		frame.stack.push(o);
 	};
 	// Store a freshly made closure into a hoisted function-declaration slot.
 	HANDLERS[OP_DEF_FUNC_SLOT] = (frame, arg) => {
@@ -1671,6 +1742,7 @@
 				privs: frame.privs,
 				home: frame.home,
 				newTarget: frame.newTarget,
+				derived: frame.derived,
 			}),
 		);
 	};
@@ -1720,6 +1792,7 @@
 				superClass,
 				undefined,
 				desc.nk ? s[s.length - 1] : undefined,
+				classKit(),
 			),
 		);
 	};
@@ -1748,6 +1821,7 @@
 				superClass,
 				computedKeys,
 				desc.nk ? s[s.length - 1] : undefined,
+				classKit(),
 			),
 		);
 	};
@@ -1766,7 +1840,7 @@
 	// index with a low strict bit: a failed write throws in strict code and is
 	// silent in sloppy code.
 	HANDLERS[OP_SUPER_BASE] = (frame) => {
-		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
+		if (frame.thisVal === THIS_TDZ) thisOf(frame);
 		frame.stack.push(frame.home);
 	};
 	HANDLERS[OP_SUPER_SET] = (frame, arg, consts) => {
@@ -1791,7 +1865,7 @@
 		throw new ReferenceError("Unsupported reference to 'super'");
 	};
 	HANDLERS[OP_SUPER_GET] = (frame, arg, consts) => {
-		if (frame.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
+		if (frame.thisVal === THIS_TDZ) thisOf(frame);
 		const key = consts[arg];
 		frame.stack.push(
 			Reflect.get(superBase(frame.home, key, 1), key, frame.thisVal),
@@ -1804,35 +1878,164 @@
 		const key = computedPropertyKey(s.pop());
 		s.push(Reflect.get(superBase(s.pop(), key, 1), key, frame.thisVal));
 	};
-	// `super(...)` in a derived constructor: construct the superclass with the
-	// active new.target and bind the result as `this`.
-	HANDLERS[OP_SUPER_CALL] = (frame, arg) => {
+	// VM classes whose constructor is the default one and that have no
+	// instance fields or private methods: 1 for a derived class, 2 for a base
+	// class. V8 skips them in a class constructor's own super()
+	// (FindNonDefaultConstructorOrConstruct), so one is never named in an
+	// error, and a chain that ends at a base one never spreads the arguments.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const DEFAULT_CTORS = new WeakMap();
+	// IsConstructor with no side effect: a Proxy has [[Construct]] only when
+	// its target does, and its trap answers without running the target.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const isConstructor = (v) => {
+		if (typeof v !== 'function') return false;
+		try {
+			new new Proxy(v, { construct: () => OBJECT_PROTO })();
+			return true;
+		} catch (e) {
+			return false;
+		}
+	};
+	// V8 skips default constructors only while its array iterator protector
+	// holds: no array, Array.prototype or %ArrayIteratorPrototype% has had its
+	// iterator replaced. The runtime checks the two intrinsics it can see, and
+	// like the protector, once either changes the skip stays off.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const ARRAY_ITER_PROTO = getPrototypeOf([][Symbol.iterator]());
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const ARRAY_VALUES = Array.prototype[Symbol.iterator];
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const ARRAY_NEXT = ARRAY_ITER_PROTO.next;
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	let skipDefaultCtors = true;
+	// GetSuperConstructor of the class F, past the default derived
+	// constructors V8 skips when `skip` is set.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const superOf = (F, skip) => {
+		let c = getPrototypeOf(F);
+		if (
+			skipDefaultCtors &&
+			(getOwnDescriptor(Array.prototype, Symbol.iterator)?.value !==
+				ARRAY_VALUES ||
+				getOwnDescriptor(ARRAY_ITER_PROTO, 'next')?.value !== ARRAY_NEXT)
+		)
+			skipDefaultCtors = false;
+		skip &&= skipDefaultCtors;
+		while (skip && DEFAULT_CTORS.get(c) === 1) c = getPrototypeOf(c);
+		return c;
+	};
+	// V8's TypeError for a super() target that is not a constructor. It names
+	// the target by its own name, null when it has none, and the class or
+	// arrow that runs the super() by its name, or `anonymous class`.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const notSuperCtor = (c, by) => {
+		let name = 'null';
+		if (typeof c === 'function') {
+			const d = getOwnDescriptor(c, 'name');
+			if (d && typeof d.value === 'string' && d.value) name = d.value;
+		} else if (c !== null) name = objectText(c);
+		return new TypeError(
+			'Super constructor ' +
+				name +
+				(by ? ' of ' + by : ' of anonymous class') +
+				' is not a constructor',
+		);
+	};
+	// Bind the instance a super() built as `this` for the constructor and its
+	// arrows, then run the instance field initializers. V8 checks the binding
+	// after the construct returns, so a second super() still runs the parent.
+	// Pruned with SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
+	const bindThis = (frame, o) => {
+		const d = frame.derived;
+		if (d.t !== THIS_TDZ)
+			throw new ReferenceError('Super constructor may only be called once');
+		frame.thisVal = d.t = o;
+		d.i(o);
+		return o;
+	};
+	// super(...args) in `frame`, the constructor or an arrow inside it:
+	// construct the superclass `c`, or the class's [[Prototype]] when the
+	// compiler found none first, with the active new.target. Only the
+	// constructor's own super() skips default constructors, as in V8.
+	// Pruned with SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
+	const superCall = (frame, functions, args, c) => {
+		const d = frame.derived;
+		if (c === undefined) {
+			c = superOf(d.F, d.f === frame);
+			if (!isConstructor(c))
+				throw notSuperCtor(
+					c,
+					d.f === frame ? d.n : functions.find((x) => x.c === frame.code).n,
+				);
+		}
+		return bindThis(frame, Reflect.construct(c, args, frame.newTarget));
+	};
+	HANDLERS[OP_SUPER_CALL] = (frame, arg, consts, functions) => {
 		const s = frame.stack;
 		const args = new Array(arg);
 		for (let i = arg - 1; i >= 0; i--) args[i] = s.pop();
-		if (frame.thisVal !== THIS_TDZ)
-			throw new ReferenceError('Super constructor may only be called once');
-		const Sup = frame.superClass === null ? Object : frame.superClass;
-		const o = Reflect.construct(Sup, args, frame.newTarget);
-		frame.thisVal = o;
-		// Instance fields of a derived class initialize immediately after super()
-		// returns, before the rest of the constructor body runs.
-		if (frame.initFields) frame.initFields(o);
-		s.push(o);
+		s.push(superCall(frame, functions, args));
 	};
 	// `super(...args)` with a spread argument: the arguments were gathered into
-	// one array on the stack, so pop the array and construct the superclass with
-	// it, the same way SUPER_CALL does with a fixed count.
-	HANDLERS[OP_SUPER_CALL_APPLY] = (frame) => {
+	// one array on the stack. SUPER_FIND may have found the target already.
+	HANDLERS[OP_SUPER_CALL_APPLY] = (frame, arg, consts, functions) => {
+		const c = frame.sc;
+		frame.sc = undefined;
+		frame.stack.push(superCall(frame, functions, frame.stack.pop(), c));
+	};
+	// The constructor's own `super(a, ...b)` once `b` has evaluated, before it
+	// spreads: V8 finds the target first. A chain that ends at a default base
+	// constructor builds the instance here without iterating `b` and jumps past
+	// the spread and SUPER_CALL_APPLY; a target that is not a constructor
+	// throws before the spread. Otherwise SUPER_CALL_APPLY takes the target.
+	HANDLERS[OP_SUPER_FIND] = (frame, arg) => {
+		const d = frame.derived;
 		const s = frame.stack;
-		const args = s.pop();
-		if (frame.thisVal !== THIS_TDZ)
-			throw new ReferenceError('Super constructor may only be called once');
-		const Sup = frame.superClass === null ? Object : frame.superClass;
-		const o = Reflect.construct(Sup, args, frame.newTarget);
-		frame.thisVal = o;
-		if (frame.initFields) frame.initFields(o);
-		s.push(o);
+		const c = superOf(d.F, true);
+		if (skipDefaultCtors && DEFAULT_CTORS.get(c) === 2) {
+			s.length -= 2;
+			s.push(bindThis(frame, Reflect.construct(c, [], frame.newTarget)));
+			frame.pc = arg;
+		} else if (!isConstructor(c)) throw notSuperCtor(c, d.n);
+		else frame.sc = c;
+	};
+	// V8's text for a class heritage value in its TypeError: a function's
+	// source text, an object's `#<Ctor>` or `[object Tag]`, else the value.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const heritageText = (v) => {
+		if (typeof v === 'function') return Function.prototype.toString.call(v);
+		return v !== null && typeof v === 'object' ? objectText(v) : String(v);
+	};
+	// A class heritage, checked as V8 does it, after every computed key and
+	// before any static element: return [value, prototype parent] for
+	// buildClass, or throw V8's TypeError for a value that is not a
+	// constructor or null, or whose `prototype` is not an object or null. The
+	// `prototype` read happens once.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const classHeritage = (v) => {
+		let p = null;
+		if (v !== null) {
+			if (!isConstructor(v))
+				throw new TypeError(
+					'Class extends value ' +
+						heritageText(v) +
+						' is not a constructor or null',
+				);
+			p = v.prototype;
+			if (p !== null && typeof p !== 'object' && typeof p !== 'function')
+				throw new TypeError(
+					'Class extends value does not have valid prototype property ' +
+						String(p),
+				);
+		}
+		return [v, p];
+	};
+	// The helpers buildClass reads. The BUILD_CLASS handlers pass them in, so
+	// a chunk without a class ships none of them and names none.
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	const classKit = () => {
+		return [DEFAULT_CTORS, superOf, isConstructor, notSuperCtor, classHeritage];
 	};
 	HANDLERS[OP_RETURN] = function (
 		frame,
@@ -2611,7 +2814,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'000000010000011111111111111111111111111100000000000000000000000000000101010111111111110001000000100111001000001100110101010101111111000000000100010101110000111000';
+			'00000001000001111111111111111111111111110000000000000000000000000000010101011111111111000100000010011100100000110011010101010111111100000000010001010111000011100011';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
@@ -2783,8 +2986,8 @@
 			home,
 			newTarget,
 			privs,
-			superClass,
-			initFields,
+			derived,
+			callee,
 		) {
 			return {
 				code: def.c,
@@ -2798,14 +3001,17 @@
 				args,
 				completion: undefined,
 				// Class support: `home` is the object a method's super looks up
-				// through, `newTarget` is the active new.target, and `superClass`
-				// is the parent a derived constructor's super() constructs.
+				// through, and `newTarget` is the active new.target.
 				home,
 				newTarget,
-				superClass,
-				// A derived constructor's instance fields initialize right after
-				// super() binds `this`; SUPER_CALL runs this with the receiver.
-				initFields,
+				// A derived constructor and the arrows in it share one record:
+				// `t` is the `this` binding, THIS_TDZ until super() runs, `F`
+				// the class whose [[Prototype]] super() constructs, `i` its
+				// instance field initializer, `n` its name and `f` the
+				// constructor's own frame.
+				derived,
+				// The function a sloppy mapped arguments object names as callee.
+				callee,
 				// The class private environment (`#name` -> { map }), carried
 				// lexically so `this.#x` resolves inside methods and their nested
 				// closures.
@@ -2893,6 +3099,7 @@
 								ctx.home,
 								ctx.newTarget,
 								ctx.privs,
+								ctx.derived,
 							),
 							fn,
 						)
@@ -2908,6 +3115,8 @@
 										ctx.home,
 										undefined,
 										ctx.privs,
+										undefined,
+										fn,
 									),
 									fn,
 								);
@@ -2923,6 +3132,8 @@
 									ctx.home,
 									new.target,
 									ctx.privs,
+									undefined,
+									fn,
 								),
 							);
 						};
@@ -2948,20 +3159,30 @@
 		}
 
 		// `keyName` is the property key an anonymous class under a computed
-		// key takes as its name.
-		function buildClass(desc, classScope, superClass, computedKeys, keyName) {
+		// key takes as its name. A derived class's `heritage` value becomes
+		// the [superclass, prototype parent] pair classHeritage checks. `kit`
+		// holds the class helpers (see classKit).
+		function buildClass(
+			desc,
+			classScope,
+			heritage,
+			computedKeys,
+			keyName,
+			kit,
+		) {
 			'use strict';
+			const [
+				DEFAULT_CTORS,
+				superOf,
+				isConstructor,
+				notSuperCtor,
+				classHeritage,
+			] = kit;
 			const hasSuper = !!desc.hasSuper;
+			if (hasSuper) heritage = classHeritage(heritage);
 			// A member with a computed key reads its key from the evaluated array
 			// by index; a static-keyed member uses its own string key.
 			const memberKey = (m) => (m.ckey == null ? m.key : computedKeys[m.ckey]);
-			if (hasSuper && superClass !== null && typeof superClass !== 'function') {
-				throw new TypeError(
-					'Class extends value ' +
-						String(superClass) +
-						' is not a constructor or null',
-				);
-			}
 			// The class private environment: one WeakMap per private name, keyed
 			// by the instance (or the class, for a static member). Method frames
 			// carry it so `this.#x` resolves and brand-checks. `kind` tells a
@@ -3048,17 +3269,23 @@
 					);
 				if (hasSuper) {
 					// A derived class's `this` comes from super(); an implicit
-					// constructor forwards straight to the superclass.
+					// constructor forwards its arguments, unspread, to the
+					// [[Prototype]] past the default constructors V8 skips.
 					if (desc.ctor === null) {
-						const inst = Reflect.construct(
-							superClass === null ? Object : superClass,
-							args,
-							nt,
-						);
+						const c = superOf(Class, true);
+						if (!isConstructor(c)) throw notSuperCtor(c, desc.name);
+						const inst = Reflect.construct(c, args, nt);
 						initInstanceFields(inst);
 						return inst;
 					}
-					const f = makeFrame(
+					const d = {
+						t: THIS_TDZ,
+						F: Class,
+						i: initInstanceFields,
+						n: desc.name,
+						f: undefined,
+					};
+					const f = (d.f = makeFrame(
 						functions[desc.ctor],
 						classScope,
 						THIS_TDZ,
@@ -3066,9 +3293,8 @@
 						proto,
 						nt,
 						privEnv,
-						superClass,
-						initInstanceFields,
-					);
+						d,
+					));
 					const value = runSync(f);
 					if (
 						value !== null &&
@@ -3080,8 +3306,8 @@
 						throw new TypeError(
 							'Derived constructors may only return object or undefined',
 						);
-					if (f.thisVal === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
-					return f.thisVal;
+					if (d.t === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
+					return d.t;
 				}
 				initInstanceFields(this);
 				if (desc.ctor !== null) {
@@ -3106,13 +3332,10 @@
 			};
 			const proto = Class.prototype;
 			if (hasSuper) {
-				Object.setPrototypeOf(
-					proto,
-					superClass === null ? null : superClass.prototype,
-				);
+				Object.setPrototypeOf(proto, heritage[1]);
 				Object.setPrototypeOf(
 					Class,
-					superClass === null ? Function.prototype : superClass,
+					heritage[0] === null ? Function.prototype : heritage[0],
 				);
 			}
 			Object.defineProperty(Class, 'name', {
@@ -3168,9 +3391,14 @@
 					const e = privEnv[method.priv];
 					// V8 words a failed brand check of a method or accessor
 					// after its class: "Receiver must be (an instance of) class C".
-					e.brand =
-						(method.static ? 'class ' : 'an instance of class ') +
-						(desc.name || 'anonymous');
+					// The class is named by its own binding only, so `an` marks
+					// a name inferred from the context. Without one, V8 says
+					// "class anonymous" for an instance and "class ." for a
+					// static member.
+					e.brand = method.static
+						? 'class ' + ((!desc.an && desc.name) || '.')
+						: 'an instance of class ' +
+							((!desc.an && desc.name) || 'anonymous');
 					const list = method.static ? staticPrivs : instancePrivs;
 					if (kind === 'method') {
 						const fn = privFn(def, home, method.priv);
@@ -3238,6 +3466,12 @@
 					});
 				}
 			}
+			if (
+				desc.ctor === null &&
+				!instancePrivs.length &&
+				!desc.fields.some((field) => !field.static)
+			)
+				DEFAULT_CTORS.set(Class, hasSuper ? 1 : 2);
 			if (desc.bind !== null) {
 				const slot = scopeAt(classScope, desc.bind >>> 16).slots[
 					desc.bind & 0xffff
@@ -3377,7 +3611,7 @@
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							continue;
 						case 2:
@@ -3391,7 +3625,7 @@
 										? 'Assignment to using variable.'
 										: 'Assignment to constant variable.',
 								);
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							b.v = v;
 							stack.push(v);
 							continue;
@@ -3404,8 +3638,8 @@
 							b.init = true;
 							continue;
 						case 4:
-							scope.slots[arg >>> 2] = {
-								v: undefined,
+							scope.slots[(arg >>> 2) & 0xffff] = {
+								v: consts[Math.floor(arg / 262144) - 1],
 								kind: arg & 3,
 								init: (arg & 3) === 0,
 							};
@@ -3438,9 +3672,9 @@
 							stack.push(false);
 							continue;
 						case 11:
-							if (frame.thisVal === THIS_TDZ)
-								throw new ReferenceError(SUPER_FIRST);
-							stack.push(frame.thisVal);
+							stack.push(
+								frame.thisVal === THIS_TDZ ? thisOf(frame) : frame.thisVal,
+							);
 							continue;
 						case 12:
 							stack.pop();
@@ -3569,21 +3803,21 @@
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							a = code[pc + 1];
 							pc += 2;
 							sc = scope;
 							for (d = a >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[a & 0xffff];
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							continue;
 						case 40:
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							stack.push(consts[code[pc + 1]]);
 							pc += 2;
@@ -3592,7 +3826,7 @@
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
 							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							a = code[pc + 1];
 							pc += 2;
 							stack.push(b.v[consts[a]]);
@@ -3608,7 +3842,7 @@
 										? 'Assignment to using variable.'
 										: 'Assignment to constant variable.',
 								);
-							if (!b.init) throw new ReferenceError(TDZ_READ);
+							if (!b.init) throw tdzError(b);
 							b.v = v;
 							pc += 1;
 							continue;
@@ -3685,6 +3919,9 @@
 		// across a yield: throw(e) unwinds it from the yield, and return(v) runs
 		// the pending finally blocks and iterator closes before it completes.
 		function makeGenerator(frame, fn) {
+			// Bind the parameters now: the compiler ends the prologue with a
+			// yield, so an error in a default throws from the call.
+			runFrame(frame);
 			let done = false;
 			let started = false;
 			// The iterator of an active `yield*`, or null, and its next method,
@@ -3883,6 +4120,8 @@
 		// spec's Await takes, so settlements interleave with other microtasks
 		// as a native async generator's do.
 		function makeAsyncGenerator(frame, fn) {
+			// The parameters bind at the call, as in makeGenerator.
+			runFrame(frame);
 			let done = false;
 			let started = false;
 			let running = false;

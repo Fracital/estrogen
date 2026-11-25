@@ -164,22 +164,35 @@ as finished without testing the actual framework integrations.
   Each label sits once in the program's `L` table, and a function's `e`
   string gives each site opcode the label's index, in code order with no
   offsets. `tests/vm_error_message_parity.rs` compares the class and exact
-  message of 443 cases against native Node, with callable names kept and
+  message of 482 cases against native Node, with callable names kept and
   dropped. A chunk that drops callable names also leaves out any label that
   prints a reference to a function or class binding, resolved by scope, so
   36 cases such as `const [a] = f()` (V8: "f is not a function or its return
   value is not iterable") get V8's typed fallback ("object is not iterable
   (cannot read property Symbol(Symbol.iterator))") there, and a class called
   without `new` reads "Class constructors cannot be invoked without 'new'".
+  Ten more print the unnamed text there: a TDZ read of a class or function
+  binding, and the heritage, super constructor and brand messages that name
+  a class.
   Object destructuring gained one opcode, `REQUIRE_OBJECT`: before it,
   `const {} = null` and `const { ...r } = null` did not throw, and a computed
   key ran before the null check. Labels over 128 characters use the typed
-  fallback. Still unmatched: a temporal dead zone read names no binding,
-  `super(...x)` under a parent with a default constructor throws where V8
-  does not, `new` of a class that extends `null` does not throw, `extends` a
-  non-constructor throws the prototype error instead of V8's, a parameter
-  default that reads a later parameter (`function f(a = b, b)`) reads the
-  outer `b`, and array destructuring does not close an unfinished iterator. Direct eval still declines to the literal-pool pass. Every `break`,
+  fallback. A temporal dead zone read names its binding where a read can
+  reach it, `new` of a class that extends `null` throws, `extends` a value
+  that is not a constructor gets V8's message, and the heritage check runs
+  after the computed keys, as in V8. `super(...x)` skips default
+  constructors as V8 does, so a parent chain of default constructors leaves
+  the spread unread. A parameter default that reads a later parameter
+  (`function f(a = b, b)`) throws, a generator binds its parameters at the
+  call, and a sloppy function with plain parameters maps `arguments`.
+  `tests/vm_class_param_parity.rs` checks these against native Node. Still
+  unmatched: a VM function that is not a constructor prints as
+  `function f() { [native code] }` in the heritage message unless the chunk
+  keeps its source, a bound or proxied `super()` target and a function
+  renamed through `Object.defineProperty` print a different name than V8,
+  a native class with a default constructor is not skipped, and the skip
+  holds through a write that puts the same function back on
+  `Array.prototype[Symbol.iterator]`, which breaks V8's protector. Direct eval still declines to the literal-pool pass. Every `break`,
   `continue` and `return` that crosses finally blocks or open iterators, or
   leaves a finally body, now compiles; `tests/vm_abrupt_completion_parity.rs`
   checks 110 such programs against native Node, including `return()` call

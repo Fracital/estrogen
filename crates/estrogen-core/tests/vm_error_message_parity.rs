@@ -2,7 +2,9 @@
 //! non-function or non-constructor, reading a property of null or undefined,
 //! array and object destructuring of a bad value, `yield*` and spread of a
 //! value that is not iterable, the iterator protocol's method and result
-//! checks, class constructors, and private members. Each case runs as a native module and as the compiled VM
+//! checks, class constructors, and private members, plus the ReferenceError
+//! of a temporal dead zone read, which names the binding, and the class
+//! heritage and super constructor checks. Each case runs as a native module and as the compiled VM
 //! chunk in the same Node, and the error class and the exact message must
 //! agree. V8 words these messages after the source expression, so the cases
 //! cover each expression form the VM labels and the forms V8 reports by type.
@@ -677,6 +679,48 @@ const CASES: &[(&str, &str)] = &[
     ("in-primitive", "'a' in 1;"),
     ("instanceof-primitive", "1 instanceof 2;"),
     ("instanceof-no-prototype", "({}) instanceof Object.prototype.toString;"),
+    // Reads of a lexical binding before it initializes name the binding.
+    ("tdz-let-self", "let w = w;"),
+    ("tdz-function-read", "function r() { return w; } r(); let w = 1;"),
+    ("tdz-arrow-const", "const r = () => w; r(); const w = 1;"),
+    ("tdz-typeof", "typeof w; let w;"),
+    ("tdz-assign", "w = 2; let w;"),
+    ("tdz-update", "w++; let w = 1;"),
+    ("tdz-block", "{ w; let w; }"),
+    ("tdz-switch", "switch (1) { case 0: let w = 1; case 1: w; }"),
+    ("tdz-closure-in-init", "let w = (() => w)();"),
+    ("tdz-destructure-default", "let [a = b, b] = [];"),
+    ("tdz-for-head", "for (let i = i; ; ) {}"),
+    ("tdz-for-of-head", "for (const v of [v]) {}"),
+    ("tdz-loop-body", "for (const n of [1]) { n; w; let w; }"),
+    ("tdz-catch-body", "try { throw 1; } catch (e) { w; let w; }"),
+    ("tdz-class-declaration", "new C2(); class C2 {}"),
+    ("tdz-class-heritage", "class C2 extends C2 {}"),
+    ("tdz-class-computed-key", "class C2 { [C2] = 1; }"),
+    ("tdz-class-method-later", "class C2 { static m() { return w; } } C2.m(); let w;"),
+    ("tdz-callable-const", "r2(); const r2 = () => 1;"),
+    ("tdz-param-later", "function w2(a = b, b) {} w2();"),
+    ("tdz-param-self", "function w2(a = a) {} w2();"),
+    ("tdz-param-destructure", "function w2({ x } = z, z) {} w2();"),
+    ("tdz-param-arrow", "((a = b, b) => 0)();"),
+    ("tdz-param-method", "({ m(a = b, b) {} }).m();"),
+    // Classes that extend null, and heritage values V8 rejects.
+    ("extends-null-new", "class A2 extends null {} new A2();"),
+    ("extends-null-anonymous", "new (class extends null {})();"),
+    ("extends-null-super", "class A2 extends null { constructor() { super(); } } new A2();"),
+    ("extends-null-subclass", "class A2 extends null {} class B2 extends A2 {} new B2();"),
+    ("extends-number", "class B2 extends 1 {}"),
+    ("extends-string", "class B2 extends 'str' {}"),
+    ("extends-object", "class B2 extends o {}"),
+    ("extends-instance", "class B2 extends new K() {}"),
+    ("extends-undefined", "class B2 extends undefined {}"),
+    ("extends-symbol", "class B2 extends Symbol('s') {}"),
+    ("extends-bad-prototype", "function F2() {} F2.prototype = 1; class B2 extends F2 {}"),
+    ("super-target-object", "class B2 extends Object {} Object.setPrototypeOf(B2, {}); new B2();"),
+    ("super-target-null-anonymous", "const B2 = [class extends Object {}][0]; Object.setPrototypeOf(B2, null); new B2();"),
+    // Private brand checks name the class by its own binding only.
+    ("brand-own-name", "class Q2 { #m() {} static t(v) { v.#m(); } } Q2.t({});"),
+    ("brand-inferred-name", "const Q2 = class { #m() {} static t(v) { v.#m(); } }; Q2.t({});"),
 ];
 
 /// Cases whose V8 message spells the name of a function or class binding. A
@@ -722,6 +766,16 @@ const NAME_DEPENDENT: &[&str] = &[
     "spread-new-next-not-function",
     "class-call",
     "class-expression-call",
+    "tdz-class-declaration",
+    "tdz-class-heritage",
+    "tdz-class-computed-key",
+    "tdz-callable-const",
+    "extends-null-new",
+    "extends-null-super",
+    "extends-null-subclass",
+    "extends-instance",
+    "super-target-object",
+    "brand-own-name",
 ];
 
 /// Values the cases share. The class is read without `.constructor` or

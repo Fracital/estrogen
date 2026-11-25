@@ -195,6 +195,12 @@ pub fn compile_program(
         labels: Vec::new(),
         label_index: HashMap::new(),
         annex_b: std::collections::HashSet::new(),
+        derived_ctor: None,
+        hidden_callables: if names_observable(program) {
+            Default::default()
+        } else {
+            callable_binding_names(program)
+        },
     };
     let main_index = c.compile_main(program, known_module)?;
     Ok(VmProgram {
@@ -218,6 +224,22 @@ pub fn compile_program(
 #[derive(Default)]
 struct Scope {
     names: Vec<String>,
+    /// The lexical cells declared here, by slot, while the compiler tracks
+    /// whether a read can reach them before they initialize.
+    tdz: HashMap<usize, Tdz>,
+}
+
+/// A lexical cell's TDZ state at the point the compiler has reached. The
+/// code runs in compile order within one scope instance, except a `switch`
+/// case, which resets it, and a hoisted function, which compiles before any
+/// statement of its scope. A read with `init` unset can run before the
+/// declaration does, so the cell's name ships in its DECLARE_SLOT operand
+/// for V8's "Cannot access 'x' before initialization".
+struct Tdz {
+    /// The `fns` depth and code index of the DECLARE_SLOT operand.
+    at: (usize, usize),
+    init: bool,
+    named: bool,
 }
 
 /// Per-function emission state. A function has its own code array and its own
@@ -317,6 +339,14 @@ enum JumpKind {
 }
 
 struct Compiler {
+    /// While names are dropped, the names of the chunk's class and
+    /// function-valued `let`/`const` bindings, which a TDZ message must not
+    /// spell.
+    hidden_callables: std::collections::HashSet<String>,
+    /// The `fns` depth of the derived class constructor being compiled, so a
+    /// `super(...)` directly in it, and not in an arrow inside it, compiles
+    /// V8's search for a non-default constructor.
+    derived_ctor: Option<usize>,
     layout: Layout,
     consts: ConstPool,
     /// Completed function definitions. `main_index` names the entry.
@@ -731,25 +761,102 @@ impl Compiler {
                 self.strict = true;
             }
         }
-        let num_params = self.compile_params(params)?;
-        // A non-arrow function that references `arguments` binds a local
-        // arguments object from the call args. Arrows inherit it through the
+        let scan = ParamScan::of(params);
+        // A non-arrow function that references `arguments`, in its body or its
+        // parameters, binds an arguments object from the call args before its
+        // parameters, so a default can read it. Arrows inherit it through the
         // scope chain, so they never bind their own.
+        let mut arguments_slot = None;
         if !is_arrow {
             if let FnBody::Block(fb) = &body {
-                if references_arguments(&fb.statements) && !params_bind_arguments(params) {
+                if (scan.arguments || references_arguments(&fb.statements))
+                    && !params_bind_arguments(params)
+                {
                     if body_binds_arguments(&fb.statements) {
                         return Err(Unsupported("arguments shadowed by a local binding"));
                     }
                     let slot = self.add_local("arguments");
                     self.emit1("DECLARE_SLOT", (slot as i64) << 2);
-                    self.emit0("LOAD_ARGUMENTS");
-                    self.emit1("INIT_SLOT", pack_addr(0, slot));
+                    arguments_slot = Some(slot);
                 }
             }
         }
+        // Only a sloppy function with simple parameters maps `arguments[i]` to
+        // its parameters; every other arguments object is unmapped.
+        let mapped = arguments_slot.is_some() && !self.strict && scan.simple;
+        if let Some(slot) = arguments_slot.filter(|_| !mapped) {
+            self.emit0("LOAD_ARGUMENTS");
+            self.emit1("INIT_SLOT", pack_addr(0, slot));
+        }
+        let num_params = self.compile_params(params, &scan)?;
+        if let Some(slot) = arguments_slot.filter(|_| mapped) {
+            let mut names: Vec<&str> = params
+                .items
+                .iter()
+                .filter_map(|p| {
+                    binding_identifier(&p.pattern)
+                        .ok()
+                        .map(|id| id.name.as_str())
+                })
+                .collect();
+            let count = names.len();
+            names.sort_unstable();
+            names.dedup();
+            if count > MAPPED_PARAMS || names.len() != count {
+                return Err(Unsupported("mapped arguments with this parameter list"));
+            }
+            if let FnBody::Block(fb) = &body {
+                if fb.statements.iter().any(|s| {
+                    matches!(s, Statement::FunctionDeclaration(f)
+                        if f.id.as_ref().is_some_and(|id| names.contains(&id.name.as_str())))
+                }) {
+                    return Err(Unsupported("function declaration over a mapped parameter"));
+                }
+            }
+            self.emit1("MAP_ARGUMENTS", (((slot + 1) << 8) | count) as i64);
+            self.emit1("INIT_SLOT", pack_addr(0, slot));
+        }
+        // With parameter expressions the body's `var`s live in their own
+        // scope (FunctionDeclarationInstantiation step 28), which only shows
+        // when a body `var` or function shares a parameter's name: the body's
+        // binding starts from the parameter's value, and a closure in a
+        // default keeps reading the parameter.
+        let mut var_scope = false;
         if let FnBody::Block(fb) = &body {
+            if scan.expressions {
+                let mut body_names = Vec::new();
+                collect_function_vars(&fb.statements, &mut body_names)?;
+                for s in fb.statements.iter() {
+                    if let Statement::FunctionDeclaration(f) = s {
+                        if let Some(id) = &f.id {
+                            body_names.push(id.name.to_string());
+                        }
+                    }
+                }
+                var_scope = body_names.iter().any(|n| scan.bound.contains(n));
+            }
+            if var_scope {
+                self.open_scope();
+                let base = self.scopes.len() - 1;
+                self.fns.last_mut().expect("frame").base_scope_index = base;
+            }
             self.predeclare_vars(&fb.statements)?;
+            if var_scope {
+                let vars = self.fns.last().expect("frame").var_slots.clone();
+                for (name, slot) in vars {
+                    if !scan.bound.contains(&name) {
+                        continue;
+                    }
+                    if let Some(param) = self.scopes[self.scopes.len() - 2]
+                        .names
+                        .iter()
+                        .position(|n| *n == name)
+                    {
+                        self.emit1("LOAD_SLOT", pack_addr(1, param));
+                        self.emit1("INIT_SLOT", pack_addr(0, slot));
+                    }
+                }
+            }
             if !self.strict {
                 self.predeclare_annex_b(params, &fb.statements, is_arrow)?;
             }
@@ -758,6 +865,13 @@ impl Compiler {
             FnBody::Block(fb) => fb.span.start,
             FnBody::Expr(e) => e.span().start,
         };
+        // A generator binds its parameters when it is called and runs its
+        // body from the first next(), so a default or pattern throws at the
+        // call. The driver runs the frame to this yield as it creates the
+        // generator object, and the first resume pushes nothing.
+        if is_generator {
+            self.emit0("YIELD");
+        }
         match body {
             FnBody::Block(fb) => {
                 self.compile_scope_body(&fb.statements, false)?;
@@ -767,6 +881,9 @@ impl Compiler {
                 self.compile_expr(e)?;
                 self.emit0("RETURN");
             }
+        }
+        if var_scope {
+            self.scopes.pop();
         }
         self.scopes.pop();
         let st = self.fns.pop().expect("function frame");
@@ -789,13 +906,25 @@ impl Compiler {
     /// Bind the formal parameters into the fresh function scope and return the
     /// function's `length` (the count of leading plain parameters, stopping at
     /// the first default or rest, matching native `Function.prototype.length`).
-    fn compile_params(&mut self, params: &FormalParameters<'_>) -> R<usize> {
+    /// From the first parameter with an expression on, every parameter name an
+    /// expression reads is declared first and stays in its TDZ until its own
+    /// parameter binds, so `function f(a = b, b)` throws as V8 does.
+    fn compile_params(&mut self, params: &FormalParameters<'_>, scan: &ParamScan) -> R<usize> {
         if params.items.len() > 0xff {
             return Err(Unsupported("too many parameters"));
         }
         let mut length = 0usize;
         let mut counting = true;
+        let mut early: HashMap<String, usize> = HashMap::new();
+        let rest_pattern = params.rest.as_ref().map(|r| &r.rest.argument);
         for (i, item) in params.items.iter().enumerate() {
+            if scan.first_expression == Some(i) {
+                let later = params.items[i..]
+                    .iter()
+                    .map(|p| &p.pattern)
+                    .chain(rest_pattern);
+                self.declare_early(later, scan, &mut early)?;
+            }
             match (&item.pattern, &item.initializer) {
                 // Plain identifier, no default: bind the slot straight from the
                 // argument. This counts toward Function.length.
@@ -803,15 +932,24 @@ impl Compiler {
                     if counting {
                         length += 1;
                     }
-                    let slot = self.add_local(id.name.as_str());
+                    let slot = match early.get(id.name.as_str()) {
+                        Some(&slot) => slot,
+                        None => self.add_local(id.name.as_str()),
+                    };
                     self.emit1("BIND_PARAM", ((slot as i64) << 8) | (i as i64));
                 }
                 // Identifier with a default: a default and everything after it
                 // stops the length count.
                 (BindingPattern::BindingIdentifier(id), Some(init)) => {
                     counting = false;
-                    let slot = self.add_local(id.name.as_str());
-                    self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+                    let slot = match early.get(id.name.as_str()) {
+                        Some(&slot) => slot,
+                        None => {
+                            let slot = self.add_local(id.name.as_str());
+                            self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+                            slot
+                        }
+                    };
                     self.emit1("LOAD_ARG", i as i64);
                     self.apply_default(init, Some(id.name.as_str()))?;
                     self.emit1("INIT_SLOT", pack_addr(0, slot));
@@ -824,7 +962,7 @@ impl Compiler {
                     } else if counting {
                         length += 1;
                     }
-                    self.declare_pattern_slots(pattern, 0)?;
+                    self.declare_param_pattern(pattern, &early)?;
                     self.emit1("LOAD_ARG", i as i64);
                     if let Some(init) = initializer {
                         self.apply_default(init, None)?;
@@ -835,24 +973,70 @@ impl Compiler {
             }
         }
         if let Some(rest) = &params.rest {
+            if scan.first_expression == Some(params.items.len()) {
+                self.declare_early(rest_pattern.into_iter(), scan, &mut early)?;
+            }
             // A rest parameter binds the arguments past the plain ones. The rest
             // target can itself be a pattern, so destructure the gathered array.
             let from = params.items.len() as i64;
             match &rest.rest.argument {
                 BindingPattern::BindingIdentifier(id) => {
-                    let slot = self.add_local(id.name.as_str());
-                    self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+                    let slot = match early.get(id.name.as_str()) {
+                        Some(&slot) => slot,
+                        None => {
+                            let slot = self.add_local(id.name.as_str());
+                            self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+                            slot
+                        }
+                    };
                     self.emit1("LOAD_ARGS_FROM", from);
                     self.emit1("INIT_SLOT", pack_addr(0, slot));
                 }
                 pattern => {
-                    self.declare_pattern_slots(pattern, 0)?;
+                    self.declare_param_pattern(pattern, &early)?;
                     self.emit1("LOAD_ARGS_FROM", from);
                     self.destructure_binding(pattern, BindMode::Lexical, &PatternSource::plain())?;
                 }
             }
         }
         Ok(length)
+    }
+
+    /// Declare, in their TDZ, the names of `patterns` that a parameter
+    /// expression reads, recording each slot in `early`.
+    fn declare_early<'p, 'a: 'p>(
+        &mut self,
+        patterns: impl Iterator<Item = &'p BindingPattern<'a>>,
+        scan: &ParamScan,
+        early: &mut HashMap<String, usize>,
+    ) -> R<()> {
+        for pattern in patterns {
+            let mut names = Vec::new();
+            collect_pattern_names(pattern, &mut names)?;
+            for name in names {
+                if scan.read.contains(&name) && !early.contains_key(&name) {
+                    let slot = self.add_local(&name);
+                    self.emit1("DECLARE_SLOT", ((slot as i64) << 2) | 1);
+                    early.insert(name, slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Declare the leaves of a parameter pattern that `declare_early` has not.
+    fn declare_param_pattern(
+        &mut self,
+        pattern: &BindingPattern<'_>,
+        early: &HashMap<String, usize>,
+    ) -> R<()> {
+        let mut names = Vec::new();
+        collect_pattern_names(pattern, &mut names)?;
+        for name in names.iter().filter(|n| !early.contains_key(*n)) {
+            let slot = self.add_local(name);
+            self.emit1("DECLARE_SLOT", (slot as i64) << 2);
+        }
+        Ok(())
     }
 
     /// Declare a slot for every leaf of a binding pattern, so the following
@@ -1168,6 +1352,18 @@ impl Compiler {
         // records an index into this list; the key expressions are evaluated at
         // class-definition time into one array that BUILD_CLASS_DYN reads.
         let mut computed_keys: Vec<&Expression<'_>> = Vec::new();
+        // The class binding initializes before any method, field initializer
+        // or static block can run, but after the heritage and computed keys,
+        // so only reads from those can find it in its TDZ.
+        let binding = bind.map(|addr| {
+            (
+                self.scopes.len() - 1 - (addr >> 16) as usize,
+                (addr & 0xffff) as usize,
+            )
+        });
+        if let Some(cell) = binding {
+            self.tdz_init(cell, true);
+        }
         for element in &class.body.body {
             match element {
                 ClassElement::MethodDefinition(method) => {
@@ -1183,6 +1379,8 @@ impl Compiler {
                         if constructor.is_some() || method.r#static {
                             return Err(Unsupported("class constructor kind"));
                         }
+                        let saved = self.derived_ctor;
+                        self.derived_ctor = has_super.then_some(self.fns.len() + 1);
                         constructor = Some(self.compile_function(
                             &method.value.params,
                             FnBody::Block(body),
@@ -1191,6 +1389,7 @@ impl Compiler {
                             false,
                             false,
                         )?);
+                        self.derived_ctor = saved;
                     } else {
                         // A plain method, a getter, or a setter. All compile to a
                         // function; `kind` tells BUILD_CLASS whether to install a
@@ -1320,6 +1519,12 @@ impl Compiler {
         // Drop the class name too when nothing in the chunk observes a callable
         // name, so the decoded descriptor carries no original identifier and
         // `constructor.name` reads as the empty string.
+        // V8 names a class in a private brand check by its own binding only,
+        // so a name inferred from the context reads as `anonymous` there.
+        let inferred_brand = class.id.is_none()
+            && !name.is_empty()
+            && self.keep_names
+            && methods.iter().any(|m| m.get("priv").is_some());
         let mut descriptor = json!({
             "name": if self.keep_names { name } else { "" },
             "bind": bind,
@@ -1332,12 +1537,20 @@ impl Compiler {
         if keyed && self.keep_names {
             descriptor["nk"] = json!(1);
         }
+        if inferred_brand {
+            descriptor["an"] = json!(1);
+        }
         let index = self.consts.add_class(descriptor);
         // Push the superclass value (null for a non-derived class) first, since a
         // class heritage evaluates before the body's computed keys, for
         // BUILD_CLASS to pop.
+        if let Some(cell) = binding {
+            self.tdz_init(cell, false);
+        }
         match class.heritage.as_ref() {
-            Some(heritage) => self.compile_expr(&heritage.expression)?,
+            Some(heritage) => {
+                self.compile_expr(&heritage.expression)?;
+            }
             None => self.emit0("PUSH_NULL"),
         }
         if computed_keys.is_empty() {
@@ -1353,6 +1566,9 @@ impl Compiler {
                 self.emit0("ARR_APPEND");
             }
             self.emit1("BUILD_CLASS_DYN", index as i64);
+        }
+        if let Some(cell) = binding {
+            self.tdz_init(cell, true);
         }
         Ok(())
     }
@@ -3064,6 +3280,16 @@ impl Compiler {
         let mut body_pos = vec![0usize; s.cases.len()];
         for (ci, case) in s.cases.iter().enumerate() {
             body_pos[ci] = self.code_len();
+            // Control can enter at any case, past the declarations before it.
+            for cell in self
+                .scopes
+                .last_mut()
+                .expect("switch scope")
+                .tdz
+                .values_mut()
+            {
+                cell.init = false;
+            }
             for stmt in &case.consequent {
                 if let Some(func) = labeled_function(stmt) {
                     if self.annex_b.contains(&func.span.start) {
@@ -3960,7 +4186,8 @@ impl Compiler {
                         // on the stack (an earlier call argument), corrupting a
                         // `f(x, (a ??= b))` call.
                         let to_end = self.emit_jump(short);
-                        self.compile_expr(&node.right)?;
+                        // `x ||= class {}` names the class `x`, as `=` does.
+                        self.compile_named_expr(&node.right, id.name.as_str())?;
                         self.emit_store_name(id.name.as_str());
                         self.patch_here(to_end);
                     }
@@ -4397,6 +4624,9 @@ impl Compiler {
         }
         match callee {
             // super(...args): construct the superclass and bind `this`.
+            Expression::Super(_) if self.final_spread_super(&call.arguments) => {
+                self.compile_final_spread_super(&call.arguments)?;
+            }
             Expression::Super(_) => {
                 let (argc, spread) = self.compile_args(&call.arguments)?;
                 if spread {
@@ -4733,6 +4963,47 @@ impl Compiler {
         }
         self.emit0("PUSH_UNDEF");
         self.emit0("SWAP");
+        Ok(())
+    }
+
+    /// Whether `super(args)` is in the derived constructor's own body and its
+    /// only spread is the last argument: V8 finds the target constructor
+    /// between that spread's evaluation and its iteration.
+    fn final_spread_super(&self, args: &[Argument<'_>]) -> bool {
+        self.derived_ctor == Some(self.fns.len())
+            && matches!(args.last(), Some(Argument::SpreadElement(_)))
+            && args
+                .iter()
+                .filter(|arg| matches!(arg, Argument::SpreadElement(_)))
+                .count()
+                == 1
+    }
+
+    /// `super(a, ...b)` in a derived constructor, in V8's order: the leading
+    /// arguments and `b` evaluate, SUPER_FIND looks up the target, and only
+    /// then does `b` spread. When the chain ends at a default base
+    /// constructor, SUPER_FIND builds the instance and jumps past the spread.
+    fn compile_final_spread_super(&mut self, args: &[Argument<'_>]) -> R<()> {
+        let (last, leading) = args.split_last().expect("a final spread");
+        let Argument::SpreadElement(element) = last else {
+            unreachable!("final_spread_super checked the last argument");
+        };
+        self.emit0("ARR_EMPTY");
+        for arg in leading {
+            let expression = arg.as_expression().ok_or(Unsupported("call argument"))?;
+            self.compile_expr(expression)?;
+            self.emit0("ARR_APPEND");
+        }
+        self.compile_expr(&element.argument)?;
+        let done = self.emit_jump("SUPER_FIND");
+        let label = call_site::render(&element.argument)
+            .and_then(|label| self.finish_label(&label))
+            .unwrap_or_default();
+        self.record_site(label, TAIL_SPREAD_CALL);
+        self.emit0("ARR_SPREAD");
+        self.note_site("super", TAIL_CALL);
+        self.emit0("SUPER_CALL_APPLY");
+        self.patch_here(done);
         Ok(())
     }
 
@@ -5820,10 +6091,86 @@ impl Compiler {
 
     fn emit1(&mut self, name: &str, operand: i64) {
         debug_assert_eq!(super::opcodes::arity(name), 1, "{name} takes no operand");
+        self.track_tdz(name, operand);
         let byte = self.layout.byte_of(name) as i64;
         let code = &mut self.fns.last_mut().expect("frame").code;
         code.push(byte);
         code.push(operand);
+    }
+
+    /// Follow the lexical cells' TDZ state through the slot opcodes: a
+    /// lexical DECLARE_SLOT starts one, an initializing write ends it, and a
+    /// read while it holds names the cell.
+    fn track_tdz(&mut self, name: &str, operand: i64) {
+        let Some(top) = self.scopes.len().checked_sub(1) else {
+            return;
+        };
+        let addressed = |operand: i64| {
+            let depth = (operand >> 16) as usize;
+            (top.checked_sub(depth), (operand & 0xffff) as usize)
+        };
+        match name {
+            "DECLARE_SLOT" if operand & 3 != 0 => {
+                let fn_depth = self.fns.len() - 1;
+                let at = (fn_depth, self.fns[fn_depth].code.len() + 1);
+                let tdz = Tdz {
+                    at,
+                    init: false,
+                    named: false,
+                };
+                self.scopes[top].tdz.insert((operand >> 2) as usize, tdz);
+            }
+            "DECLARE_SLOT" => {
+                self.scopes[top].tdz.remove(&((operand >> 2) as usize));
+            }
+            "BIND_PARAM" => {
+                self.scopes[top].tdz.remove(&((operand >> 8) as usize));
+            }
+            "DEF_FUNC_SLOT" => {
+                self.scopes[top].tdz.remove(&(operand as usize));
+            }
+            "INIT_SLOT" => {
+                if let (Some(scope), slot) = addressed(operand) {
+                    self.tdz_init((scope, slot), true);
+                }
+            }
+            "LOAD_SLOT" | "STORE_SLOT" | "TYPEOF_SLOT" => {
+                let (Some(scope), slot) = addressed(operand) else {
+                    return;
+                };
+                let Some(cell) = self.scopes[scope].tdz.get_mut(&slot) else {
+                    return;
+                };
+                if cell.init || cell.named {
+                    return;
+                }
+                cell.named = true;
+                let (fn_depth, pos) = cell.at;
+                let local = &self.scopes[scope].names[slot];
+                // A module root binding's slot holds its private spelling.
+                let source = self
+                    .module_names
+                    .iter()
+                    .find(|(_, private)| *private == local)
+                    .map_or(local.as_str(), |(name, _)| name.as_str())
+                    .to_string();
+                // A dropped callable name stays dropped: the read keeps the
+                // runtime's unnamed message.
+                if self.hidden_callables.contains(&source) {
+                    return;
+                }
+                let index = self.consts.add_str(&source) as i64;
+                self.fns[fn_depth].code[pos] += (index + 1) << 18;
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the lexical cell at `(scope, slot)` initialized or not.
+    fn tdz_init(&mut self, (scope, slot): (usize, usize), init: bool) {
+        if let Some(cell) = self.scopes[scope].tdz.get_mut(&slot) {
+            cell.init = init;
+        }
     }
 
     /// Emit a jump opcode with a placeholder target, and return the code index of
@@ -6413,6 +6760,40 @@ fn callable_references(program: &Program<'_>) -> std::collections::HashSet<u32> 
     scan.offsets.unwrap_or_default()
 }
 
+/// The names of every class binding and every declarator bound to a
+/// function, arrow or class expression.
+fn callable_binding_names(program: &Program<'_>) -> std::collections::HashSet<String> {
+    struct Scan {
+        names: std::collections::HashSet<String>,
+    }
+    impl<'a> Visit<'a> for Scan {
+        fn visit_class(&mut self, it: &oxc_ast::ast::Class<'a>) {
+            if let Some(id) = &it.id {
+                self.names.insert(id.name.to_string());
+            }
+            oxc_ast_visit::walk::walk_class(self, it);
+        }
+        fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'a>) {
+            if let (BindingPattern::BindingIdentifier(id), Some(init)) = (&it.id, &it.init) {
+                if matches!(
+                    strip_parens(init),
+                    Expression::FunctionExpression(_)
+                        | Expression::ArrowFunctionExpression(_)
+                        | Expression::ClassExpression(_)
+                ) {
+                    self.names.insert(id.name.to_string());
+                }
+            }
+            oxc_ast_visit::walk::walk_variable_declarator(self, it);
+        }
+    }
+    let mut scan = Scan {
+        names: Default::default(),
+    };
+    scan.visit_program(program);
+    scan.names
+}
+
 fn names_observable(program: &Program<'_>) -> bool {
     struct Scan {
         found: bool,
@@ -6440,6 +6821,93 @@ fn names_observable(program: &Program<'_>) -> bool {
     scan.found
 }
 
+/// The most parameters a mapped arguments object covers: the runtime's
+/// `mappedArguments` helper has this many.
+const MAPPED_PARAMS: usize = 8;
+
+/// What a function's parameter list holds, for FunctionDeclarationInstantiation.
+struct ParamScan {
+    /// Plain identifiers only, with no default and no rest.
+    simple: bool,
+    /// Some default or computed pattern key evaluates an expression.
+    expressions: bool,
+    /// The index of the first parameter with an expression, the rest
+    /// parameter counting as the last index.
+    first_expression: Option<usize>,
+    /// Every name an expression in the list reads, nested functions included.
+    read: std::collections::HashSet<String>,
+    /// Every name the list binds.
+    bound: std::collections::HashSet<String>,
+    /// An expression reads this function's `arguments`.
+    arguments: bool,
+}
+
+impl ParamScan {
+    fn of(params: &FormalParameters<'_>) -> Self {
+        struct Scan {
+            expression: bool,
+            functions: usize,
+            read: std::collections::HashSet<String>,
+            arguments: bool,
+        }
+        impl<'a> Visit<'a> for Scan {
+            fn visit_expression(&mut self, it: &Expression<'a>) {
+                self.expression = true;
+                oxc_ast_visit::walk::walk_expression(self, it);
+            }
+            fn visit_function(&mut self, it: &Function<'a>, flags: oxc_semantic::ScopeFlags) {
+                self.functions += 1;
+                oxc_ast_visit::walk::walk_function(self, it, flags);
+                self.functions -= 1;
+            }
+            fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+                if it.name == "arguments" && self.functions == 0 {
+                    self.arguments = true;
+                }
+                self.read.insert(it.name.to_string());
+            }
+        }
+        let mut scan = Scan {
+            expression: false,
+            functions: 0,
+            read: Default::default(),
+            arguments: false,
+        };
+        let mut first_expression = None;
+        let mut bound = Vec::new();
+        let patterns = params
+            .items
+            .iter()
+            .map(|p| (&p.pattern, p.initializer.as_deref()))
+            .chain(params.rest.as_ref().map(|r| (&r.rest.argument, None)));
+        for (i, (pattern, initializer)) in patterns.enumerate() {
+            let before = scan.expression;
+            scan.expression = false;
+            scan.visit_binding_pattern(pattern);
+            if let Some(init) = initializer {
+                scan.visit_expression(init);
+            }
+            if scan.expression && first_expression.is_none() {
+                first_expression = Some(i);
+            }
+            scan.expression |= before;
+            collect_pattern_names(pattern, &mut bound).ok();
+        }
+        let simple = params.rest.is_none()
+            && params.items.iter().all(|p| {
+                p.initializer.is_none() && matches!(p.pattern, BindingPattern::BindingIdentifier(_))
+            });
+        Self {
+            simple,
+            expressions: first_expression.is_some(),
+            first_expression,
+            read: scan.read,
+            bound: bound.into_iter().collect(),
+            arguments: scan.arguments,
+        }
+    }
+}
+
 /// Whether a function body references `arguments` as a free name. It matches an
 /// identifier reference only, so `obj.arguments` (a property) and `{ arguments:
 /// 1 }` (a key) do not count. Nested function bodies are not pruned, so a nested
@@ -6455,6 +6923,9 @@ fn references_arguments(stmts: &[Statement<'_>]) -> bool {
                 self.found = true;
             }
         }
+        // A nested function or method has its own `arguments`; an arrow reads
+        // this one.
+        fn visit_function(&mut self, _it: &Function<'a>, _flags: oxc_semantic::ScopeFlags) {}
     }
     let mut scan = Scan { found: false };
     for stmt in stmts {
