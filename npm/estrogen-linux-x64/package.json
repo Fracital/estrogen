@@ -1,6 +1,6 @@
 {
 	"name": "@sysce/estrogen-linux-x64",
-	"version": "0.5.8",
+	"version": "0.5.9",
 	"description": "The estrogen binary for linux-x64. estrogen raises the cost of reading a build; it is not secrecy, and a key ships in each file.",
 	"license": "ISC",
 	"author": "David Reed",

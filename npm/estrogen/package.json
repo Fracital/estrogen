@@ -1,6 +1,6 @@
 {
 	"name": "@sysce/estrogen",
-	"version": "0.5.8",
+	"version": "0.5.9",
 	"description": "Post-build web obfuscator in Rust. Rewrites a built directory in place: JavaScript into a per-build bytecode VM, strings into an encrypted pool, and HTML, SVG and wasm names to match.",
 	"license": "ISC",
 	"author": "David Reed",
@@ -209,11 +209,11 @@
 		"prepack": "npm run build && node scripts/readme.mjs"
 	},
 	"optionalDependencies": {
-		"@sysce/estrogen-darwin-arm64": "0.5.8",
-		"@sysce/estrogen-darwin-x64": "0.5.8",
-		"@sysce/estrogen-linux-arm64": "0.5.8",
-		"@sysce/estrogen-linux-x64": "0.5.8",
-		"@sysce/estrogen-win32-x64": "0.5.8"
+		"@sysce/estrogen-darwin-arm64": "0.5.9",
+		"@sysce/estrogen-darwin-x64": "0.5.9",
+		"@sysce/estrogen-linux-arm64": "0.5.9",
+		"@sysce/estrogen-linux-x64": "0.5.9",
+		"@sysce/estrogen-win32-x64": "0.5.9"
 	},
 	"peerDependencies": {
 		"@rsbuild/core": "*",

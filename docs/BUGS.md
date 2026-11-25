@@ -832,7 +832,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   activation, and fresh arrays for the stack and the scope slots that grew
   on first write. Function defs came in dozens of shapes (the program omits
   default fields), so every `def.x` read on the call path was megamorphic.
-- Fix (partial, for the release after 0.5.8):
+- Fix (partial): ships in 0.5.9.
   - `runFrame` runs a call from VM code to a synchronous VM closure in its
     own loop. CALL and CALL_METHOD switch to the callee's frame, linked to
     the caller's, and RETURN switches back. A throw unwinds through those
