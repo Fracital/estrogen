@@ -196,8 +196,10 @@ as finished without testing the actual framework integrations.
   `continue` and `return` that crosses finally blocks or open iterators, or
   leaves a finally body, now compiles; `tests/vm_abrupt_completion_parity.rs`
   checks 110 such programs against native Node, including `return()` call
-  order and finally order. The default
-  name/base64 behavior of WASM rewriting remains a separate audit item.
+  order and finally order. The default wasm name and base64 behavior was
+  audited against Fracital 7be9e2c in bug 56: `wasm_names` defaults to
+  `["wisp"]`, embedded base64 wasm gets the `.wasm` mapping, and epoxy-tls
+  2.1.19-1 and libcurl.js 0.7.4 map byte for byte as the reference maps them.
   A `data:` module import in the VM parity fixtures contained two raw ternary
   `?` characters. Node 20 treated the first as a URL query delimiter and
   truncated the source. The test now encodes them as `%3F` and passes under
