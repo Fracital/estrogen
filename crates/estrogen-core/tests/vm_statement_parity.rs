@@ -2,10 +2,11 @@
 //! whose head or update makes a closure, `using` and `await using`, BigInt
 //! `++`/`--`, sloppy block-level functions (Annex B.3.3), classic globals that
 //! share a name with what the wrapper reads, top-level await with top-level
-//! declarations in a chunk of unknown kind, and the object key, tagged
-//! template and `yield` forms. Each case logs its evaluation order, values and
-//! thrown error class and message, runs natively and as VM output in Node,
-//! and must compile: a decline fails the test.
+//! declarations in a chunk of unknown kind, the object key, tagged template
+//! and `yield` forms, updates whose value is discarded, and VM calls into
+//! functions that never read their argument list. Each case logs its
+//! evaluation order, values and thrown error class and message, runs natively
+//! and as VM output in Node, and must compile: a decline fails the test.
 use estrogen_core::{
     options::Options,
     vm::{try_compile_chunk_reporting, VmOutcome},
@@ -553,6 +554,78 @@ const BIGINT_UPDATE: &[Case] = &[
     ),
 ];
 
+/// Updates whose value is discarded (an expression statement, a for loop's
+/// update, a sequence element before the last) compile as prefix updates.
+/// They must read, convert and write exactly as the postfix form does.
+const DISCARDED_UPDATE: &[Case] = &[
+    (
+        "for-update-sequence",
+        Mode::Fn,
+        "let i=0,j=10;for(;i<3;i++,j--)log(i+':'+j);log(i+':'+j);for(let k=0;k<2;k++)log('k'+k)",
+    ),
+    (
+        "accessors-and-value-of",
+        Mode::Fn,
+        "const o={get x(){log('get');return{valueOf(){log('vo');return 2}}},set x(v){log('set:'+v)}};o.x++;o['x']--;let y={valueOf(){log('vy');return 5n}};y++;log(typeof y+':'+y);const a=[1];a[0]++;a.length--;log(a.length)",
+    ),
+    (
+        "sequence-value-kept",
+        Mode::Fn,
+        "let a=1,b=2;const r=(a++,b++);log(r+':'+a+':'+b);log((a--,b--,a++));log(a);let p=0;(p++);((p++,p++));log(p)",
+    ),
+    (
+        "errors",
+        Mode::Fn,
+        "const c=1;try{c++}catch(e){log(msg(e))}log(c);try{t++;let t=0}catch(e){log(msg(e))}let s=Symbol();try{s--}catch(e){log(msg(e))}try{undef++}catch(e){log(msg(e))}",
+    ),
+    (
+        "non-numbers",
+        Mode::Fn,
+        "let s='7';s++;log(typeof s+s);let u;u--;log(u);let n=null;n++;log(n);let d=-0;d--;d++;log(Object.is(d,0))",
+    ),
+    (
+        "module-top-level",
+        Mode::Module,
+        "let m=1n;m++;for(let i=0;i<2;i++)m--;log(m)",
+    ),
+];
+
+/// VM-to-VM calls into functions that never read their argument list take
+/// the arguments straight off the stack. Arity mismatches, receivers, `this`
+/// and errors must match native, as must functions that do read the list.
+const CALL_ARGS: &[Case] = &[
+    (
+        "arity-and-order",
+        Mode::Fn,
+        "function f(a,b){return a+':'+b}log(f());log(f(1));log(f(1,2,3));log(f(log('x1'),log('x2'),log('x3')));function z(){return 0}log(z(1,2))",
+    ),
+    (
+        "receivers-and-this",
+        Mode::Fn,
+        "const o={v:3,m(a){return this===o?'me:'+a:'no'},n(){const a=(x)=>this.v+x;return a(1,2)}};log(o.m(5,6));log(o.n());function g(){return typeof this}log(g());log(o['m'](1))",
+    ),
+    (
+        "errors",
+        Mode::Fn,
+        "const o={};try{o.nope(1)}catch(e){log(msg(e))}try{o.x.y(1)}catch(e){log(msg(e))}let u;try{u(1)}catch(e){log(msg(e))}function t(a){throw new Error('t'+a)}try{t(4)}catch(e){log(msg(e))}",
+    ),
+    (
+        "reads-arguments",
+        Mode::Fn,
+        "function h(a){return arguments.length+':'+a}log(h(1,2,3));function r(a,...b){return b.length+':'+a}log(r(1,2,3));function d(a,b=a+1){return b}log(d(1));function k({x},[y]){return x+y}log(k({x:1},[2]))",
+    ),
+    (
+        "recursion",
+        Mode::Fn,
+        "function fib(n){return n<2?n:fib(n-1)+fib(n-2)}log(fib(15));const o={c(n){return n?this.c(n-1)+1:0}};log(o.c(50))",
+    ),
+    (
+        "sloppy-this",
+        Mode::Classic,
+        "function t(){return this===globalThis}log(t());var o={m(x){return this===o&&x}};log(o.m(7));function s(a){return a+arguments.length}log(s(1,2))",
+    ),
+];
+
 /// Object literal method keys, tagged templates and `yield` forms. These are
 /// listed as declines in older docs; each must compile and match.
 const KEYS_TEMPLATES_YIELD: &[Case] = &[
@@ -886,6 +959,16 @@ fn await_using_declarations_dispose_like_native() {
 #[test]
 fn bigint_update_expressions() {
     check("bigint", BIGINT_UPDATE);
+}
+
+#[test]
+fn discarded_updates_match_postfix() {
+    check("discarded", DISCARDED_UPDATE);
+}
+
+#[test]
+fn calls_without_an_argument_list() {
+    check("callargs", CALL_ARGS);
 }
 
 #[test]

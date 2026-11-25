@@ -543,6 +543,38 @@
 	// entered since that handler was pushed. Their pending completions are
 	// above its recorded height; drop them. A jump that already dropped them
 	// leaves the stack lower, which this keeps.
+	// A frame starts with this one shared, always empty array as its handler
+	// and completion stacks, and gets its own on the first push: most calls
+	// run no try, finally or for-of, and allocating both arrays on every call
+	// cost more than the handful of checks here. Only a push may change an
+	// array, so every push goes through these two.
+	const NO_RECORDS = [];
+	// The argument list of a frame whose code never reads one (def `q`).
+	const NO_ARGS = [];
+	// A frame's class context: `home` is the object a method's super looks up
+	// through, `newTarget` the active new.target, `privs` the class private
+	// environment (`#name` -> { map }), carried lexically so `this.#x`
+	// resolves in methods and their closures, and `derived` the record a
+	// derived constructor shares with the arrows in it: `t` is the `this`
+	// binding, THIS_TDZ until super() runs, `F` the class whose [[Prototype]]
+	// super() constructs, `i` its instance field initializer, `n` its name and
+	// `f` the constructor's own frame. Frames outside classes share NO_CLS.
+	// SpiderMonkey keeps at most 16 properties inline in an object and puts
+	// the rest in a separate allocation; with these four on the frame, its 17
+	// properties made every VM call in Firefox allocate twice.
+	const NO_CLS = Object.freeze({
+		home: undefined,
+		newTarget: undefined,
+		privs: undefined,
+		derived: undefined,
+	});
+	const ownHandlers = (frame) =>
+		frame.handlers === NO_RECORDS ? (frame.handlers = []) : frame.handlers;
+	const ownCompletions = (frame) =>
+		frame.completions === NO_RECORDS
+			? (frame.completions = [])
+			: frame.completions;
+
 	function dropCompletions(frame, handler) {
 		if (frame.completions.length > handler.completionLength)
 			frame.completions.length = handler.completionLength;
@@ -563,7 +595,7 @@
 			if (h.type === HANDLER_FINALLY) {
 				frame.stack.length = h.stackLength;
 				frame.scope = h.scope;
-				frame.completions.push({ kind: DONE_JUMP, t: target, s: stop });
+				ownCompletions(frame).push({ kind: DONE_JUMP, t: target, s: stop });
 				frame.pc = h.pc;
 				return null;
 			}
@@ -682,8 +714,67 @@
 	}
 
 	// Slot-based locals: every lexical binding resolves to a (depth, index) pair
-	// at compile time. A scope is { parent, slots: [] }; a slot holds a cell
-	// { v, kind, init }. kind: 0=var, 1=let, 2=const, 3=using.
+	// at compile time. A scope is { parent, slots, kinds, extra }, and a slot
+	// holds its binding's value. Two sentinels mark the rest: HOLE is a binding
+	// in its TDZ, MAPPED a sloppy parameter that an arguments object mirrors.
+	// `kinds` exists once a const or using binding is declared in the scope
+	// and holds each slot's kind (0=var, 1=let, 2=const, 3=using). `extra`
+	// holds, per slot, the TDZ name a read reports or the [read, write] pair of
+	// a mapped parameter. Holding values, not { v, kind, init } cells, keeps a
+	// call from allocating a cell for every parameter and local, and a read
+	// from following one more pointer. runFrame tests a slot value's typeof
+	// before comparing it with a sentinel: a bare === against a value of any
+	// type compiled to a call to V8's generic StrictEqual builtin on every
+	// slot load, and behind the typeof test it is a pointer compare.
+	const HOLE = {};
+	const MAPPED = {};
+	const newScope = (parent) => ({
+		parent,
+		slots: [],
+		kinds: undefined,
+		extra: undefined,
+	});
+	// The slow paths of a slot read and write: a TDZ binding throws, a mapped
+	// parameter goes through its arguments object, and a const or using
+	// binding refuses a write once initialized.
+	// Pruned with LOAD_SLOT TYPEOF_SLOT
+	const slotRead = (sc, i) => {
+		const v = sc.slots[i];
+		if (v === HOLE) throw tdzError(sc, i);
+		return v === MAPPED ? sc.extra[i][0]() : v;
+	};
+	// Pruned with STORE_SLOT
+	const slotWrite = (sc, i, v) => {
+		const old = sc.slots[i];
+		const kind = sc.kinds === undefined ? 0 : sc.kinds[i] | 0;
+		if (kind > 1 && old !== HOLE)
+			throw new TypeError(
+				kind > 2
+					? 'Assignment to using variable.'
+					: 'Assignment to constant variable.',
+			);
+		if (old === HOLE) throw tdzError(sc, i);
+		if (old === MAPPED) sc.extra[i][1](v);
+		else sc.slots[i] = v;
+	};
+	// A var starts as undefined; a let, const or using binding starts in its
+	// TDZ, with its kind and its TDZ name recorded when it has them.
+	// Pruned with DECLARE_SLOT
+	const declareSlot = (sc, arg, consts) => {
+		const i = (arg >>> 2) & 0xffff;
+		const kind = arg & 3;
+		if (kind > 1 || sc.kinds !== undefined) (sc.kinds ??= [])[i] = kind;
+		const name =
+			arg >= 262144 ? consts[Math.floor(arg / 262144) - 1] : undefined;
+		if (name !== undefined || sc.extra !== undefined)
+			(sc.extra ??= [])[i] = name;
+		sc.slots[i] = kind === 0 ? name : HOLE;
+	};
+	// Pruned with INIT_SLOT BUILD_CLASS BUILD_CLASS_DYN
+	const slotInit = (sc, i, v) => {
+		if (sc.slots[i] === MAPPED) sc.extra[i][1](v);
+		else sc.slots[i] = v;
+	};
 	// Pruned with INIT_SLOT LOAD_SLOT STORE_SLOT TYPEOF_SLOT BUILD_CLASS BUILD_CLASS_DYN
 	function scopeAt(scope, depth) {
 		while (depth > 0) {
@@ -693,16 +784,18 @@
 		return scope;
 	}
 	const TDZ_READ = 'Cannot access a lexical binding before initialization';
-	// A cell in its TDZ holds its name in `v` when the compiler found a read
-	// that can reach it there (see DECLARE_SLOT), so the error names it as V8
-	// does. A cell without one never throws this, or hides a dropped name.
+	// A TDZ slot has its name in `extra` when the compiler found a read that
+	// can reach it there (see DECLARE_SLOT), so the error names it as V8 does.
+	// A slot without one never throws this, or hides a dropped name.
 	// Pruned with LOAD_SLOT STORE_SLOT TYPEOF_SLOT
-	const tdzError = (b) =>
-		new ReferenceError(
-			b.v === undefined
+	const tdzError = (sc, i) => {
+		const name = sc.extra === undefined ? undefined : sc.extra[i];
+		return new ReferenceError(
+			typeof name !== 'string'
 				? TDZ_READ
-				: "Cannot access '" + b.v + "' before initialization",
+				: "Cannot access '" + name + "' before initialization",
 		);
+	};
 	// Pruned with PUSH_THIS SUPER_BASE SUPER_GET BUILD_CLASS BUILD_CLASS_DYN
 	const SUPER_FIRST =
 		"Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
@@ -714,7 +807,7 @@
 	// for the constructor and for every arrow made before it.
 	// Pruned with PUSH_THIS SUPER_BASE SUPER_GET
 	const thisOf = (frame) => {
-		const d = frame.derived;
+		const d = frame.cls.derived;
 		if (!d || d.t === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
 		return (frame.thisVal = d.t);
 	};
@@ -732,7 +825,7 @@
 
 	// V8's TypeError text for a failed call, construct or iteration. The
 	// compiler records, per opcode site, a label (the source expression as V8
-	// prints it) and an index into ERROR_TAILS; frame.errorSites(pc) returns
+	// prints it) and an index into ERROR_TAILS; frame.def.e(pc) returns
 	// them. A site without a record gets V8's fallback: the value's type, and
 	// the value itself for null, booleans, numbers and strings.
 	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY NEW NEW_APPLY ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
@@ -764,7 +857,7 @@
 	// iterates in CallWithSpread with its own messages.
 	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY NEW NEW_APPLY ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const siteError = (frame, consts, back, v, tail) => {
-		const site = frame.errorSites?.(frame.pc - back);
+		const site = frame.def.e?.(frame.pc - back);
 		let label = callSite(v);
 		if (site !== undefined) {
 			label = site[0] || label;
@@ -1257,50 +1350,33 @@
 	};
 
 	HANDLERS[OP_LOAD_SLOT] = (frame, arg) => {
-		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (!b.init) throw tdzError(b);
-		frame.stack.push(b.v);
+		const sc = scopeAt(frame.scope, arg >>> 16);
+		const v = sc.slots[arg & 0xffff];
+		frame.stack.push(
+			v === HOLE || v === MAPPED ? slotRead(sc, arg & 0xffff) : v,
+		);
 	};
 	HANDLERS[OP_STORE_SLOT] = (frame, arg) => {
 		const v = frame.stack.pop();
-		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (b.kind > 1 && b.init)
-			throw new TypeError(
-				b.kind > 2
-					? 'Assignment to using variable.'
-					: 'Assignment to constant variable.',
-			);
-		if (!b.init) throw tdzError(b);
-		b.v = v;
+		slotWrite(scopeAt(frame.scope, arg >>> 16), arg & 0xffff, v);
 		frame.stack.push(v);
 	};
 	HANDLERS[OP_INIT_SLOT] = (frame, arg) => {
-		const v = frame.stack.pop();
-		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		b.v = v;
-		b.init = true;
+		slotInit(scopeAt(frame.scope, arg >>> 16), arg & 0xffff, frame.stack.pop());
 	};
 	HANDLERS[OP_TYPEOF_SLOT] = (frame, arg) => {
-		const b = scopeAt(frame.scope, arg >>> 16).slots[arg & 0xffff];
-		if (!b.init) throw tdzError(b);
-		frame.stack.push(typeof b.v);
+		frame.stack.push(
+			typeof slotRead(scopeAt(frame.scope, arg >>> 16), arg & 0xffff),
+		);
 	};
 	// arg packs slot<<2 | kind, plus the TDZ name's const index + 1 times
-	// 2**18 for a cell a read can find uninitialized.
+	// 2**18 for a slot a read can find uninitialized.
 	HANDLERS[OP_DECLARE_SLOT] = (frame, arg, consts) => {
-		frame.scope.slots[(arg >>> 2) & 0xffff] = {
-			v: consts[Math.floor(arg / 262144) - 1],
-			kind: arg & 3,
-			init: (arg & 3) === 0,
-		};
+		declareSlot(frame.scope, arg, consts);
 	};
 	// arg packs slot<<8 | argIndex: bind a plain parameter to its slot.
 	HANDLERS[OP_BIND_PARAM] = (frame, arg) => {
-		frame.scope.slots[arg >>> 8] = {
-			v: frame.args[arg & 0xff],
-			kind: 0,
-			init: true,
-		};
+		frame.scope.slots[arg >>> 8] = frame.args[arg & 0xff];
 	};
 	// Push one call argument by index (undefined past the end). Used by default
 	// parameters, which test the loaded value against undefined.
@@ -1351,31 +1427,23 @@
 			frame.args,
 		);
 		defineProperty(o, 'callee', { value: frame.callee });
-		const slots = frame.scope.slots;
+		const sc = frame.scope;
 		for (let i = Math.min(arg & 255, frame.args.length); i-- > 0;) {
-			const read = get[i];
-			const write = set[i];
-			slots[(arg >>> 8) + i] = {
-				get v() {
-					return read();
-				},
-				set v(x) {
-					write(x);
-				},
-				kind: 0,
-				init: true,
-			};
+			sc.slots[(arg >>> 8) + i] = MAPPED;
+			(sc.extra ??= [])[(arg >>> 8) + i] = [get[i], set[i]];
 		}
 		frame.stack.push(o);
 	};
 	// Store a freshly made closure into a hoisted function-declaration slot.
 	HANDLERS[OP_DEF_FUNC_SLOT] = (frame, arg) => {
-		frame.scope.slots[arg] = { v: frame.stack.pop(), kind: 0, init: true };
+		const sc = frame.scope;
+		if (sc.kinds !== undefined) sc.kinds[arg] = 0;
+		sc.slots[arg] = frame.stack.pop();
 	};
 
 	// Block scopes: a fresh child scope for a lexical block, popped on exit.
 	HANDLERS[OP_ENTER_SCOPE] = (frame) => {
-		frame.scope = { parent: frame.scope, slots: [] };
+		frame.scope = newScope(frame.scope);
 	};
 	HANDLERS[OP_EXIT_SCOPE] = (frame) => {
 		frame.scope = frame.scope.parent;
@@ -1770,14 +1838,14 @@
 		o[consts[arg]] = v;
 		s.push(v);
 	};
-	// Private members. `consts[arg]` is the `#name`; frame.privs carries the
+	// Private members. `consts[arg]` is the `#name`; frame.cls.privs carries the
 	// class private env (one WeakMap per field), so a read or write brand-checks
 	// the receiver and throws if its class did not declare the name.
 	HANDLERS[OP_GET_PRIVATE] = (frame, arg, consts) => {
 		const s = frame.stack;
 		const obj = s.pop();
 		const pn = consts[arg];
-		const e = frame.privs && frame.privs[pn];
+		const e = frame.cls.privs && frame.cls.privs[pn];
 		// `map.has` is the brand check: it is false for a primitive or an object
 		// whose class did not declare the name, and true for a branded instance
 		// or the class itself (a static member brands the class, a function).
@@ -1802,7 +1870,7 @@
 		const v = s.pop();
 		const obj = s.pop();
 		const pn = consts[arg];
-		const e = frame.privs && frame.privs[pn];
+		const e = frame.cls.privs && frame.cls.privs[pn];
 		if (!e || !e.map.has(obj))
 			throw new TypeError(
 				e?.brand
@@ -1826,7 +1894,7 @@
 		const s = frame.stack;
 		const obj = s.pop();
 		const pn = consts[arg];
-		const e = frame.privs && frame.privs[pn];
+		const e = frame.cls.privs && frame.cls.privs[pn];
 		if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function'))
 			throw new TypeError(
 				"Cannot use 'in' operator to search for '" + pn + "' in " + String(obj),
@@ -1893,7 +1961,7 @@
 	// so a throw that lands in it drops the pending completions of the finally
 	// bodies it left.
 	HANDLERS[OP_PUSH_HANDLER] = (frame, target) => {
-		frame.handlers.push({
+		ownHandlers(frame).push({
 			type: HANDLER_CATCH,
 			pc: target,
 			scope: frame.scope,
@@ -1909,7 +1977,7 @@
 	// throw unwind) close it in handler-stack order on an abrupt completion.
 	// Normal per-iteration completion drops it with POP_HANDLER.
 	HANDLERS[OP_PUSH_ITERATOR] = (frame) => {
-		frame.handlers.push({
+		ownHandlers(frame).push({
 			type: HANDLER_ITERATOR,
 			iterator: frame.stack.pop(),
 		});
@@ -1918,7 +1986,7 @@
 	// run, so an abrupt completion (throw, return) that crosses it routes a
 	// completion record through the finally block before leaving.
 	HANDLERS[OP_PUSH_FINALLY] = (frame, target) => {
-		frame.handlers.push({
+		ownHandlers(frame).push({
 			type: HANDLER_FINALLY,
 			pc: target,
 			scope: frame.scope,
@@ -1929,7 +1997,7 @@
 	// Normal completion of a try: the finally runs and then falls through to the
 	// code after it.
 	HANDLERS[OP_PUSH_COMPLETION_NORMAL] = (frame) => {
-		frame.completions.push({ kind: DONE_NORMAL });
+		ownCompletions(frame).push({ kind: DONE_NORMAL });
 	};
 	// Run after a finally block. Replay the pending completion: a normal one
 	// jumps past the finally, a throw rethrows, a return re-returns (routing
@@ -2117,10 +2185,10 @@
 			createClosure(def, {
 				scope: frame.scope,
 				arrowThis: frame.thisVal,
-				privs: frame.privs,
-				home: frame.home,
-				newTarget: frame.newTarget,
-				derived: frame.derived,
+				privs: frame.cls.privs,
+				home: frame.cls.home,
+				newTarget: frame.cls.newTarget,
+				derived: frame.cls.derived,
 			}),
 		);
 	};
@@ -2141,9 +2209,10 @@
 			createClosure(functions[arg >>> 1], {
 				scope: frame.scope,
 				arrowThis: frame.thisVal,
-				privs: frame.privs,
+				privs: frame.cls.privs,
 				home: s[s.length - 1 - (arg & 1)],
-				newTarget: frame.newTarget,
+				newTarget: frame.cls.newTarget,
+				derived: undefined,
 			}),
 		);
 	};
@@ -2205,7 +2274,7 @@
 	};
 	// `new.target` in the active frame.
 	HANDLERS[OP_LOAD_NEW_TARGET] = (frame) => {
-		frame.stack.push(frame.newTarget);
+		frame.stack.push(frame.cls.newTarget);
 	};
 	// `super.prop`: read a property off the prototype of the method's home
 	// object, with `this` as the receiver so an inherited getter sees the
@@ -2219,7 +2288,7 @@
 	// silent in sloppy code.
 	HANDLERS[OP_SUPER_BASE] = (frame) => {
 		if (frame.thisVal === THIS_TDZ) thisOf(frame);
-		frame.stack.push(frame.home);
+		frame.stack.push(frame.cls.home);
 	};
 	HANDLERS[OP_SUPER_SET] = (frame, arg, consts) => {
 		const s = frame.stack;
@@ -2246,7 +2315,7 @@
 		if (frame.thisVal === THIS_TDZ) thisOf(frame);
 		const key = consts[arg];
 		frame.stack.push(
-			Reflect.get(superBase(frame.home, key, 1), key, frame.thisVal),
+			Reflect.get(superBase(frame.cls.home, key, 1), key, frame.thisVal),
 		);
 	};
 	// `super[k]`: SUPER_BASE checked `this` and pushed the home before the key
@@ -2325,7 +2394,7 @@
 	// after the construct returns, so a second super() still runs the parent.
 	// Pruned with SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const bindThis = (frame, o) => {
-		const d = frame.derived;
+		const d = frame.cls.derived;
 		if (d.t !== THIS_TDZ)
 			throw new ReferenceError('Super constructor may only be called once');
 		frame.thisVal = d.t = o;
@@ -2338,16 +2407,16 @@
 	// constructor's own super() skips default constructors, as in V8.
 	// Pruned with SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const superCall = (frame, functions, args, c) => {
-		const d = frame.derived;
+		const d = frame.cls.derived;
 		if (c === undefined) {
 			c = superOf(d.F, d.f === frame);
 			if (!isConstructor(c))
 				throw notSuperCtor(
 					c,
-					d.f === frame ? d.n : functions.find((x) => x.c === frame.code).n,
+					d.f === frame ? d.n : functions.find((x) => x.c === frame.def.c).n,
 				);
 		}
-		return bindThis(frame, Reflect.construct(c, args, frame.newTarget));
+		return bindThis(frame, Reflect.construct(c, args, frame.cls.newTarget));
 	};
 	HANDLERS[OP_SUPER_CALL] = (frame, arg, consts, functions) => {
 		const s = frame.stack;
@@ -2368,12 +2437,12 @@
 	// the spread and SUPER_CALL_APPLY; a target that is not a constructor
 	// throws before the spread. Otherwise SUPER_CALL_APPLY takes the target.
 	HANDLERS[OP_SUPER_FIND] = (frame, arg) => {
-		const d = frame.derived;
+		const d = frame.cls.derived;
 		const s = frame.stack;
 		const c = superOf(d.F, true);
 		if (skipDefaultCtors && DEFAULT_CTORS.get(c) === 2) {
 			s.length -= 2;
-			s.push(bindThis(frame, Reflect.construct(c, [], frame.newTarget)));
+			s.push(bindThis(frame, Reflect.construct(c, [], frame.cls.newTarget)));
 			frame.pc = arg;
 		} else if (!isConstructor(c)) throw notSuperCtor(c, d.n);
 		else frame.sc = c;
@@ -2462,10 +2531,10 @@
 		if (typeof next !== 'function') {
 			// V8 words an uncallable next as the spread's iteration error, or
 			// in a call's last argument as the callee not being a function.
-			const site = frame.errorSites?.(frame.pc - 1);
+			const site = frame.def.e?.(frame.pc - 1);
 			if (site?.[1] > 7)
 				throw new TypeError(
-					(frame.errorSites(frame.pc)?.[0] || callSite(next)) + ERROR_TAILS[0],
+					(frame.def.e(frame.pc)?.[0] || callSite(next)) + ERROR_TAILS[0],
 				);
 			throw siteError(frame, consts, 1, next, 0);
 		}
@@ -3096,12 +3165,6 @@
 			// index, made where the global object lookup missed.
 			free: [[], []],
 		};
-		const stepCap =
-			typeof opts.budget === 'number' &&
-			isFinite(opts.budget) &&
-			opts.budget > 0
-				? opts.budget
-				: 0;
 		const consts = program.k.map(decodeConst);
 		// The wrapper passes the accessor table as an array and reads exports by
 		// slot, so it never spells a name; `g` and `x` give each position's name
@@ -3174,11 +3237,41 @@
 			}
 			return out;
 		};
-		for (const d of functions) {
+		// A packed array of `n` undefineds, the slots a scope of more than
+		// eight starts as a copy of. An empty array grew its backing store on
+		// the first write, once per call.
+		const slotTemplate = (n) => {
+			const t = [];
+			for (let i = 0; i < (n | 0); i++) t.push(undefined);
+			return t;
+		};
+		for (let i = 0; i < functions.length; i++) {
+			const d = functions[i];
 			const code = unpack(d.c);
-			// An Int32Array reads faster than a number array in the dispatch
-			// loop. An operand past 2^31 keeps the array, which holds it exactly.
-			d.c = code.every((v) => v <= 0x7fffffff) ? Int32Array.from(code) : code;
+			// Every def gets the same keys in the same order. The program leaves
+			// default fields out, so the parsed defs came in dozens of shapes
+			// and each def.x read on the call path was a megamorphic lookup.
+			functions[i] = {
+				// An Int32Array reads faster than a number array in the dispatch
+				// loop. An operand past 2^31 keeps the array, which holds it
+				// exactly.
+				c: code.every((v) => v <= 0x7fffffff) ? Int32Array.from(code) : code,
+				e: d.e,
+				n: d.n,
+				a: d.a,
+				r: d.r,
+				g: d.g,
+				p: d.p,
+				s: d.s,
+				m: d.m,
+				t: d.t,
+				d: d.d,
+				k: d.k | 0,
+				q: d.q === 1,
+				z: d.k > 8 ? slotTemplate(d.k) : undefined,
+				// The call sites' callee cache, made on the first call.
+				y: undefined,
+			};
 		}
 		// The layout is a single number, the hashed seed. Rebuild the per-build
 		// byte assignment from it with the same mulberry32 and Fisher-Yates the
@@ -3186,7 +3279,6 @@
 		// holds each opcode's operand count by stable index (the OP_NAMES order
 		// the OP_* enum mirrors); a Rust test checks it against opcodes.rs.
 		const seedHash = program.l;
-		let steps = 0;
 
 		const tableSize = 256;
 		const arityByByte = new Array(tableSize).fill(0);
@@ -3286,7 +3378,16 @@
 		// A PUSH_CONST whose constant is not a regular expression needs no
 		// fresh copy, so it gets its own internal opcode after the pairs.
 		const PLAIN_CONST = tableSize + FUSED.length;
-		const infoByByte = new Uint16Array(PLAIN_CONST + 1);
+		// Pairs whose second instruction is a call or return, and NOT before
+		// JMP_IF_FALSE. Their cases come after the CALLS cases, and the first
+		// two run their LOAD_SLOT and fall into the case of the instruction
+		// after it. Their internal opcodes follow PLAIN_CONST.
+		const FUSED_TAIL = [
+			[OP_LOAD_SLOT, OP_CALL],
+			[OP_LOAD_SLOT, OP_RETURN],
+			[OP_NOT, OP_JMP_IF_FALSE],
+		];
+		const infoByByte = new Uint16Array(PLAIN_CONST + 1 + FUSED_TAIL.length);
 		for (let b = 0; b < tableSize; b++) infoByByte[b] = arityByByte[b];
 		for (let i = 0; i < INLINE.length; i++)
 			if (HANDLERS[INLINE[i]]) infoByByte[slots[INLINE[i]]] |= (i + 1) << 2;
@@ -3300,6 +3401,52 @@
 				((INLINE.length + 1 + i) << 2) | arityByByte[slots[first]];
 		}
 		infoByByte[PLAIN_CONST] = ((INLINE.length + FUSED.length + 1) << 2) | 1;
+		// The call and return opcodes run inline as well, numbered after the
+		// plain constant. A call through the handler table cost a dispatch, a
+		// ten-argument call and the frame.pc round trip on top of the call
+		// itself, and Emscripten glue makes about one VM call per ten
+		// instructions.
+		const CALLS = [OP_RETURN, OP_RETURN_UNDEF, OP_CALL, OP_CALL_METHOD];
+		for (let i = 0; i < CALLS.length; i++)
+			if (HANDLERS[CALLS[i]])
+				infoByByte[slots[CALLS[i]]] |=
+					(INLINE.length + FUSED.length + 2 + i) << 2;
+		for (let i = 0; i < FUSED_TAIL.length; i++) {
+			const [first, second] = FUSED_TAIL[i];
+			if (!HANDLERS[first] || !HANDLERS[second]) continue;
+			fuseByPair.set(
+				slots[first] * tableSize + slots[second],
+				PLAIN_CONST + 1 + i,
+			);
+			infoByByte[PLAIN_CONST + 1 + i] =
+				((INLINE.length + FUSED.length + 2 + CALLS.length + i) << 2) |
+				arityByByte[slots[first]];
+		}
+		// LOAD_GLOBAL runs inline after the FUSED_TAIL cases.
+		if (HANDLERS[OP_LOAD_GLOBAL])
+			infoByByte[slots[OP_LOAD_GLOBAL]] |=
+				(INLINE.length + FUSED.length + 2 + CALLS.length + FUSED_TAIL.length) <<
+				2;
+		// The LATE opcodes follow LOAD_GLOBAL. The case number has six bits, and
+		// INC takes the last one, 63.
+		const LATE = [
+			OP_GTE,
+			OP_LTE,
+			OP_JMP_IF_FALSY_KEEP,
+			OP_JMP_IF_TRUTHY_KEEP,
+			OP_PUSH_HANDLER,
+			OP_INC,
+		];
+		for (let i = 0; i < LATE.length; i++)
+			if (HANDLERS[LATE[i]])
+				infoByByte[slots[LATE[i]]] |=
+					(INLINE.length +
+						FUSED.length +
+						3 +
+						CALLS.length +
+						FUSED_TAIL.length +
+						i) <<
+					2;
 		const pushConst = slots[OP_PUSH_CONST];
 		const plainConst = (code, at) =>
 			code[at] !== pushConst || !(consts[code[at + 1]] instanceof NativeRegExp);
@@ -3361,7 +3508,9 @@
 				? opOfByte[b]
 				: b < PLAIN_CONST
 					? FUSED[b - tableSize][0]
-					: OP_PUSH_CONST;
+					: b > PLAIN_CONST
+						? FUSED_TAIL[b - PLAIN_CONST - 1][0]
+						: OP_PUSH_CONST;
 		});
 		functions.forEach((d, f) => {
 			const packed = d.e || '';
@@ -3403,6 +3552,57 @@
 
 		// The class fields are positional, not an options object, so a call
 		// allocates the frame and nothing else.
+		// A function scope's slots, already at full size. Up to eight come from
+		// an array literal, which V8 allocates inline; a larger scope copies
+		// its template, a builtin call.
+		function newSlots(def) {
+			switch (def.k) {
+				case 0:
+					return [];
+				case 1:
+					return [undefined];
+				case 2:
+					return [undefined, undefined];
+				case 3:
+					return [undefined, undefined, undefined];
+				case 4:
+					return [undefined, undefined, undefined, undefined];
+				case 5:
+					return [undefined, undefined, undefined, undefined, undefined];
+				case 6:
+					return [
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+					];
+				case 7:
+					return [
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+					];
+				case 8:
+					return [
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+						undefined,
+					];
+				default:
+					return def.z.slice();
+			}
+		}
 		function makeFrame(
 			def,
 			closureScope,
@@ -3414,33 +3614,44 @@
 			derived,
 			callee,
 		) {
+			const scope = {
+				parent: closureScope,
+				slots: newSlots(def),
+				kinds: undefined,
+				extra: undefined,
+			};
+			// def.d leading parameters bind here instead of through BIND_PARAM:
+			// parameter i is slot i, and the compiler emitted no code before
+			// them.
+			if (def.d && args !== NO_ARGS) {
+				const slots = scope.slots;
+				for (let i = 0; i < def.d; i++) slots[i] = args[i];
+			}
 			return {
-				code: def.c,
-				errorSites: def.e,
+				def,
 				pc: 0,
-				stack: [],
-				handlers: [],
-				completions: [],
-				scope: { parent: closureScope, slots: [] },
+				// A frame runSync drives works on the top of the shared stack;
+				// one that suspends keeps its own.
+				stack: def.a || def.g ? [] : sharedStack,
+				// A call runFrame takes inline links the callee's frame to its
+				// caller's, and records the shared stack height it entered at.
+				caller: null,
+				base: 0,
+				handlers: NO_RECORDS,
+				completions: NO_RECORDS,
+				scope,
 				thisVal,
 				args,
 				completion: undefined,
-				// Class support: `home` is the object a method's super looks up
-				// through, and `newTarget` is the active new.target.
-				home,
-				newTarget,
-				// A derived constructor and the arrows in it share one record:
-				// `t` is the `this` binding, THIS_TDZ until super() runs, `F`
-				// the class whose [[Prototype]] super() constructs, `i` its
-				// instance field initializer, `n` its name and `f` the
-				// constructor's own frame.
-				derived,
 				// The function a sloppy mapped arguments object names as callee.
 				callee,
-				// The class private environment (`#name` -> { map }), carried
-				// lexically so `this.#x` resolves inside methods and their nested
-				// closures.
-				privs,
+				cls:
+					home === undefined &&
+					newTarget === undefined &&
+					privs === undefined &&
+					derived === undefined
+						? NO_CLS
+						: { home, newTarget, privs, derived },
 			};
 		}
 
@@ -3513,6 +3724,13 @@
 				);
 			return fn;
 		}
+		// The closures createClosure made, each to its context. The table
+		// carries WeakMap's get and set as its own fixed properties, so a
+		// page that replaces WeakMap methods cannot reach it, and a lookup is
+		// a direct builtin call instead of a call through a bound function.
+		const vmEntries = new WeakMap();
+		defineProperty(vmEntries, 'get', { value: weakMapGet });
+		defineProperty(vmEntries, 'set', { value: weakMapSet });
 		function createClosure(def, ctx) {
 			'use strict';
 			const drive = driverOf(def);
@@ -3587,6 +3805,11 @@
 						configurable: true,
 					});
 				} catch (e) {}
+			// A call from VM code enters the frame through callValue without
+			// the wrapper: no Reflect.apply, no second argument array.
+			ctx.def = def;
+			ctx.drive = drive;
+			vmEntries.set(fn, ctx);
 			return setFunctionKind(fn, def);
 		}
 
@@ -3896,11 +4119,11 @@
 			)
 				DEFAULT_CTORS.set(Class, hasSuper ? 1 : 2);
 			if (desc.bind !== null) {
-				const slot = scopeAt(classScope, desc.bind >>> 16).slots[
-					desc.bind & 0xffff
-				];
-				slot.v = Class;
-				slot.init = true;
+				slotInit(
+					scopeAt(classScope, desc.bind >>> 16),
+					desc.bind & 0xffff,
+					Class,
+				);
 			}
 			// V8 names a class under a computed key after its methods are
 			// defined, replacing a static `name` method, and before its static
@@ -3933,11 +4156,79 @@
 			return Class;
 		};
 
+		// The closures createClosure made, each to its context, so a call from
+		// VM code to VM code builds the callee's frame here, as its wrapper
+		// would. The call opcodes hand over a fresh argument array that nothing
+		// else holds, which the frame keeps as its args. Every Emscripten
+		// import (a syscall shim, an invoke_* wrapper) calls helpers like
+		// this a few times per wasm call, so the wrapper's extra array and
+		// Reflect.apply were a large share of the per-call cost.
+		// The frame a VM closure's call runs in, as its wrapper builds it. An
+		// arrow keeps the defining frame's this, new.target and derived record.
+		function frameOf(ctx, fn, thisArg, args) {
+			const def = ctx.def;
+			return def.r
+				? makeFrame(
+						def,
+						ctx.scope,
+						ctx.arrowThis,
+						args,
+						ctx.home,
+						ctx.newTarget,
+						ctx.privs,
+						ctx.derived,
+					)
+				: makeFrame(
+						def,
+						ctx.scope,
+						def.s && thisArg == null ? globals : thisArg,
+						args,
+						ctx.home,
+						undefined,
+						ctx.privs,
+						undefined,
+						fn,
+					);
+		}
+		// frameOf for a def marked `q`, whose code never reads its argument
+		// list: the call's `argc` arguments come off the top of `stack` into
+		// the direct parameters' slots, and the frame keeps the shared empty
+		// list. The argument array was one of four allocations per VM call.
+		// Pruned with CALL CALL_METHOD
+		function frameFromStack(ctx, fn, thisArg, stack, argc) {
+			const v = frameOf(ctx, fn, thisArg, NO_ARGS);
+			const slots = v.scope.slots;
+			const direct = ctx.def.d | 0;
+			for (let i = argc - 1; i >= 0; i--) {
+				const x = stack.pop();
+				if (i < direct) slots[i] = x;
+			}
+			return v;
+		}
+		// The context of the function a CALL or CALL_METHOD at code index `at`
+		// calls, or false for a function createClosure did not make. Each
+		// site remembers its last callee: a call site almost always calls one
+		// function, and the compare is cheaper than the WeakMap's hash lookup.
+		// Pruned with CALL CALL_METHOD
+		function siteCtx(frame, at, fn) {
+			const def = frame.def;
+			const ic = def.y ?? (def.y = new Array(def.c.length));
+			if (ic[at] === fn) return ic[at + 1];
+			const ctx = vmEntries.get(fn);
+			ic[at] = fn;
+			return (ic[at + 1] = ctx === undefined ? false : ctx);
+		}
 		function callValue(fn, thisArg, args) {
 			if (typeof fn !== 'function')
 				throw new TypeError(String(fn) + ' is not a function');
-			return nativeReflectApply(fn, thisArg, args);
+			const ctx = vmEntries.get(fn);
+			if (ctx === undefined) return nativeReflectApply(fn, thisArg, args);
+			return ctx.drive(frameOf(ctx, fn, thisArg, args), fn);
 		}
+
+		// One return signal for every frame. Each driver reads its value
+		// before any other VM code runs, so a return no longer allocates.
+		const RETURNED = { type: SIG_RETURN, value: undefined };
 
 		// Perform a return, routing through any active finally handlers. Pops
 		// catch handlers it leaves; at the nearest finally it records the pending
@@ -3951,7 +4242,7 @@
 					frame.scope = handler.scope;
 					frame.stack.length = handler.stackLength;
 					dropCompletions(frame, handler);
-					frame.completions.push({ kind: DONE_RETURN, value });
+					ownCompletions(frame).push({ kind: DONE_RETURN, value });
 					frame.pc = handler.pc;
 					return null;
 				}
@@ -3962,7 +4253,8 @@
 					handler.iterator.close();
 				}
 			}
-			return { type: SIG_RETURN, value };
+			RETURNED.value = value;
+			return RETURNED;
 		}
 
 		// Route a thrown value into the frame's nearest handler. Pops one handler
@@ -3986,7 +4278,7 @@
 				frame.stack.length = handler.stackLength;
 				dropCompletions(frame, handler);
 				if (handler.type === HANDLER_FINALLY) {
-					frame.completions.push({ kind: DONE_THROW, value: error });
+					ownCompletions(frame).push({ kind: DONE_THROW, value: error });
 				} else {
 					frame.stack.push(error);
 				}
@@ -4012,377 +4304,648 @@
 		// after it and after an unwind. An inline case that throws leaves
 		// frame.pc behind, which is fine: unwindFrame sets it to the handler's
 		// target, and with no handler the frame never runs again.
-		function runFrame(frame) {
-			const code = frame.code;
-			const stack = frame.stack;
-			let pc = frame.pc;
-			// frame.scope stays authoritative; this is its copy, written with it
-			// by the inline scope cases and read back after a table handler or
-			// an unwind, either of which may move it.
-			let scope = frame.scope;
-			while (true) {
-				if (stepCap !== 0 && ++steps > stepCap) {
-					frame.pc = pc;
-					throw fatal('step budget exceeded');
-				}
-				const word = code[pc];
-				const arity = word & 3;
-				const arg = arity ? code[pc + 1] : 0;
-				pc += 1 + arity;
-				let sig;
-				try {
-					let a, b, v, sc, d;
-					switch ((word >> 2) & 63) {
-						// Pruned with LOAD_SLOT
-						case 1:
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw tdzError(b);
-							stack.push(b.v);
-							continue;
-						// Pruned with STORE_SLOT
-						case 2:
-							v = stack.pop();
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (b.kind > 1 && b.init)
-								throw new TypeError(
-									b.kind > 2
-										? 'Assignment to using variable.'
-										: 'Assignment to constant variable.',
+		function runFrame(entry) {
+			// A call from VM code to a synchronous VM closure of this runtime
+			// runs in this loop: CALL and CALL_METHOD switch to the callee's
+			// frame, and its return switches back, so a VM call costs no JS
+			// call, no runSync and no new runFrame. A throw unwinds through
+			// those frames before it leaves this one. `depth` counts them, and
+			// MAX_DEPTH stands in for the native stack limit, which they no
+			// longer reach.
+			//
+			// The outer loop runs once per frame switch, so the op loop keeps
+			// its code and stack in constants, as it did before calls ran
+			// inline.
+			let frame = entry;
+			let depth = 0;
+			frames: for (;;) {
+				const code = frame.def.c;
+				const stack = frame.stack;
+				let pc = frame.pc;
+				// frame.scope stays authoritative; this is its copy, written with it
+				// by the inline scope cases and read back after a table handler or
+				// an unwind, either of which may move it.
+				let scope = frame.scope;
+				while (true) {
+					const word = code[pc];
+					const arity = word & 3;
+					// A FUSED_TAIL case sets arg to its second instruction's
+					// operand before it falls into that instruction's case.
+					let arg = arity ? code[pc + 1] : 0;
+					pc += 1 + arity;
+					let sig;
+					try {
+						let a, b, v, sc, d;
+						switch ((word >> 2) & 63) {
+							// Pruned with LOAD_SLOT
+							case 1:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								stack.push(
+									typeof v === 'object' && (v === HOLE || v === MAPPED)
+										? slotRead(sc, arg & 0xffff)
+										: v,
 								);
-							if (!b.init) throw tdzError(b);
-							b.v = v;
-							stack.push(v);
-							continue;
-						// Pruned with INIT_SLOT
-						case 3:
-							v = stack.pop();
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							b.v = v;
-							b.init = true;
-							continue;
-						// Pruned with DECLARE_SLOT
-						case 4:
-							scope.slots[(arg >>> 2) & 0xffff] = {
-								v: consts[Math.floor(arg / 262144) - 1],
-								kind: arg & 3,
-								init: (arg & 3) === 0,
-							};
-							continue;
-						// Pruned with BIND_PARAM
-						case 5:
-							scope.slots[arg >>> 8] = {
-								v: frame.args[arg & 0xff],
-								kind: 0,
-								init: true,
-							};
-							continue;
-						// Pruned with PUSH_CONST
-						case 6:
-							v = consts[arg];
-							stack.push(
-								v instanceof NativeRegExp
-									? new NativeRegExp(v.source, v.flags)
-									: v,
-							);
-							continue;
-						// Pruned with PUSH_UNDEF
-						case 7:
-							stack.push(undefined);
-							continue;
-						// Pruned with PUSH_NULL
-						case 8:
-							stack.push(null);
-							continue;
-						// Pruned with PUSH_TRUE
-						case 9:
-							stack.push(true);
-							continue;
-						// Pruned with PUSH_FALSE
-						case 10:
-							stack.push(false);
-							continue;
-						// Pruned with PUSH_THIS
-						case 11:
-							stack.push(
-								frame.thisVal === THIS_TDZ ? thisOf(frame) : frame.thisVal,
-							);
-							continue;
-						// Pruned with POP
-						case 12:
-							stack.pop();
-							continue;
-						// Pruned with DUP
-						case 13:
-							stack.push(stack[stack.length - 1]);
-							continue;
-						// Pruned with GET_PROP
-						case 14:
-							a = stack.pop();
-							stack.push(a[consts[arg]]);
-							continue;
-						// Pruned with GET_PROP_DYN
-						case 15:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a[b]);
-							continue;
-						// Pruned with SET_PROP
-						case 16:
-							v = stack.pop();
-							a = stack.pop();
-							a[consts[arg]] = v;
-							stack.push(v);
-							continue;
-						// Pruned with SET_PROP_DYN
-						case 17:
-							v = stack.pop();
-							b = stack.pop();
-							a = stack.pop();
-							a[b] = v;
-							stack.push(v);
-							continue;
-						// Pruned with ADD
-						case 18:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a + b);
-							continue;
-						// Pruned with SUB
-						case 19:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a - b);
-							continue;
-						// Pruned with MUL
-						case 20:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a * b);
-							continue;
-						// Pruned with DIV
-						case 21:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a / b);
-							continue;
-						// Pruned with MOD
-						case 22:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a % b);
-							continue;
-						// Pruned with LT
-						case 23:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a < b);
-							continue;
-						// Pruned with GT
-						case 24:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a > b);
-							continue;
-						// Pruned with SEQ
-						case 25:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a === b);
-							continue;
-						// Pruned with SNEQ
-						case 26:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a !== b);
-							continue;
-						// Pruned with BAND
-						case 27:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a & b);
-							continue;
-						// Pruned with BOR
-						case 28:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a | b);
-							continue;
-						// Pruned with BXOR
-						case 29:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a ^ b);
-							continue;
-						// Pruned with SHL
-						case 30:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a << b);
-							continue;
-						// Pruned with SHR
-						case 31:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a >> b);
-							continue;
-						// Pruned with USHR
-						case 32:
-							b = stack.pop();
-							a = stack.pop();
-							stack.push(a >>> b);
-							continue;
-						// Pruned with NOT
-						case 33:
-							stack.push(!stack.pop());
-							continue;
-						// Pruned with JMP
-						case 34:
-							pc = arg;
-							continue;
-						// Pruned with JMP_IF_FALSE
-						case 35:
-							if (!stack.pop()) pc = arg;
-							continue;
-						// Pruned with JMP_IF_TRUE
-						case 36:
-							if (stack.pop()) pc = arg;
-							continue;
-						// Pruned with ENTER_SCOPE
-						case 37:
-							frame.scope = scope = { parent: scope, slots: [] };
-							continue;
-						// Pruned with EXIT_SCOPE
-						case 38:
-							frame.scope = scope = scope.parent;
-							continue;
-						// The FUSED pairs. pc already points at the second
-						// instruction; each case runs it and steps past it.
-						// Pruned with LOAD_SLOT+LOAD_SLOT
-						case 39:
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw tdzError(b);
-							stack.push(b.v);
-							a = code[pc + 1];
-							pc += 2;
-							sc = scope;
-							for (d = a >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[a & 0xffff];
-							if (!b.init) throw tdzError(b);
-							stack.push(b.v);
-							continue;
-						// Pruned with LOAD_SLOT+PUSH_CONST
-						case 40:
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw tdzError(b);
-							stack.push(b.v);
-							stack.push(consts[code[pc + 1]]);
-							pc += 2;
-							continue;
-						// Pruned with LOAD_SLOT+GET_PROP
-						case 41:
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (!b.init) throw tdzError(b);
-							a = code[pc + 1];
-							pc += 2;
-							stack.push(b.v[consts[a]]);
-							continue;
-						// Pruned with STORE_SLOT+POP
-						case 42:
-							v = stack.pop();
-							sc = scope;
-							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
-							b = sc.slots[arg & 0xffff];
-							if (b.kind > 1 && b.init)
-								throw new TypeError(
-									b.kind > 2
-										? 'Assignment to using variable.'
-										: 'Assignment to constant variable.',
+								continue;
+							// Pruned with STORE_SLOT
+							case 2:
+								v = stack.pop();
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								b = sc.slots;
+								a = b[arg & 0xffff];
+								if (
+									sc.kinds !== undefined ||
+									(typeof a === 'object' && (a === HOLE || a === MAPPED))
+								)
+									slotWrite(sc, arg & 0xffff, v);
+								else b[arg & 0xffff] = v;
+								stack.push(v);
+								continue;
+							// Pruned with INIT_SLOT
+							case 3:
+								v = stack.pop();
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								a = sc.slots[arg & 0xffff];
+								if (typeof a === 'object' && a === MAPPED)
+									slotInit(sc, arg & 0xffff, v);
+								else sc.slots[arg & 0xffff] = v;
+								continue;
+							// Pruned with DECLARE_SLOT
+							case 4:
+								declareSlot(scope, arg, consts);
+								continue;
+							// Pruned with BIND_PARAM
+							case 5:
+								scope.slots[arg >>> 8] = frame.args[arg & 0xff];
+								continue;
+							// Pruned with PUSH_CONST
+							case 6:
+								v = consts[arg];
+								stack.push(
+									v instanceof NativeRegExp
+										? new NativeRegExp(v.source, v.flags)
+										: v,
 								);
-							if (!b.init) throw tdzError(b);
-							b.v = v;
-							pc += 1;
-							continue;
-						// Pruned with DUP+GET_PROP
-						case 43:
-							a = stack[stack.length - 1];
-							b = code[pc + 1];
-							pc += 2;
-							stack.push(a[consts[b]]);
-							continue;
-						// Pruned with PUSH_CONST+ADD
-						case 44:
-							a = stack.pop();
-							pc += 1;
-							stack.push(a + consts[arg]);
-							continue;
-						// Pruned with LT+JMP_IF_FALSE
-						case 45:
-							b = stack.pop();
-							a = stack.pop();
-							pc = a < b ? pc + 2 : code[pc + 1];
-							continue;
-						// Pruned with SEQ+JMP_IF_FALSE
-						case 46:
-							b = stack.pop();
-							a = stack.pop();
-							pc = a === b ? pc + 2 : code[pc + 1];
-							continue;
-						// Pruned with GT+JMP_IF_FALSE
-						case 47:
-							b = stack.pop();
-							a = stack.pop();
-							pc = a > b ? pc + 2 : code[pc + 1];
-							continue;
-						// Pruned with SNEQ+JMP_IF_FALSE
-						case 48:
-							b = stack.pop();
-							a = stack.pop();
-							pc = a !== b ? pc + 2 : code[pc + 1];
-							continue;
-						// Pruned with PUSH_CONST
-						case 49:
-							stack.push(consts[arg]);
-							continue;
+								continue;
+							// Pruned with PUSH_UNDEF
+							case 7:
+								stack.push(undefined);
+								continue;
+							// Pruned with PUSH_NULL
+							case 8:
+								stack.push(null);
+								continue;
+							// Pruned with PUSH_TRUE
+							case 9:
+								stack.push(true);
+								continue;
+							// Pruned with PUSH_FALSE
+							case 10:
+								stack.push(false);
+								continue;
+							// Pruned with PUSH_THIS
+							case 11:
+								stack.push(
+									frame.thisVal === THIS_TDZ ? thisOf(frame) : frame.thisVal,
+								);
+								continue;
+							// Pruned with POP
+							case 12:
+								stack.pop();
+								continue;
+							// Pruned with DUP
+							case 13:
+								stack.push(stack[stack.length - 1]);
+								continue;
+							// Pruned with GET_PROP
+							case 14:
+								a = stack.pop();
+								stack.push(a[consts[arg]]);
+								continue;
+							// Pruned with GET_PROP_DYN
+							case 15:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a[b]);
+								continue;
+							// Pruned with SET_PROP
+							case 16:
+								v = stack.pop();
+								a = stack.pop();
+								a[consts[arg]] = v;
+								stack.push(v);
+								continue;
+							// Pruned with SET_PROP_DYN
+							case 17:
+								v = stack.pop();
+								b = stack.pop();
+								a = stack.pop();
+								a[b] = v;
+								stack.push(v);
+								continue;
+							// Pruned with ADD
+							case 18:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a + b);
+								continue;
+							// Pruned with SUB
+							case 19:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a - b);
+								continue;
+							// Pruned with MUL
+							case 20:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a * b);
+								continue;
+							// Pruned with DIV
+							case 21:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a / b);
+								continue;
+							// Pruned with MOD
+							case 22:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a % b);
+								continue;
+							// Pruned with LT
+							case 23:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a < b);
+								continue;
+							// Pruned with GT
+							case 24:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a > b);
+								continue;
+							// Pruned with SEQ
+							case 25:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a === b);
+								continue;
+							// Pruned with SNEQ
+							case 26:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a !== b);
+								continue;
+							// Pruned with BAND
+							case 27:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a & b);
+								continue;
+							// Pruned with BOR
+							case 28:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a | b);
+								continue;
+							// Pruned with BXOR
+							case 29:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a ^ b);
+								continue;
+							// Pruned with SHL
+							case 30:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a << b);
+								continue;
+							// Pruned with SHR
+							case 31:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a >> b);
+								continue;
+							// Pruned with USHR
+							case 32:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a >>> b);
+								continue;
+							// Pruned with NOT
+							case 33:
+								stack.push(!stack.pop());
+								continue;
+							// Pruned with JMP
+							case 34:
+								pc = arg;
+								continue;
+							// Pruned with JMP_IF_FALSE
+							case 35:
+								if (!stack.pop()) pc = arg;
+								continue;
+							// Pruned with JMP_IF_TRUE
+							case 36:
+								if (stack.pop()) pc = arg;
+								continue;
+							// Pruned with ENTER_SCOPE
+							case 37:
+								frame.scope = scope = newScope(scope);
+								continue;
+							// Pruned with EXIT_SCOPE
+							case 38:
+								frame.scope = scope = scope.parent;
+								continue;
+							// The FUSED pairs. pc already points at the second
+							// instruction; each case runs it and steps past it.
+							// Pruned with LOAD_SLOT+LOAD_SLOT
+							case 39:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, arg & 0xffff);
+								stack.push(v);
+								a = code[pc + 1];
+								pc += 2;
+								sc = scope;
+								for (d = a >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[a & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, a & 0xffff);
+								stack.push(v);
+								continue;
+							// Pruned with LOAD_SLOT+PUSH_CONST
+							case 40:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, arg & 0xffff);
+								stack.push(v);
+								stack.push(consts[code[pc + 1]]);
+								pc += 2;
+								continue;
+							// Pruned with LOAD_SLOT+GET_PROP
+							case 41:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, arg & 0xffff);
+								a = code[pc + 1];
+								pc += 2;
+								stack.push(v[consts[a]]);
+								continue;
+							// Pruned with STORE_SLOT+POP
+							case 42:
+								v = stack.pop();
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								b = sc.slots;
+								a = b[arg & 0xffff];
+								if (
+									sc.kinds !== undefined ||
+									(typeof a === 'object' && (a === HOLE || a === MAPPED))
+								)
+									slotWrite(sc, arg & 0xffff, v);
+								else b[arg & 0xffff] = v;
+								pc += 1;
+								continue;
+							// Pruned with DUP+GET_PROP
+							case 43:
+								a = stack[stack.length - 1];
+								b = code[pc + 1];
+								pc += 2;
+								stack.push(a[consts[b]]);
+								continue;
+							// Pruned with PUSH_CONST+ADD
+							case 44:
+								a = stack.pop();
+								pc += 1;
+								stack.push(a + consts[arg]);
+								continue;
+							// Pruned with LT+JMP_IF_FALSE
+							case 45:
+								b = stack.pop();
+								a = stack.pop();
+								pc = a < b ? pc + 2 : code[pc + 1];
+								continue;
+							// Pruned with SEQ+JMP_IF_FALSE
+							case 46:
+								b = stack.pop();
+								a = stack.pop();
+								pc = a === b ? pc + 2 : code[pc + 1];
+								continue;
+							// Pruned with GT+JMP_IF_FALSE
+							case 47:
+								b = stack.pop();
+								a = stack.pop();
+								pc = a > b ? pc + 2 : code[pc + 1];
+								continue;
+							// Pruned with SNEQ+JMP_IF_FALSE
+							case 48:
+								b = stack.pop();
+								a = stack.pop();
+								pc = a !== b ? pc + 2 : code[pc + 1];
+								continue;
+							// A copy of the LOAD_GLOBAL handler. A classic chunk's accessor
+							// table never changes, so each site keeps its pair in the call
+							// site cache and skips the name lookup. A global that reads as
+							// undefined is checked with `in` before it counts as defined.
+							// Pruned with LOAD_GLOBAL
+							case 57:
+								b = consts[arg];
+								if (b === '\0t') {
+									stack.push((value) => `${value}`);
+									continue;
+								}
+								// Pruned with CLASSIC
+								if (moduleCtx.env) {
+									sc = frame.def;
+									sc = sc.y ?? (sc.y = new Array(code.length));
+									a = sc[pc - 2] ?? (sc[pc - 2] = moduleCtx.env[b]);
+									stack.push(a[0]());
+									continue;
+								}
+								v = globals[b];
+								if (v === undefined && !(b in globals))
+									throw new ReferenceError(b + ' is not defined');
+								stack.push(v);
+								continue;
+							// The LATE cases: copies of the handlers that still ran through
+							// the table once a short-circuit or a try sat in a hot loop.
+							// Pruned with GTE
+							case 58:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a >= b);
+								continue;
+							// Pruned with LTE
+							case 59:
+								b = stack.pop();
+								a = stack.pop();
+								stack.push(a <= b);
+								continue;
+							// Pruned with JMP_IF_FALSY_KEEP
+							case 60:
+								if (!stack[stack.length - 1]) pc = arg;
+								else stack.pop();
+								continue;
+							// Pruned with JMP_IF_TRUTHY_KEEP
+							case 61:
+								if (stack[stack.length - 1]) pc = arg;
+								else stack.pop();
+								continue;
+							// Pruned with PUSH_HANDLER
+							case 62:
+								ownHandlers(frame).push({
+									type: HANDLER_CATCH,
+									pc: arg,
+									scope,
+									stackLength: stack.length,
+									completionLength: frame.completions.length,
+								});
+								continue;
+							// Pruned with INC
+							case 63:
+								v = stack.pop();
+								stack.push(++v);
+								continue;
+							// Pruned with NOT+JMP_IF_FALSE
+							case 56:
+								pc = stack.pop() ? code[pc + 1] : pc + 2;
+								continue;
+							// Pruned with PUSH_CONST
+							case 49:
+								stack.push(consts[arg]);
+								continue;
+							// The CALLS cases. A return with no handler left, or one doReturn
+							// completes after the finally blocks, goes back to the caller frame
+							// when this loop entered it, and out of runFrame otherwise.
+							// Pruned with LOAD_SLOT+RETURN
+							case 55:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, arg & 0xffff);
+								stack.push(v);
+								pc += 1;
+							// falls through
+							// Pruned with RETURN
+							case 50:
+								if (frame.handlers.length === 0) v = stack.pop();
+								else {
+									frame.pc = pc;
+									sig = doReturn(frame, stack.pop());
+									if (sig === null) {
+										pc = frame.pc;
+										scope = frame.scope;
+										continue;
+									}
+									v = sig.value;
+								}
+								if (frame === entry) {
+									RETURNED.value = v;
+									return RETURNED;
+								}
+								if (stack.length !== frame.base) stack.length = frame.base;
+								b = frame.caller;
+								frame.caller = null;
+								frame = b;
+								depth--;
+								frame.stack.push(v);
+								continue frames;
+							// Pruned with RETURN_UNDEF
+							case 51:
+								v = undefined;
+								if (frame.handlers.length !== 0) {
+									frame.pc = pc;
+									sig = doReturn(frame, undefined);
+									if (sig === null) {
+										pc = frame.pc;
+										scope = frame.scope;
+										continue;
+									}
+								}
+								if (frame === entry) {
+									RETURNED.value = v;
+									return RETURNED;
+								}
+								if (stack.length !== frame.base) stack.length = frame.base;
+								b = frame.caller;
+								frame.caller = null;
+								frame = b;
+								depth--;
+								frame.stack.push(v);
+								continue frames;
+							// A native callee with up to two arguments is called directly, with
+							// no argument array and no Reflect.apply; a plain call passes
+							// undefined as this, as Reflect.apply did.
+							// Pruned with LOAD_SLOT+CALL
+							case 54:
+								sc = scope;
+								for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
+								v = sc.slots[arg & 0xffff];
+								if (typeof v === 'object' && (v === HOLE || v === MAPPED))
+									v = slotRead(sc, arg & 0xffff);
+								stack.push(v);
+								arg = code[pc + 1];
+								pc += 2;
+							// falls through
+							// Pruned with CALL
+							case 52:
+								frame.pc = pc;
+								b = stack[stack.length - 1 - arg];
+								if (typeof b !== 'function') callee(frame, consts, 2, b);
+								sc = siteCtx(frame, pc - 2, b);
+								if (sc === false && arg < 3) {
+									if (arg === 0) {
+										stack.pop();
+										stack.push(b());
+									} else if (arg === 1) {
+										a = stack.pop();
+										stack.pop();
+										stack.push(b(a));
+									} else {
+										v = stack.pop();
+										a = stack.pop();
+										stack.pop();
+										stack.push(b(a, v));
+									}
+									continue;
+								}
+								if (sc !== false && sc.def.q) {
+									v = frameFromStack(sc, b, undefined, stack, arg);
+									stack.pop();
+								} else {
+									a = new Array(arg);
+									for (d = arg - 1; d >= 0; d--) a[d] = stack.pop();
+									stack.pop();
+									if (sc === false) {
+										stack.push(nativeReflectApply(b, undefined, a));
+										continue;
+									}
+									v = frameOf(sc, b, undefined, a);
+								}
+								if (sc.drive !== runSync) {
+									stack.push(sc.drive(v, b));
+									continue;
+								}
+								if (++depth > MAX_DEPTH)
+									throw new RangeError('Maximum call stack size exceeded');
+								v.caller = frame;
+								v.base = v.stack.length;
+								frame = v;
+								continue frames;
+							// Pruned with CALL_METHOD
+							case 53:
+								frame.pc = pc;
+								b = stack[stack.length - 1 - arg];
+								if (typeof b !== 'function') callee(frame, consts, 2, b);
+								sc = siteCtx(frame, pc - 2, b);
+								if (sc !== false && sc.def.q) {
+									v = frameFromStack(
+										sc,
+										b,
+										stack[stack.length - 2 - arg],
+										stack,
+										arg,
+									);
+									stack.pop();
+									stack.pop();
+								} else {
+									a = new Array(arg);
+									for (d = arg - 1; d >= 0; d--) a[d] = stack.pop();
+									stack.pop();
+									v = stack.pop();
+									if (sc === false) {
+										stack.push(nativeReflectApply(b, v, a));
+										continue;
+									}
+									v = frameOf(sc, b, v, a);
+								}
+								if (sc.drive !== runSync) {
+									stack.push(sc.drive(v, b));
+									continue;
+								}
+								if (++depth > MAX_DEPTH)
+									throw new RangeError('Maximum call stack size exceeded');
+								v.caller = frame;
+								v.base = v.stack.length;
+								frame = v;
+								continue frames;
+						}
+						frame.pc = pc;
+						sig = handlers[word >> 8](
+							frame,
+							arg,
+							consts,
+							functions,
+							globals,
+							createClosure,
+							callValue,
+							doReturn,
+							buildClass,
+							moduleCtx,
+						);
+						pc = frame.pc;
+						scope = frame.scope;
+					} catch (error) {
+						while (!unwindFrame(frame, error)) {
+							if (frame === entry) throw error;
+							if (frame.stack.length !== frame.base)
+								frame.stack.length = frame.base;
+							const caller = frame.caller;
+							frame.caller = null;
+							frame = caller;
+							depth--;
+						}
+						continue frames;
 					}
-					frame.pc = pc;
-					sig = handlers[word >> 8](
-						frame,
-						arg,
-						consts,
-						functions,
-						globals,
-						createClosure,
-						callValue,
-						doReturn,
-						buildClass,
-						moduleCtx,
-					);
-					pc = frame.pc;
-					scope = frame.scope;
-				} catch (error) {
-					if (!unwindFrame(frame, error)) throw error;
-					pc = frame.pc;
-					scope = frame.scope;
-					continue;
+					if (sig) {
+						if (frame === entry) return sig;
+						// A table handler (END_FINALLY) finished an inline callee's
+						// return. Only a return can end a synchronous frame.
+						const value = sig.value;
+						if (stack.length !== frame.base) stack.length = frame.base;
+						const caller = frame.caller;
+						frame.caller = null;
+						frame = caller;
+						depth--;
+						frame.stack.push(value);
+						continue frames;
+					}
 				}
-				if (sig) return sig;
 			}
 		}
 
+		// The value stack every frame runSync drives shares. Those calls nest
+		// strictly, so each frame pushes and pops above its caller's values,
+		// and a handler restores the absolute height it recorded. runSync puts
+		// the height back when its frame returns or throws, so a frame that
+		// left values behind (a return inside for-of, a throw with no handler)
+		// never shifts its caller's. A fresh array per frame cost an
+		// allocation and a backing store grow on every call.
+		const sharedStack = [];
+		// How deep runFrame nests inline calls before it throws the RangeError
+		// a native stack overflow would, near V8's depth for small functions.
+		const MAX_DEPTH = 10000;
 		function runSync(frame) {
-			const sig = runFrame(frame);
+			const base = sharedStack.length;
+			let sig;
+			try {
+				sig = runFrame(frame);
+			} catch (error) {
+				sharedStack.length = base;
+				throw error;
+			}
+			if (sharedStack.length !== base) sharedStack.length = base;
 			if (sig.type === SIG_AWAIT)
 				throw new TypeError('await is only valid in async functions');
 			return sig.value;
@@ -4896,10 +5459,13 @@
 		// script's native declaration then initializes. The last call runs to the
 		// end and returns the completion value.
 		function run(args) {
-			steps = 0;
 			const def = functions[program.m || 0];
 			const frame = makeFrame(def, null, opts.self, args || []);
-			if (opts.step) return setNativeSource(() => runFrame(frame).value);
+			// The stepped main suspends between calls, so it keeps its own stack.
+			if (opts.step) {
+				frame.stack = [];
+				return setNativeSource(() => runFrame(frame).value);
+			}
 			return def.a ? runAsync(frame) : runSync(frame);
 		}
 

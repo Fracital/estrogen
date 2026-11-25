@@ -284,6 +284,11 @@ struct FnState {
     /// name. The next `push_loop` in this frame takes them, so a jump to any
     /// label in the chain targets the same construct.
     pending_labels: Vec<String>,
+    /// The frame emitted an opcode that reads the call's argument list
+    /// (BIND_PARAM, LOAD_ARG, LOAD_ARGS_FROM, LOAD_ARGUMENTS, MAP_ARGUMENTS).
+    /// A function with none takes its direct parameters straight from the
+    /// caller's stack, and the runtime builds no argument array for it.
+    reads_args: bool,
 }
 
 /// One open loop or `switch`. Collects the jump operand indices to patch once the
@@ -687,6 +692,8 @@ impl Compiler {
             handlers: Vec::new(),
             finally_floors: Vec::new(),
             pending_labels: Vec::new(),
+
+            reads_args: false,
         });
         self.scopes.push(Scope::default());
         if allow_module_var {
@@ -710,6 +717,7 @@ impl Compiler {
             self.emit1("EXPORT_BINDING", idx as i64);
         }
         self.emit0("HALT");
+        let num_slots = self.scopes.last().expect("function scope").names.len();
         self.scopes.pop();
         let st = self.fns.pop().expect("main frame");
         Ok(self.add_function(FunctionDef {
@@ -720,6 +728,9 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            direct_params: 0,
+            num_slots,
+            args_unused: false,
             is_sloppy: false,
             is_method: false,
             source: None,
@@ -748,6 +759,8 @@ impl Compiler {
             handlers: Vec::new(),
             finally_floors: Vec::new(),
             pending_labels: Vec::new(),
+
+            reads_args: false,
         });
         self.scopes.push(Scope::default());
         // Strictness propagates: a function is strict if its enclosing scope is,
@@ -788,7 +801,7 @@ impl Compiler {
             self.emit0("LOAD_ARGUMENTS");
             self.emit1("INIT_SLOT", pack_addr(0, slot));
         }
-        let num_params = self.compile_params(params, &scan)?;
+        let (num_params, direct_params) = self.compile_params(params, &scan)?;
         if let Some(slot) = arguments_slot.filter(|_| mapped) {
             let mut names: Vec<&str> = params
                 .items
@@ -885,6 +898,7 @@ impl Compiler {
         if var_scope {
             self.scopes.pop();
         }
+        let num_slots = self.scopes.last().expect("function scope").names.len();
         self.scopes.pop();
         let st = self.fns.pop().expect("function frame");
         let idx = self.add_function(FunctionDef {
@@ -895,6 +909,9 @@ impl Compiler {
             is_arrow,
             is_generator: st.is_generator,
             num_params,
+            direct_params,
+            num_slots,
+            args_unused: !st.reads_args,
             is_sloppy: false,
             is_method: false,
             source: self.sources.get(&body_start).cloned(),
@@ -909,15 +926,35 @@ impl Compiler {
     /// From the first parameter with an expression on, every parameter name an
     /// expression reads is declared first and stays in its TDZ until its own
     /// parameter binds, so `function f(a = b, b)` throws as V8 does.
-    fn compile_params(&mut self, params: &FormalParameters<'_>, scan: &ParamScan) -> R<usize> {
+    ///
+    /// The second count is the leading run of plain parameters the runtime
+    /// binds as it builds the frame. A parameter joins the run when the
+    /// function has emitted nothing yet, it lands in slot `i`, and every
+    /// parameter before it joined; those get no BIND_PARAM. The prologue of a
+    /// small function was most of its instructions: Emscripten glue ran about
+    /// 14 BIND_PARAM per import call.
+    fn compile_params(
+        &mut self,
+        params: &FormalParameters<'_>,
+        scan: &ParamScan,
+    ) -> R<(usize, usize)> {
         if params.items.len() > 0xff {
             return Err(Unsupported("too many parameters"));
         }
         let mut length = 0usize;
         let mut counting = true;
         let mut early: HashMap<String, usize> = HashMap::new();
+        let mut direct = 0usize;
+        let mut direct_run = self.fns.last().expect("function frame").code.is_empty();
         let rest_pattern = params.rest.as_ref().map(|r| &r.rest.argument);
         for (i, item) in params.items.iter().enumerate() {
+            if !matches!(
+                (&item.pattern, &item.initializer),
+                (BindingPattern::BindingIdentifier(_), None)
+            ) || scan.first_expression == Some(i)
+            {
+                direct_run = false;
+            }
             if scan.first_expression == Some(i) {
                 let later = params.items[i..]
                     .iter()
@@ -936,6 +973,11 @@ impl Compiler {
                         Some(&slot) => slot,
                         None => self.add_local(id.name.as_str()),
                     };
+                    if direct_run && slot == i && !early.contains_key(id.name.as_str()) {
+                        direct += 1;
+                        continue;
+                    }
+                    direct_run = false;
                     self.emit1("BIND_PARAM", ((slot as i64) << 8) | (i as i64));
                 }
                 // Identifier with a default: a default and everything after it
@@ -999,7 +1041,7 @@ impl Compiler {
                 }
             }
         }
-        Ok(length)
+        Ok((length, direct))
     }
 
     /// Declare, in their TDZ, the names of `patterns` that a parameter
@@ -1237,6 +1279,8 @@ impl Compiler {
             handlers: Vec::new(),
             finally_floors: Vec::new(),
             pending_labels: Vec::new(),
+
+            reads_args: false,
         });
         self.scopes.push(Scope::default());
         match name {
@@ -1244,6 +1288,7 @@ impl Compiler {
             None => self.compile_computed_field_value(value)?,
         }
         self.emit0("RETURN");
+        let num_slots = self.scopes.last().expect("function scope").names.len();
         self.scopes.pop();
         let state = self.fns.pop().expect("field frame");
         Ok(self.add_function(FunctionDef {
@@ -1254,6 +1299,9 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            direct_params: 0,
+            num_slots,
+            args_unused: false,
             is_sloppy: false,
             is_method: false,
             source: None,
@@ -1272,6 +1320,8 @@ impl Compiler {
             handlers: Vec::new(),
             finally_floors: Vec::new(),
             pending_labels: Vec::new(),
+
+            reads_args: false,
             is_module_main: false,
             base_scope_index: self.scopes.len(),
             var_slots: Vec::new(),
@@ -1282,6 +1332,7 @@ impl Compiler {
         self.predeclare_vars(stmts)?;
         self.compile_scope_body(stmts, false)?;
         self.emit0("RETURN_UNDEF");
+        let num_slots = self.scopes.last().expect("function scope").names.len();
         self.scopes.pop();
         let state = self.fns.pop().expect("static block frame");
         Ok(self.add_function(FunctionDef {
@@ -1292,6 +1343,9 @@ impl Compiler {
             is_arrow: false,
             is_generator: false,
             num_params: 0,
+            direct_params: 0,
+            num_slots,
+            args_unused: false,
             is_sloppy: false,
             is_method: false,
             source: None,
@@ -1705,13 +1759,16 @@ impl Compiler {
                 .names
                 .iter()
                 .position(|n| n == local_name);
+            // A new var slot needs no DECLARE_SLOT. Every caller runs this in
+            // the prologue of a scope the runtime has just built (a function's
+            // root scope, its parameter-expression var scope, the main, a
+            // static block), where an unwritten slot already reads undefined,
+            // and the slot is new, so no earlier instruction addresses it.
+            // Emscripten glue hoists a few vars per import call, and these
+            // were about 7 of its 115 instructions.
             let slot = match existing {
                 Some(slot) => slot,
-                None => {
-                    let slot = self.add_local(&name);
-                    self.emit1("DECLARE_SLOT", (slot as i64) << 2);
-                    slot
-                }
+                None => self.add_local(&name),
             };
             self.fns
                 .last_mut()
@@ -2128,7 +2185,11 @@ impl Compiler {
             },
             Statement::EmptyStatement(_) => Ok(()),
             Statement::ExpressionStatement(s) => {
-                self.compile_expr(&s.expression)?;
+                if top_level {
+                    self.compile_expr(&s.expression)?;
+                } else {
+                    self.compile_expr_discard(&s.expression)?;
+                }
                 if top_level {
                     // The last top-level expression statement sets the module
                     // completion value, which `run()` returns.
@@ -2614,7 +2675,7 @@ impl Compiler {
         let l_cont = self.code_len();
         self.emit_per_iteration_copy(&per_iteration);
         if let Some(u) = &s.update {
-            self.compile_expr(u)?;
+            self.compile_expr_discard(u)?;
             self.emit0("POP");
         }
         self.emit1("JMP", l_test as i64);
@@ -3405,9 +3466,11 @@ impl Compiler {
             Expression::SequenceExpression(seq) => {
                 let n = seq.expressions.len();
                 for (i, e) in seq.expressions.iter().enumerate() {
-                    self.compile_expr(e)?;
                     if i + 1 < n {
+                        self.compile_expr_discard(e)?;
                         self.emit0("POP");
+                    } else {
+                        self.compile_expr(e)?;
                     }
                 }
             }
@@ -3462,7 +3525,7 @@ impl Compiler {
                 self.patch_here(to_end);
             }
             Expression::AssignmentExpression(a) => self.compile_assign(a)?,
-            Expression::UpdateExpression(u) => self.compile_update(u)?,
+            Expression::UpdateExpression(u) => self.compile_update(u, u.prefix)?,
             Expression::FunctionExpression(func) => {
                 let fb = func
                     .body
@@ -4220,7 +4283,32 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_update(&mut self, node: &oxc_ast::ast::UpdateExpression<'_>) -> R<()> {
+    /// Compile an expression whose value the caller pops unused. A postfix
+    /// update there compiles as a prefix one: the same read, conversion and
+    /// write without keeping the old value, so `i++` in a for loop's update
+    /// is three instructions instead of six. Pushes one value, as
+    /// `compile_expr` does.
+    fn compile_expr_discard(&mut self, expr: &Expression<'_>) -> R<()> {
+        match expr {
+            Expression::UpdateExpression(u) => self.compile_update(u, true),
+            Expression::ParenthesizedExpression(p) => self.compile_expr_discard(&p.expression),
+            Expression::SequenceExpression(seq) => {
+                let n = seq.expressions.len();
+                for (i, e) in seq.expressions.iter().enumerate() {
+                    self.compile_expr_discard(e)?;
+                    if i + 1 < n {
+                        self.emit0("POP");
+                    }
+                }
+                Ok(())
+            }
+            _ => self.compile_expr(expr),
+        }
+    }
+
+    /// Compile `x++`, `--x` and the member forms. `prefix` is the operator's
+    /// position, or true where the caller discards the value.
+    fn compile_update(&mut self, node: &oxc_ast::ast::UpdateExpression<'_>, prefix: bool) -> R<()> {
         let step = match node.operator {
             UpdateOperator::Increment => "INC",
             UpdateOperator::Decrement => "DEC",
@@ -4231,18 +4319,19 @@ impl Compiler {
                 let me = other
                     .as_member_expression()
                     .ok_or(Unsupported("update on this target"))?;
-                return self.compile_member_update(me, step, node.prefix);
+                return self.compile_member_update(me, step, prefix);
             }
         };
         let name = id.name.as_str().to_string();
-        // ToNumeric the operand, then step it in its own type, so a BigInt stays
-        // a BigInt and a postfix update yields the converted old value.
+        // INC and DEC run `++` and `--`, which ToNumeric the operand and step
+        // it in its own type, so a BigInt stays a BigInt. A postfix update
+        // yields the converted old value, so it converts first and keeps a copy.
         self.emit_load_name(&name)?;
-        self.emit0("TO_NUMERIC");
-        if node.prefix {
+        if prefix {
             self.emit0(step);
             self.emit_store_name(&name);
         } else {
+            self.emit0("TO_NUMERIC");
             self.emit0("DUP");
             self.emit0(step);
             self.emit_store_name(&name);
@@ -4273,11 +4362,11 @@ impl Compiler {
                 self.compile_expr(&m.object)?;
                 self.emit0("DUP");
                 self.emit1("GET_PROP", key as i64);
-                self.emit0("TO_NUMERIC");
                 if prefix {
                     self.emit0(step);
                     self.emit1("SET_PROP", key as i64);
                 } else {
+                    self.emit0("TO_NUMERIC");
                     let t_old = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_old));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
@@ -4300,7 +4389,6 @@ impl Compiler {
                 self.emit1("LOAD_SLOT", pack_addr(0, t_o));
                 self.emit1("LOAD_SLOT", pack_addr(0, t_k));
                 self.emit0("GET_PROP_DYN");
-                self.emit0("TO_NUMERIC");
                 if prefix {
                     self.emit0(step);
                     let t_v = self.declare_temp();
@@ -4310,6 +4398,7 @@ impl Compiler {
                     self.emit1("LOAD_SLOT", pack_addr(0, t_v));
                     self.emit0("SET_PROP_DYN");
                 } else {
+                    self.emit0("TO_NUMERIC");
                     let t_old = self.declare_temp();
                     self.emit1("INIT_SLOT", pack_addr(0, t_old));
                     self.emit1("LOAD_SLOT", pack_addr(0, t_old));
@@ -6097,16 +6186,19 @@ impl Compiler {
     fn emit0(&mut self, name: &str) {
         debug_assert_eq!(super::opcodes::arity(name), 0, "{name} is not nullary");
         let byte = self.layout.byte_of(name) as i64;
-        self.fns.last_mut().expect("frame").code.push(byte);
+        let st = self.fns.last_mut().expect("frame");
+        st.reads_args |= reads_args(name);
+        st.code.push(byte);
     }
 
     fn emit1(&mut self, name: &str, operand: i64) {
         debug_assert_eq!(super::opcodes::arity(name), 1, "{name} takes no operand");
         self.track_tdz(name, operand);
         let byte = self.layout.byte_of(name) as i64;
-        let code = &mut self.fns.last_mut().expect("frame").code;
-        code.push(byte);
-        code.push(operand);
+        let st = self.fns.last_mut().expect("frame");
+        st.reads_args |= reads_args(name);
+        st.code.push(byte);
+        st.code.push(operand);
     }
 
     /// Follow the lexical cells' TDZ state through the slot opcodes: a
@@ -6325,6 +6417,15 @@ fn collect_function_var_stmt(stmt: &Statement<'_>, names: &mut Vec<String>) -> R
 
 fn pack_addr(depth: usize, index: usize) -> i64 {
     ((depth as i64) << 16) | (index as i64)
+}
+
+/// The opcodes that read a frame's argument list. A function that emits none
+/// is marked `args_unused`.
+fn reads_args(name: &str) -> bool {
+    matches!(
+        name,
+        "BIND_PARAM" | "LOAD_ARG" | "LOAD_ARGS_FROM" | "LOAD_ARGUMENTS" | "MAP_ARGUMENTS"
+    )
 }
 
 /// The TDZ kind tag for a lexical declaration (1 = let, 2 = const, 3 =

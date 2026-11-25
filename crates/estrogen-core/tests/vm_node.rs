@@ -2736,7 +2736,7 @@ fn an_object_prototype_polluted_before_load_does_not_change_vm_behavior() {
     // defines those names on Object.prototype before the chunk loads must not
     // reach any of them.
     let prelude = r#"
-for (const k of ['a', 'g', 'm', 'r', 's', 'p', 'n', 't', 'e', 'c', 'f', 'k', 'l', 'u', 'v', '$', 'keys', 'hasSuper', 'ctor', 'methods', 'fields', 'privNames', 'bind', 'static', 'priv', 'fn', 'ckey', 'key', 'kind', 'block', 'budget', 'globals', 'meta', 'exports', 'import', 'env', 'self', 'step', 'template']) {
+for (const k of ['a', 'g', 'm', 'r', 's', 'p', 'n', 't', 'e', 'c', 'f', 'k', 'l', 'u', 'v', '$', 'keys', 'hasSuper', 'ctor', 'methods', 'fields', 'privNames', 'bind', 'static', 'priv', 'fn', 'ckey', 'key', 'kind', 'block', 'globals', 'meta', 'exports', 'import', 'env', 'self', 'step', 'template']) {
 	Object.defineProperty(Object.prototype, k, { get() { return 1; }, set(v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
 }
 "#;

@@ -282,6 +282,18 @@ pub struct FunctionDef {
     pub is_generator: bool,
     /// Declared parameter count. Zero for the main.
     pub num_params: usize,
+    /// How many leading parameters bind straight from the call arguments:
+    /// parameter `i` lives in slot `i` and nothing runs before it binds. The
+    /// runtime copies them when it builds the frame, so the code carries no
+    /// BIND_PARAM for them.
+    pub direct_params: usize,
+    /// How many slots the function scope has. The runtime builds the frame's
+    /// slot array at this size, so the first writes do not grow it.
+    pub num_slots: usize,
+    /// Whether the body never reads the call's argument list: no BIND_PARAM,
+    /// `arguments` or rest parameter. A VM caller then pops the arguments
+    /// straight into the direct parameters' slots and builds no array.
+    pub args_unused: bool,
     /// Whether the function runs in sloppy mode. A plain call then binds `this`
     /// to the global object instead of undefined. False (strict) for a module.
     pub is_sloppy: bool,
@@ -298,7 +310,8 @@ impl FunctionDef {
     /// function costs the fewest bytes in the encrypted program. The runtime
     /// defaults every omitted field: `c`=code, `n`=name, `a`=isAsync,
     /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy,
-    /// `e`=errorSites, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
+    /// `e`=errorSites, `t`=source, `m`=isMethod, `d`=directParams,
+    /// `k`=numSlots, `q`=argsUnused. A false flag, a zero param count, and an
     /// absent optional map or name are left out.
     fn to_json(&self, index: usize, sites: &SiteCodec) -> Value {
         let mut obj = Map::new();
@@ -320,6 +333,15 @@ impl FunctionDef {
         }
         if self.num_params > 0 {
             obj.insert("p".to_string(), Value::from(self.num_params as u64));
+        }
+        if self.direct_params > 0 {
+            obj.insert("d".to_string(), Value::from(self.direct_params as u64));
+        }
+        if self.num_slots > 0 {
+            obj.insert("k".to_string(), Value::from(self.num_slots as u64));
+        }
+        if self.args_unused {
+            obj.insert("q".to_string(), Value::from(1u8));
         }
         if self.is_sloppy {
             obj.insert("s".to_string(), Value::from(1u8));

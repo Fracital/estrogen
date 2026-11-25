@@ -813,3 +813,89 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   it ignored. A third launcher in a row exits 1 with an error.
   `npm/estrogen/test/launcher-loop.test.mjs` runs the launcher through
   `.bin/estrogen` with the variable pointing back at it.
+
+### 59. Emscripten glue runs 10 to 45 times slower in the VM
+
+- Found by: vibeOS on 2026-11-25. With its 26 native session scripts in the
+  VM, xfconfd took 2.0 s to start in Firefox against 0.3 s with the literal
+  pool, and the native takeover came 5.5 to 7.3 s later. vibeOS (26 scripts)
+  and powerMouse (32 scripts) moved their Emscripten loaders out of the VM.
+- Symptom: `target/consumer-integration/vm-perf` builds `src/bench.c` with
+  emcc 6.0.12 and times three import paths: `invoke_ii` (a call through a
+  volatile function pointer inside a `setjmp` function), `clock_gettime`
+  and `write`. On 0.5.8, Firefox ESR on devbox at n=100000 took 279, 569
+  and 473 ms against 6, 28 and 11 ms with `--no-vm`.
+- Cause: each import call runs 20 (invoke), 50 (clock) or 149 (write) VM
+  instructions across two to four nested VM calls, and a VM call cost a
+  JS call to `callValue`, a WeakMap lookup through a bound function, a
+  `Reflect.apply` or wrapper rest copy, `runSync`, a new `runFrame`
+  activation, and fresh arrays for the stack and the scope slots that grew
+  on first write. Function defs came in dozens of shapes (the program omits
+  default fields), so every `def.x` read on the call path was megamorphic.
+- Fix (partial, for the release after 0.5.8):
+  - `runFrame` runs a call from VM code to a synchronous VM closure in its
+    own loop. CALL and CALL_METHOD switch to the callee's frame, linked to
+    the caller's, and RETURN switches back. A throw unwinds through those
+    frames before it leaves. `MAX_DEPTH` (10000) throws the RangeError a
+    native stack overflow would.
+  - A native callee with up to two arguments is called directly, with no
+    argument array and no `Reflect.apply`.
+  - The frames `runSync` drives share one value stack.
+  - The function scope's slot array starts as a copy of a packed template
+    at its full size (`k` in the def).
+  - Defs are rebuilt at load with one key order.
+  - The return signal is one shared object.
+  - Leading plain parameters bind when the frame is built (`d` in the def),
+    with no BIND_PARAM.
+  - Hoisted `var`s in a fresh scope get no DECLARE_SLOT.
+  - RETURN, RETURN_UNDEF, CALL and CALL_METHOD are inline cases, and an
+    unused handler or completion list is a shared empty array until a
+    record is pushed.
+  - Each CALL and CALL_METHOD site caches its last callee and that
+    callee's context in the def (`y`), so a repeat call skips the WeakMap.
+  - LOAD_SLOT then CALL, LOAD_SLOT then RETURN, and NOT then JMP_IF_FALSE
+    are fused at load. LOAD_GLOBAL, GTE, LTE, JMP_IF_FALSY_KEEP,
+    JMP_IF_TRUTHY_KEEP, PUSH_HANDLER and INC are inline cases, and a
+    classic chunk's LOAD_GLOBAL site caches its accessor pair.
+  - A slot's HOLE and MAPPED checks test `typeof v === 'object'` first. A
+    bare `===` against an object compiled to V8's generic StrictEqual.
+  - A postfix update whose value is discarded (an expression statement, a
+    for loop's update, a sequence element before the last) compiles as a
+    prefix update, and a prefix update has no TO_NUMERIC: INC and DEC run
+    `++` and `--`, which convert. `i++` in a loop is three instructions,
+    not six.
+  - The frame has 13 properties, not 17. `home`, `newTarget`, `privs` and
+    `derived` moved to one `cls` record, shared by every frame outside a
+    class, and `code` is read from the def. SpiderMonkey keeps 16
+    properties inline and allocates the rest separately: in Firefox a
+    17-property literal took 49 ns to allocate, a 16-property one 35 and
+    a 12-property one 26.
+  - The runtime's unused step budget check ran on every instruction. No
+    shell sets `budget`, so the check and the counter are gone.
+  - A function whose code never reads its argument list (no BIND_PARAM,
+    LOAD_ARG, LOAD_ARGS_FROM, LOAD_ARGUMENTS or MAP_ARGUMENTS) is marked
+    `q`. A VM call into it pops the arguments straight into the direct
+    parameters' slots and builds no array.
+- Result, 2026-11-25, same bench, Firefox ESR 153 at n=100000, median of 15
+  runs per build interleaved at load 26 to 34: 0.5.8 takes 197, 388 and
+  288 ms, this build 49, 141 and 100 ms (4.0, 2.8 and 2.9 times faster),
+  and the literal pool 2, 18 and 7 ms. Node 24 (minimum of 40 in-process
+  round-robin samples at n=20000): invoke 9.1 to 3.6 ms, clock 21.8 to
+  12.9, write 16.2 to 8.9. valgrind counts 45117 x86 instructions per bench
+  iteration on 0.5.8 and 25650 now. The runtime grows by 4.9 KB (1.1 KB
+  gzipped) on the bench chunk.
+- Tried and dropped: a private-field stamp in place of the WeakMap (the
+  `#x in fn` check went megamorphic across function maps and counted 4 to
+  7% more instructions); one try around the dispatch loop instead of one per
+  instruction (no change in either engine); a stack pointer in place of
+  `push` and `pop` (0.8 ns per instruction in a Firefox microbenchmark,
+  too little for the rewrite).
+- Open: in Firefox a plain instruction costs about 5.7 ns, 2 to 3 times a
+  bare switch interpreter, and a VM-to-VM call about 55 ns. A keyed load
+  site that has seen many receiver kinds costs 16 to 19 ns per access in
+  SpiderMonkey against 4 for one kind, but keyed loads and stores are 3 of
+  about 100 instructions per bench iteration. `clock_time_get` takes an
+  i64, so SpiderMonkey calls it through its slow wasm exit in both builds.
+  vibeOS's goal (the VM within 10% of the literal pool in Firefox) needs
+  those scripts out of the VM or a compiler that emits fewer, larger
+  instructions.
