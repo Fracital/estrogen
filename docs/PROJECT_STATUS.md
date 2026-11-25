@@ -273,6 +273,32 @@ as finished without testing the actual framework integrations.
   Node 24, logging every `Symbol.iterator`, `next`, `done`, `value` and
   `return` read and call, including the built-in Array, String, Map and Set
   iterators, spread and `Array.from`, and fails on any decline.
+- A VM module now reads and writes a classic script's top-level `let`,
+  `const` and `class`. It looked free names up on `globalThis`, which does not
+  hold them: a read threw "x is not defined", a write threw instead of
+  assigning, and a `const` write threw a ReferenceError instead of
+  "Assignment to constant variable." The runtime still tries the global
+  object first. Only on a miss, where the old code threw, it gets a native
+  accessor from an indirect eval, cached by constant index, which resolves
+  through the global environment as the module would (see "Free names in a
+  module" in [SHIELD-VM.md](SHIELD-VM.md)). A module that worked before makes
+  no eval call, so a CSP without `'unsafe-eval'` sees no new refused eval.
+  Where eval is blocked, a miss throws the old ReferenceError. Still
+  unmatched, by that rule: `typeof` of a name only a global lexical binding
+  holds reads `"undefined"`, and a lexical binding that shadows a global
+  object property reads the property. Two opcodes were appended after
+  `DELETE_SUPER`: `LOAD_MODULE_GLOBAL` and `STORE_MODULE_GLOBAL`. A write to an
+  imported binding now throws V8's "Assignment to constant variable." The
+  full minified runtime grew from 44609 to 45212 bytes; a module chunk grows
+  by 29 to 448 bytes (6 to 155 gzip) on the bench workloads, and a classic
+  chunk does not change. `tests/vm_global_lexical_parity.rs` runs 13
+  multi-script sequences against native Node 24 in two realms (26 runs). 22
+  runs match native, where 18 differed before the change, and 4 are the two
+  documented differences, asserted to give the old result. It also checks the
+  fallback with eval blocked two ways, and counts eval calls to prove a module
+  with only global object hits and `typeof` misses makes none. A VM classic
+  script already resolved these names through its native accessor table, and
+  the test covers it too.
 
 ### Verified Astro module scope
 

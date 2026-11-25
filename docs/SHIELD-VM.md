@@ -920,6 +920,67 @@ interleavings of VM and native), in both a `node:vm` context and the process's
 own global, and compares every thrown error, value, `typeof`, descriptor,
 `delete` result and the order of the new global properties.
 
+### Free names in a module
+
+A module reaches a name it does not declare or import through the global
+environment: first its declarative record, which holds every classic script's
+top-level `let`, `const` and `class`, then the global object. Only code that
+runs in that environment can see the declarative record, so a property lookup
+on `globalThis` misses those bindings.
+
+A module chunk compiles a free name's read to `LOAD_MODULE_GLOBAL` and its
+write to `STORE_MODULE_GLOBAL`. Each looks the name up on the global object
+first, as the runtime always did. Only on a miss, where the old lookup threw a
+ReferenceError, the runtime writes a native accessor for the name with an
+indirect eval of `()=>a` or `"use strict";$=>a=$`, which runs as global code,
+keeps it by the name's constant index, and uses it for that name from then on.
+The accessor resolves the name on every call: it reads and writes a global
+`let`, a read or write in the TDZ throws V8's ReferenceError, a write to a
+`const` or `class` binding throws "Assignment to constant variable.", and a
+name no environment binds throws "a is not defined", as before. An imported
+binding is resolved before the global environment, as before, and a write to
+one throws "Assignment to constant variable.", V8's message.
+
+Eval runs only where the old code threw. A module that worked before, whose
+free names are all global object properties, makes no eval call, so a page
+under a CSP without `'unsafe-eval'`, or an MV3 extension page, gets no refused
+eval and no violation report from it. That rule leaves two cases as they were,
+both unmatched against native:
+
+- `typeof` of a name the global object does not hold is `"undefined"`, with no
+  eval, so `typeof x` of a global `let x` (or a `const` or `class`) is
+  `"undefined"`, also in its TDZ, where native throws, and also after a read of
+  `x` found the binding. Feature checks such as `typeof process` miss on most
+  pages; an eval there would bring the CSP report back.
+- A lexical binding that shadows a global object property of the same name,
+  such as `let name` against `window.name`, is a hit on the global object, so
+  the module reads and writes the property, not the binding.
+
+The names stay in the encrypted program. They appear only in the strings
+passed to `eval` at run time, never in the chunk; the alternative, writing the
+accessors into the module wrapper as the classic shell does, would spell every
+global the module touches (`fetch`, `localStorage`, `document`) in plain text.
+
+`eval` is read off the global object once, when the runtime loads. If it
+throws (a CSP without `'unsafe-eval'`, a Trusted Types policy, a realm with
+`codeGeneration: { strings: false }`) or returns something other than a
+function, the runtime stops calling it for good and throws the old
+ReferenceError on every miss. A classic script does not use these opcodes, and
+its runtime prunes the eval helper.
+
+`crates/estrogen-core/tests/vm_global_lexical_parity.rs` runs sequences of
+classic scripts and modules in one Node global (the process's own and a
+`node:vm` context), natively and with the marked steps as VM chunks, and
+compares every step's outcome and every recorded value: reads, writes,
+compound and destructuring writes, `const` and `class` writes, TDZ reads and
+writes, calls, a VM classic script's lexical bindings read by native code, a
+native module, a VM module and a second VM classic script, an import that
+shadows a global lexical, and the names `$` and `_`. The two unmatched cases
+are scenarios too, asserted to give the old result. Other tests block eval two
+ways (a context that refuses code generation and a replaced `globalThis.eval`)
+and check the fallback, and replace `globalThis.eval` with a counter to check
+that a module with only global object hits and `typeof` misses never calls it.
+
 ## The proof
 
 `crates/estrogen-core/tests/vm_node.rs` compiles a corpus of supported sources to

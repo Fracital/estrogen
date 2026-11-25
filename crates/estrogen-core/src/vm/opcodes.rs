@@ -222,6 +222,12 @@ pub const OP_NAMES: &[&str] = &[
     // operand is the first parameter's slot times 256 plus the parameter
     // count.
     "MAP_ARGUMENTS",
+    // Estrogen extension: read and write of a module's free name. The operand
+    // is the name's constant index. Each looks the name up on the global
+    // object, and where that misses, resolves it through the global
+    // environment, which holds a classic script's `let`, `const` and `class`.
+    "LOAD_MODULE_GLOBAL",
+    "STORE_MODULE_GLOBAL",
 ];
 
 /// How many operand numbers follow this opcode's byte in the flat code array.
@@ -312,7 +318,10 @@ pub fn arity(name: &str) -> usize {
         // The jump target past the super call.
         | "SUPER_FIND"
         // The first parameter's slot times 256 plus the parameter count.
-        | "MAP_ARGUMENTS" => 1,
+        | "MAP_ARGUMENTS"
+        // The name's constant index.
+        | "LOAD_MODULE_GLOBAL"
+        | "STORE_MODULE_GLOBAL" => 1,
         // nullary.
         "HALT"
         | "NOP"

@@ -5796,6 +5796,17 @@ impl Compiler {
         }
     }
 
+    /// The opcode for a free name read or write. A classic script reaches the
+    /// name through the accessors its wrapper writes; a module's runtime
+    /// falls back to the global environment where the global object misses.
+    fn free_name_op(&self, classic_op: &'static str) -> &'static str {
+        match (self.classic.is_some(), classic_op) {
+            (true, _) => classic_op,
+            (false, "LOAD_GLOBAL") => "LOAD_MODULE_GLOBAL",
+            _ => "STORE_MODULE_GLOBAL",
+        }
+    }
+
     fn emit_load_name(&mut self, name: &str) -> R<()> {
         match self.resolve(name) {
             Some((depth, slot)) => self.emit1("LOAD_SLOT", pack_addr(depth, slot)),
@@ -5804,7 +5815,7 @@ impl Compiler {
                 let name = renamed.as_deref().unwrap_or(name);
                 self.note_global(name, GLOBAL_READ);
                 let i = self.consts.add_str(name);
-                self.emit1("LOAD_GLOBAL", i as i64);
+                self.emit1(self.free_name_op("LOAD_GLOBAL"), i as i64);
             }
         }
         Ok(())
@@ -5824,7 +5835,7 @@ impl Compiler {
                     self.emit1("STORE_GLOBAL_STRICT", i as i64);
                 } else {
                     self.note_global(name, GLOBAL_WRITE);
-                    self.emit1("STORE_GLOBAL", i as i64);
+                    self.emit1(self.free_name_op("STORE_GLOBAL"), i as i64);
                 }
             }
         }

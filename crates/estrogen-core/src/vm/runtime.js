@@ -630,7 +630,8 @@
 				OP_TO_NUMERIC = _n++, OP_INC = _n++, OP_DEC = _n++,
 				OP_USING_ADD = _n++, OP_DISPOSE = _n++, OP_DEFINE_GLOBAL_FUNC = _n++, OP_ITER_SKIP = _n++,
 				OP_ITER_CLOSE = _n++, OP_DELETE_SUPER = _n++,
-				OP_SUPER_FIND = _n++, OP_MAP_ARGUMENTS = _n++;
+				OP_SUPER_FIND = _n++, OP_MAP_ARGUMENTS = _n++, OP_LOAD_MODULE_GLOBAL = _n++,
+				OP_STORE_MODULE_GLOBAL = _n++;
 
 	// A constant pool entry may be a tagged object for a value JSON cannot carry
 	// directly. The compiler writes these; decodeConst reverses them.
@@ -1091,7 +1092,8 @@
 	// global environment, so a global `let`, `const` or `class` from any script
 	// is found before a global object property, a binding still in its TDZ
 	// throws, and a `const` rejects a write, all natively. A module has no
-	// `env` and resolves through `globals`.
+	// `env`; it reads and writes its free names with the *_MODULE_GLOBAL
+	// opcodes below and reaches LOAD_GLOBAL only for the template helper.
 	HANDLERS[OP_LOAD_GLOBAL] = (
 		frame,
 		arg,
@@ -1204,6 +1206,84 @@
 		frame.stack.push(v);
 	};
 
+	// A module's free name is read and written on the global object, as the
+	// runtime always did. A name the global object does not hold may still be
+	// a classic script's top-level `let`, `const` or `class`, in the global
+	// environment's declarative record, which only global code sees. On such a
+	// miss, where the old lookup threw a ReferenceError, the runtime writes a
+	// native accessor for the name with an indirect eval, `()=>a` or
+	// `"use strict";$=>a=$`, and uses it for that name from then on. The
+	// accessor resolves the name on every call, so a TDZ read and a `const`
+	// write throw V8's errors, and an undeclared name still throws "a is not
+	// defined". Eval runs only where the old code threw, so a module that
+	// worked before makes no eval call and draws no CSP report. The name is
+	// spelled only in the evaluated code, never in the chunk. Where eval throws
+	// (a CSP without 'unsafe-eval', a realm that refuses code from strings) or
+	// is not the engine's, the runtime drops it for good and throws the old
+	// ReferenceError. `eval` is read once, when the runtime loads.
+	// Pruned with LOAD_MODULE_GLOBAL STORE_MODULE_GLOBAL
+	const globalEval = { fn: globalThis.eval };
+	// Pruned with LOAD_MODULE_GLOBAL STORE_MODULE_GLOBAL
+	const moduleGlobal = (moduleCtx, name, kind, arg) => {
+		let access;
+		if (globalEval.fn) {
+			const v = name === '$' ? '_' : '$';
+			try {
+				access = (0, globalEval.fn)(
+					kind ? '"use strict";' + v + '=>' + name + '=' + v : '()=>' + name,
+				);
+			} catch {}
+			if (typeof access !== 'function') {
+				access = null;
+				globalEval.fn = null;
+			}
+		}
+		if (!access) throw new ReferenceError(name + ' is not defined');
+		moduleCtx.free[kind][arg] = access;
+		return access;
+	};
+	HANDLERS[OP_LOAD_MODULE_GLOBAL] = (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
+	) => {
+		const read = moduleCtx.free[0][arg];
+		if (read) {
+			frame.stack.push(read());
+			return;
+		}
+		const name = consts[arg];
+		frame.stack.push(
+			name in globals ? globals[name] : moduleGlobal(moduleCtx, name, 0, arg)(),
+		);
+	};
+	HANDLERS[OP_STORE_MODULE_GLOBAL] = (
+		frame,
+		arg,
+		consts,
+		functions,
+		globals,
+		createClosure,
+		callValue,
+		doReturn,
+		buildClass,
+		moduleCtx,
+	) => {
+		const v = frame.stack.pop();
+		const write = moduleCtx.free[1][arg];
+		const name = consts[arg];
+		if (write) write(v);
+		else if (name in globals) globals[name] = v;
+		else moduleGlobal(moduleCtx, name, 1, arg)(v);
+		frame.stack.push(v);
+	};
 	HANDLERS[OP_ADD] = (frame) => {
 		const s = frame.stack;
 		const b = s.pop();
@@ -2702,6 +2782,9 @@
 			exportSlot: null,
 			loadImport: opts.import,
 			env: null,
+			// A module's free-name accessors, read and write, by constant
+			// index, made where the global object lookup missed.
+			free: [[], []],
 		};
 		const stepCap =
 			typeof opts.budget === 'number' &&
@@ -2731,8 +2814,9 @@
 			for (let i = 0; i < names.length; i++) {
 				Object.defineProperty(bindings, consts[names[i]], {
 					get: opts.imports[i],
+					// V8 reports an import binding write as a const one.
 					set: () => {
-						throw new TypeError('Assignment to import binding');
+						throw new TypeError('Assignment to constant variable.');
 					},
 				});
 			}
@@ -2814,7 +2898,7 @@
 			slots[j] = tmp;
 		}
 		const ARITY =
-			'00000001000001111111111111111111111111110000000000000000000000000000010101011111111111000100000010011100100000110011010101010111111100000000010001010111000011100011';
+			'0000000100000111111111111111111111111111000000000000000000000000000001010101111111111100010000001001110010000011001101010101011111110000000001000101011100001110001111';
 		for (let idx = 0; idx < ARITY.length; idx++) {
 			const byte = slots[idx];
 			const handler = HANDLERS[idx];
