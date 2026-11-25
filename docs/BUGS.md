@@ -717,7 +717,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   decoder names. Fracital's `obfuscate-build.mjs --leave-app-chunks` writes
   exactly that decoder, with no header, and its pipeline then runs estrogen to
   put those files in the VM. estrogen read them as its own earlier output.
-- Fix: on main, not yet on npm. Only estrogen's own `$` plus four character
+- Fix: ships in 0.5.8. Only estrogen's own `$` plus four character
   decoder names count. Finished legacy output still carries the `__FRX_OBF__`
   header, which is recognized as before. A no-header run that drops that
   header leaves a plain `__frx$` chunk, which the next run protects once more;
@@ -736,7 +736,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Cause: `Report::not_vm` counts only files a pass protected. A skipped file
   has no protection, so the gate never sees it, whether the earlier run left a
   VM chunk or a literal pool.
-- Fix: on main, not yet on npm. Under `require_vm`, a JS file skipped as
+- Fix: ships in 0.5.8. Under `require_vm`, a JS file skipped as
   already obfuscated is read by its code: `watermark::vm_output` accepts the
   shared runtime and a chunk with a pool decoder that calls a VM runtime bound
   as `const $vm=(function(){const e=` or imported as `import{V as $vm}from"`.
@@ -761,7 +761,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   walker tags interface names, `mapProxyText` renames `wisp` inside `__wbg_`
   names after the proxy names (`RELAY_NAME_RE_G`, `BINDGEN_NAME_RE_G`), and
   wasm data and custom sections rename every `wisp`.
-- Fix: on main, not yet on npm. `map_proxy_text` runs the two steps in the
+- Fix: ships in 0.5.8. `map_proxy_text` runs the two steps in the
   reference's order, `map_wasm_range` maps interface names by the text rule
   and data and custom sections by the full relay rule, and markup renames
   proxy names only. The default `wasm_names` is `["wisp"]`, the reference's
@@ -787,7 +787,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Cause: the bug 53 fix redraws a generated name only when one of its parts
   equals a whole canary. website2 hands estrogen `__uv` and `/uv/`, not `uv`,
   so no part ever matched.
-- Fix: on main, not yet on npm. `FileKeys` also takes the identifier words
+- Fix: ships in 0.5.8. `FileKeys` also takes the identifier words
   inside each canary (split as `identifier_parts` does, then at any other
   non-alphanumeric character) as name constraints, so `__uv`, `/uv/` and
   `getUV` each keep `$uvCL` out. `keys.rs` tests the redraw for each.
@@ -805,7 +805,7 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
 - Cause: the launcher spawned whatever `ESTROGEN_BINARY` named, and
   `node_modules/.bin/estrogen` is a symlink to the launcher, not the native
   binary.
-- Fix: on main, not yet on npm. The launcher sets `ESTROGEN_LAUNCHER_DEPTH`
+- Fix: ships in 0.5.8. The launcher sets `ESTROGEN_LAUNCHER_DEPTH`
   on the process it spawns. It ignores `ESTROGEN_BINARY` and runs the
   installed platform binary when the value resolves to the launcher's own
   file, or when it was itself spawned by a launcher, so another install's

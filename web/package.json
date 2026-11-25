@@ -2,7 +2,7 @@
 	"name": "estrogen-web",
 	"private": true,
 	"type": "module",
-	"version": "0.5.7",
+	"version": "0.5.8",
 	"scripts": {
 		"dev": "astro dev",
 		"build:wasm": "bash scripts/build-wasm.sh",
