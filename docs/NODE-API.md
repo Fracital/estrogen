@@ -255,6 +255,10 @@ the overlay API (default: none). They map to `--cloak-target`, `--cloaks`,
 install left out optional dependencies. Without it, the `ESTROGEN_BINARY`
 environment variable does the same for `obfuscate()`, every plugin and the
 `estrogen` command; `binaryPath` wins when both are set.
+Point either one at the native binary. From 0.5.8 the `estrogen` launcher
+ignores an `ESTROGEN_BINARY` that names a launcher, such as
+`node_modules/.bin/estrogen`, and runs the installed platform binary instead;
+0.5.7 and earlier spawn the launcher again with no end.
 
 `cwd?: string`
 : Working directory for the spawned binary. Default `process.cwd()`.

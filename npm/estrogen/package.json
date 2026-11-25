@@ -203,7 +203,7 @@
 		"test:cloak": "npm run build && node --test test/cloak.test.mjs test/cloak-span.test.mjs",
 		"test:function-source": "npm run build && node --test test/function-source-warning.test.mjs",
 		"test:vendor": "npm run build && node --test test/vendor.test.mjs",
-		"test:resolve": "npm run build && node --test test/resolve-binary.test.mjs",
+		"test:resolve": "npm run build && node --test test/resolve-binary.test.mjs test/launcher-loop.test.mjs",
 		"test:astro": "npm run build && astro build --root ./test/fixtures/astro && node test/cloak-astro-ssr.mjs",
 		"test:browser": "node test/cloak-browser.mjs && node test/cloak-framework-browser.mjs && node test/cloak-astro-browser.mjs && node test/injector-browser.mjs && node test/vm-browser-compat.mjs",
 		"prepack": "npm run build && node scripts/readme.mjs"

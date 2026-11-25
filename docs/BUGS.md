@@ -791,3 +791,25 @@ content="STomp web proxy demo">`, `/stomp/` script `src` paths and CSS custom
   inside each canary (split as `identifier_parts` does, then at any other
   non-alphanumeric character) as name constraints, so `__uv`, `/uv/` and
   `getUV` each keep `$uvCL` out. `keys.rs` tests the redraw for each.
+
+### 58. `ESTROGEN_BINARY` set to the launcher spawns the launcher forever
+
+- Found by: devbox froze twice on 2026-11-24 while a vibeOS session ran
+  `tooling/protect-build.mjs` with `ESTROGEN_BINARY` set to
+  `node_modules/.bin/estrogen`.
+- Symptom: `tooling/leak-gate.mjs` runs `$ESTROGEN_BINARY --version`. The
+  launcher in `bin/estrogen.js` followed `ESTROGEN_BINARY` back to itself
+  and spawned it with the same environment, so each copy started another.
+  4,000+ node processes of about 13 MB each used 54 GB and devbox ran out
+  of memory.
+- Cause: the launcher spawned whatever `ESTROGEN_BINARY` named, and
+  `node_modules/.bin/estrogen` is a symlink to the launcher, not the native
+  binary.
+- Fix: on main, not yet on npm. The launcher sets `ESTROGEN_LAUNCHER_DEPTH`
+  on the process it spawns. It ignores `ESTROGEN_BINARY` and runs the
+  installed platform binary when the value resolves to the launcher's own
+  file, or when it was itself spawned by a launcher, so another install's
+  launcher stops at one hop too; it prints one stderr line naming the value
+  it ignored. A third launcher in a row exits 1 with an error.
+  `npm/estrogen/test/launcher-loop.test.mjs` runs the launcher through
+  `.bin/estrogen` with the variable pointing back at it.

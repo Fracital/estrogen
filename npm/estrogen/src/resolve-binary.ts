@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { arch as processArch, platform as processPlatform } from 'node:process';
 
@@ -89,7 +89,15 @@ export function resolveBinaryPath(req: NodeRequire, override?: string): string {
 	if (override !== undefined && override !== '') return override;
 	const fromEnv = process.env.ESTROGEN_BINARY;
 	if (fromEnv !== undefined && fromEnv !== '') return fromEnv;
+	return platformBinaryPath(req);
+}
 
+/**
+ * The binary inside the installed `@sysce/estrogen-<os>-<cpu>` package, with no
+ * override and no environment lookup. Throws {@link MissingBinaryError} as
+ * {@link resolveBinaryPath} does.
+ */
+export function platformBinaryPath(req: NodeRequire): string {
 	const key = targetKey();
 	const pkg = platformPackageName();
 	if (key === null || pkg === null) {
@@ -123,4 +131,80 @@ export function resolveBinaryPath(req: NodeRequire, override?: string): string {
 		);
 	}
 	return binary;
+}
+
+/**
+ * The environment variable the `estrogen` launcher sets on the process it
+ * spawns: how many launchers are above that process. A launcher that starts
+ * with it set was spawned by another launcher.
+ */
+export const LAUNCHER_DEPTH_ENV = 'ESTROGEN_LAUNCHER_DEPTH';
+
+/**
+ * Thrown when estrogen launchers keep spawning each other instead of reaching
+ * a native binary.
+ */
+export class LauncherLoopError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'LauncherLoopError';
+	}
+}
+
+/** What the launcher runs, and with which environment. */
+export interface LaunchTarget {
+	/** The path to spawn. */
+	binary: string;
+	/** The environment for the spawned process, with the launcher depth set. */
+	env: NodeJS.ProcessEnv;
+	/**
+	 * The `ESTROGEN_BINARY` value the launcher did not follow, when it named an
+	 * estrogen launcher rather than a native binary.
+	 */
+	ignored?: string;
+}
+
+/** Whether two paths name the same file once symlinks are resolved. */
+function sameFile(a: string, b: string): boolean {
+	try {
+		return realpathSync(a) === realpathSync(b);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Pick what the `estrogen` launcher at `launcher` runs.
+ *
+ * `ESTROGEN_BINARY` is followed unless it would bring the launcher back to a
+ * launcher: when it names `launcher` itself (`node_modules/.bin/estrogen` is a
+ * symlink to it), or when this launcher was itself spawned by a launcher
+ * (`ESTROGEN_LAUNCHER_DEPTH` is set), the variable is ignored and the
+ * installed platform binary runs. Following it there re-ran the launcher with
+ * the same environment, which spawned it again with no end. A third launcher
+ * in a row throws {@link LauncherLoopError}.
+ */
+export function resolveLaunchTarget(
+	req: NodeRequire,
+	launcher: string,
+	env: NodeJS.ProcessEnv = process.env,
+): LaunchTarget {
+	const parsed = Number.parseInt(env[LAUNCHER_DEPTH_ENV] ?? '', 10);
+	const depth = Number.isNaN(parsed) || parsed < 0 ? 0 : parsed;
+	if (depth >= 2) {
+		throw new LauncherLoopError(
+			`estrogen: ${depth} estrogen launchers spawned each other without ` +
+				`reaching a native binary. Point ESTROGEN_BINARY at the binary ` +
+				`inside @sysce/estrogen-<os>-<cpu>, or unset it.`,
+		);
+	}
+	const childEnv = { ...env, [LAUNCHER_DEPTH_ENV]: String(depth + 1) };
+	const fromEnv = env.ESTROGEN_BINARY;
+	if (fromEnv === undefined || fromEnv === '') {
+		return { binary: platformBinaryPath(req), env: childEnv };
+	}
+	if (depth === 0 && !sameFile(fromEnv, launcher)) {
+		return { binary: fromEnv, env: childEnv };
+	}
+	return { binary: platformBinaryPath(req), env: childEnv, ignored: fromEnv };
 }
