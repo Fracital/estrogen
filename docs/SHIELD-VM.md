@@ -71,18 +71,42 @@ does not emit yet. The keys are single characters and a default field is left
 out, to keep the encrypted payload small: `l`=layout, `k`=consts, `f`=functions,
 `m`=mainIndex (omitted when 0); a function is `c`=code, `n`=name, `a`=isAsync,
 `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy, each omitted when false,
-null, or 0. Error labels, the source text V8 prints in a TypeError, sit once
-each in a program-level `L` array, most used first. A function's optional `e`
-string is base64 varints, one per site opcode in code order (`SITE_OPS` in
-`program.rs`: the calls and constructs, `GET_ITERATOR`, `GET_ASYNC_ITERATOR`,
-`YIELD_STAR`, `ARR_SPREAD` and `SUPER_CALL_APPLY`), with trailing zeros cut.
-An entry is 0 for no label, or the label's index in `L` plus one, times 2,
-plus 1 when a message tail follows as its own varint (0 "is not a function",
-1 "is not a constructor", 2 to 7 the iterator forms, 8 a lone spread
-argument). The entries carry no code offsets: the runtime maps them to
-offsets by walking the function's code on its first error, and reads them
-only when one of those instructions throws, to word the TypeError as V8
-does. Object
+null, or 0. Error labels are the source text V8 prints in a TypeError ("a.b(...)
+is not a function"). A function's optional `e` string has one entry per site
+opcode in code order (`SITE_OPS` in `program.rs`: the calls and constructs,
+`GET_ITERATOR`, `GET_ASYNC_ITERATOR`, `YIELD_STAR`, `ARR_SPREAD` and
+`SUPER_CALL_APPLY`), each a varint of 5-bit digits, one character per digit,
+with trailing zero entries cut. An entry is 0 for a site whose label the
+runtime derives from the bytecode, 1 for the typed fallback ("number 1 is not
+a function"), and otherwise 2 plus a stored label's index in the program-level
+`L` array times 2, plus 1 when a message tail follows as its own varint (0 "is
+not a function", 1 "is not a constructor", 2 to 7 the iterator forms, 8 a lone
+spread argument). `L` holds each stored label once, most used first. The
+entries carry no code offsets: the runtime maps them to offsets by walking the
+function's code on its first error, and reads them only when one of those
+instructions throws, to word the TypeError as V8 does.
+
+Most call and construct sites store no label. At build time `derive.rs` walks
+back from each site over the code that pushed the callee and prints it the way
+V8's `CallPrinter` does: a global or property key from the constant pool,
+`this`, `null`, a quoted string or a number constant, `[]` and array literals,
+`(...)` for a nested call, and `(intermediate value)` for a construct or a
+function or class literal. When the result equals the label the compiler
+rendered from the source, the site's entry is 0 and the runtime's
+`makeDeriver` runs the same walk when the site throws. Both walks read each
+opcode's stack effect from one `EFFECTS` string in `runtime.js`. A slot read
+prints its binding's name from the program-level `N` string: per function,
+separated by `|`, per block scope in `ENTER_SCOPE` order (0 is the function
+scope), separated by `;`, the named slots separated by `,`, where a number
+skips that many slots. A binding that a function declaration, or a function or
+class stored straight into it, initializes takes that function's or class's
+name and needs no entry. `N` holds only names that a derived label prints, so
+with callable names dropped a hidden binding name never ships, and a site
+whose label would need one takes the typed fallback. A site the walk cannot
+follow, such as an object or regular expression literal callee, a binary
+expression, or a conditional, keeps its stored label.
+
+Object
 destructuring adds one opcode, `REQUIRE_OBJECT`, whose operand is a label
 constant times 4 plus a form. It checks the value before the first property is
 read, so `const {} = null` and `({ ...r } = null)` throw, and throw before a

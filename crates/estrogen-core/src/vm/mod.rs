@@ -23,6 +23,7 @@
 mod call_site;
 mod compiler;
 mod compress;
+mod derive;
 mod layout;
 pub mod opcodes;
 mod program;
@@ -160,6 +161,72 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
         Ok(program) => Some(program.into_json_string()),
         Err(_) => None,
     }
+}
+
+/// Test support for the error label derivation. Compile `source` as
+/// [`compile_module_json`] does, with import and export declarations allowed,
+/// and return a JS object literal for [`error_label_checker`]: the program
+/// JSON and, for every call, construct and labeled error site, its function,
+/// code offset, the label and tail call_site.rs rendered for it (`null` for
+/// the typed fallback) and how it ships (see `Program::error_site_labels`).
+#[doc(hidden)]
+pub fn error_label_case(source: &str, seed: &str) -> Option<String> {
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
+    if ret
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return None;
+    }
+    let found = stringified::scan(&ret.program, source, true);
+    let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
+    let program =
+        compiler::compile_program(&ret.program, seed, true, module_names, found.sources).ok()?;
+    let sites: Vec<serde_json::Value> = program
+        .error_site_labels()
+        .into_iter()
+        .map(|(f, pc, label, ship)| {
+            let (label, tail) = label.map_or((serde_json::Value::Null, 0), |(l, t)| {
+                (serde_json::Value::from(l), t)
+            });
+            serde_json::json!([f, pc, label, tail, ship.to_string()])
+        })
+        .collect();
+    let sites = serde_json::Value::Array(sites);
+    Some(format!(
+        "{{ program: {}, sites: {sites} }}",
+        program.into_json_string()
+    ))
+}
+
+/// Test support for the error label derivation: a script prelude that binds
+/// `check`, which loads an [`error_label_case`] program into the vendored
+/// runtime without running it, asks the runtime for the label of each listed
+/// site, and returns `count`, the sites by how they ship (`d` derived, `s`
+/// stored, `f` an explicit typed fallback, `n` a typed fallback with no
+/// entry), `wrong`, the number whose label differs from the expected one,
+/// and `bad`, the first 20 of those.
+#[doc(hidden)]
+pub fn error_label_checker() -> String {
+    format!(
+        "const make = {runtime};\n\
+         const check = ({{ program, sites }}) => {{\n\
+         \tmake(program);\n\
+         \tconst count = {{ d: 0, s: 0, f: 0, n: 0 }};\n\
+         \tconst bad = [];\n\
+         \tfor (const [f, pc, label, tail, ship] of sites) {{\n\
+         \t\tcount[label === null && ship === 'd' ? 'n' : ship]++;\n\
+         \t\tconst got = program.f[f].e(pc);\n\
+         \t\tconst want = label === null ? undefined : [label, tail];\n\
+         \t\tif (JSON.stringify(got) !== JSON.stringify(want))\n\
+         \t\t\tbad.push({{ f, pc, ship, want, got }});\n\
+         \t}}\n\
+         \treturn {{ count, wrong: bad.length, bad: bad.slice(0, 20) }};\n\
+         }};\n",
+        runtime = runtime_iife(),
+    )
 }
 
 /// Try to compile a JS chunk to an encrypted VM chunk.

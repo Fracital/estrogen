@@ -793,6 +793,271 @@
 		if (!isObject(result)) throw resultError(result);
 		return result;
 	};
+	// derive:start
+	// A call or construct site whose label the program does not store gets it
+	// rebuilt from the code, by the walk derive.rs ran at build time to leave
+	// it out: back from the failing instruction over the code that pushed the
+	// callee, printed as V8's CallPrinter prints it. A slot read prints its
+	// binding's name from program.N, or the name of the function or class
+	// stored into the binding. It runs only when a site throws.
+	// EFFECTS is each opcode's stack effect for the walk, in OP_NAMES order:
+	// a letter a + pops * 3 + pushes, p for the operand plus one pops, q for
+	// the operand plus two, r for an OBJ_LITERAL's key count. Any other
+	// character stops the walk. A jump counts as one pop.
+	const EFFECTS =
+		'_adf_i_bbbbbb________bbbedbadbeb________aahhhhhhhhhhhhhhhhhhhheeeeehhehhkehdddddd__pqphkhb__bhhbhkhhh_______________eebbh____e_e____eb__be___h___ae_br_b_eee________be';
+	const makeDeriver = (functions, consts, names, opAt) => {
+		const codes = [];
+		const parents = [];
+		const fail = {};
+		const ends = [
+			OP_JMP,
+			OP_ABRUPT_JUMP,
+			OP_RETURN,
+			OP_RETURN_UNDEF,
+			OP_THROW,
+			OP_RETHROW,
+			OP_END_FINALLY,
+		];
+		const jumps = [
+			OP_JMP,
+			OP_JMP_IF_FALSE,
+			OP_JMP_IF_TRUE,
+			OP_JMP_IF_FALSY_KEEP,
+			OP_JMP_IF_TRUTHY_KEEP,
+			OP_JMP_IF_NOT_NULLISH_KEEP,
+			OP_FOR_ITER,
+			OP_PUSH_HANDLER,
+			OP_PUSH_FINALLY,
+			OP_END_FINALLY,
+		];
+		// The site opcodes: the first three take their argument count from
+		// the operand, the last two print a construct's message tail.
+		const sites = [
+			OP_CALL,
+			OP_CALL_METHOD,
+			OP_NEW,
+			OP_CALL_APPLY,
+			OP_CALL_METHOD_APPLY,
+			OP_NEW_APPLY,
+		];
+		let table;
+		// Each instruction with its offset and static scope: ENTER_SCOPE
+		// opens one and EXIT_SCOPE closes it, and an instruction after an
+		// unconditional transfer takes the scope a forward jump to it left.
+		const analyze = (f) => {
+			if (codes[f]) return codes[f];
+			const code = functions[f].c;
+			const a = { op: [], arg: [], pc: [], at: [], sc: [], up: [0], fw: [] };
+			const known = new Map();
+			for (let p = 0, n, cur = 0, dead; p < code.length; p += 1 + n) {
+				n = code[p] & 3;
+				const op = opAt(code[p]);
+				const arg = n ? code[p + 1] : 0;
+				if (dead) cur = known.get(p) ?? cur;
+				dead = ends.includes(op);
+				a.at[p] = a.op.push(op) - 1;
+				a.arg.push(arg);
+				a.pc.push(p);
+				a.sc.push(cur);
+				if (op === OP_ENTER_SCOPE) cur = a.up.push(cur) - 1;
+				else if (op === OP_EXIT_SCOPE) cur = a.up[cur];
+				else if (jumps.includes(op) && arg > p) {
+					if (!known.has(arg)) known.set(arg, cur);
+					a.fw.push([a.at[p], arg]);
+				}
+			}
+			return (codes[f] = a);
+		};
+		// table[f][scope][slot] is a binding's name. N lists, per function and
+		// scope, the shipped slot names; a number skips that many slots. A
+		// binding N leaves out takes the name of the first function or class
+		// stored straight into it. The same pass finds the instruction that
+		// creates each function's closure.
+		const scan = () => {
+			table = names.split('|').map((scopes) =>
+				scopes.split(';').map((list) => {
+					const out = [];
+					let i = 0;
+					for (const t of list.split(','))
+						if (/^\d/.test(t)) i += +t;
+						else if (t) out[i++] = t;
+					return out;
+				}),
+			);
+			functions.forEach((_, f) => {
+				const { op: ops, arg: args, sc, up } = analyze(f);
+				ops.forEach((op, i) => {
+					const arg = args[i];
+					const prev = ops[i - 1];
+					const d = consts[arg];
+					const made =
+						op === OP_MAKE_FUNC
+							? [arg]
+							: op === OP_MAKE_METHOD
+								? [arg >>> 1]
+								: op === OP_BUILD_CLASS || op === OP_BUILD_CLASS_DYN
+									? [d.ctor, ...(d.methods || []), ...(d.fields || [])]
+									: [];
+					for (const k of made) parents[k?.fn ?? k] ??= [f, i];
+					let s = sc[i];
+					let slot = arg;
+					if (op === OP_INIT_SLOT || op === OP_STORE_SLOT) {
+						for (let h = arg >>> 16; h > 0; h--) s = s ? up[s] : NaN;
+						slot &= 0xffff;
+					} else if (op !== OP_DEF_FUNC_SLOT) return;
+					const name =
+						prev === OP_MAKE_FUNC
+							? functions[args[i - 1]]?.n
+							: (prev === OP_BUILD_CLASS || prev === OP_BUILD_CLASS_DYN) &&
+								  op !== OP_DEF_FUNC_SLOT
+								? consts[args[i - 1]]?.name
+								: 0;
+					if (typeof name === 'string' && name)
+						((table[f] ??= [])[s] ??= [])[slot] ??= name;
+				});
+			});
+		};
+		// The name of the binding a slot read reads: hop up the static scope
+		// chain, from a function scope to the scope its closure was created in.
+		const binding = (f, i, addr) => {
+			let a = analyze(f);
+			let s = a.sc[i];
+			for (let h = addr >>> 16; h > 0; h--)
+				if (s) s = a.up[s];
+				else {
+					if (!parents[f]) throw fail;
+					[f, i] = parents[f];
+					a = analyze(f);
+					s = a.sc[i];
+				}
+			return str(table[f]?.[s]?.[addr & 0xffff] || 0);
+		};
+		// The first instruction of the n values instruction k and those before
+		// it leave on the stack. A value does not start inside a scope it
+		// opened, after a POP (that ends a comma or void operand of it), or
+		// where a jump from before lands inside the values, as in a
+		// conditional's else branch.
+		const start = (a, k, n) => {
+			if (!n) return k + 1;
+			const to = a.pc[k + 1];
+			for (let c = 0, o = 0, t = k; t >= 0; t--) {
+				const op = a.op[t];
+				const e = EFFECTS.charCodeAt(op) - 97;
+				const arg = a.arg[t];
+				const from = a.pc[t];
+				c +=
+					e >= 0 && e < 15
+						? (e % 3) - ((e / 3) | 0)
+						: e === 15
+							? -arg
+							: e === 16
+								? -arg - 1
+								: e === 17
+									? 1 - consts[arg].keys.length
+									: NaN;
+				o += op === OP_EXIT_SCOPE ? 1 : op === OP_ENTER_SCOPE ? -1 : 0;
+				if (o < 0) throw fail;
+				if (
+					c === n &&
+					!o &&
+					a.op[t - 1] !== OP_POP &&
+					!a.fw.some(([s, j]) => s < t && j >= from && j <= to)
+				)
+					return t;
+				if (!(c <= n)) throw fail;
+			}
+			throw fail;
+		};
+		const str = (v) => {
+			if (typeof v !== 'string') throw fail;
+			return v;
+		};
+		// The callee of the call or construct i, then its message tail.
+		const callee = (f, a, i, depth) => {
+			const k = sites.indexOf(a.op[i]);
+			return [
+				render(f, a, start(a, i - 1, k < 3 ? a.arg[i] : 1) - 1, depth),
+				+(k % 3 > 1),
+			];
+		};
+		// Print the value instruction i leaves on top of the stack.
+		const render = (f, a, i, depth) => {
+			const op = a.op[i];
+			const arg = a.arg[i];
+			const v = consts[arg];
+			const before = () => render(f, a, i - 1, depth + 1);
+			if (i < 0 || depth > 200) throw fail;
+			switch (op) {
+				case OP_LOAD_GLOBAL:
+				case OP_LOAD_MODULE_GLOBAL:
+					return str(v);
+				case OP_LOAD_SLOT:
+					return binding(f, i, arg);
+				case OP_PUSH_THIS:
+					return 'this';
+				case OP_PUSH_NULL:
+					return 'null';
+				case OP_PUSH_TRUE:
+					return 'true';
+				case OP_PUSH_FALSE:
+					return 'false';
+				case OP_PUSH_CONST:
+					return typeof v === 'number' ? String(v) : '"' + str(v) + '"';
+				case OP_DUP:
+					return before();
+				case OP_GET_PROP:
+					return before() + '.' + str(v);
+				case OP_GET_PRIVATE:
+					return before() + '[' + str(v) + ']';
+				case OP_GET_PROP_DYN: {
+					const s = start(a, i - 1, 1);
+					const key = consts[a.arg[s]];
+					return (
+						render(f, a, s - 1, depth + 1) +
+						(s === i - 1 && a.op[s] === OP_PUSH_CONST && typeof key === 'string'
+							? '.' + key
+							: '[' + before() + ']')
+					);
+				}
+				case OP_CALL:
+				case OP_CALL_METHOD:
+				case OP_CALL_APPLY:
+				case OP_CALL_METHOD_APPLY:
+					return callee(f, a, i, depth + 1)[0] + '(...)';
+				case OP_ARR_EMPTY:
+					return '[]';
+				// An element goes before the closing bracket of the array so far.
+				case OP_ARR_APPEND: {
+					const array = render(f, a, start(a, i - 1, 1) - 1, depth + 1);
+					if (array.at(-1) !== ']') throw fail;
+					return (
+						array.slice(0, -1) + (array === '[]' ? '' : ',') + before() + ']'
+					);
+				}
+				// A construct, and a function or class literal, print nothing of
+				// their own.
+				case OP_NEW:
+				case OP_NEW_APPLY:
+				case OP_MAKE_FUNC:
+				case OP_BUILD_CLASS:
+				case OP_BUILD_CLASS_DYN:
+					return '(intermediate value)';
+			}
+			throw fail;
+		};
+		// The label of the call or construct at pc in function f, with its
+		// message tail, or undefined.
+		return (f, pc) => {
+			try {
+				if (!table) scan();
+				const a = analyze(f);
+				const i = a.at[pc];
+				if (sites.includes(a.op[i])) return callee(f, a, i, 0);
+			} catch {}
+		};
+	};
+	// derive:end
 	const callee = (frame, consts, back, fn) => {
 		if (typeof fn !== 'function') throw siteError(frame, consts, back, fn, 0);
 		return fn;
@@ -3010,10 +3275,12 @@
 				p = q;
 			}
 		}
-		// A function's error sites ship as base64 varints, one per SITE_OPS
-		// opcode in code order (see program.rs): 0 for none, else the rank of
-		// its label in program.L plus one, times 2, plus 1 when a message tail
-		// follows. The function's first error maps them to code offsets.
+		// A function's error sites ship as 5-bit digit varints, one per
+		// SITE_OPS opcode in code order (see program.rs): 0 for a site whose
+		// label is derived from the code, 1 for the typed fallback, else 2
+		// plus the rank of its label in program.L times 2, plus 1 when a
+		// message tail follows. The function's first error maps them to code
+		// offsets; a site past the end of the string is derived.
 		const SITE_OPS = [
 			OP_CALL,
 			OP_CALL_METHOD,
@@ -3029,9 +3296,18 @@
 		];
 		const siteByte = new Uint8Array(tableSize);
 		for (const op of SITE_OPS) siteByte[slots[op]] = 1;
-		for (const d of functions) {
-			const packed = d.e;
-			if (packed === undefined) continue;
+		const opOfByte = [];
+		for (let k = 0; k < tableSize; k++) opOfByte[slots[k]] = k;
+		const derive = makeDeriver(functions, consts, program.N || '', (w) => {
+			const b = w >> 8;
+			return b < tableSize
+				? opOfByte[b]
+				: b < PLAIN_CONST
+					? FUSED[b - tableSize][0]
+					: OP_PUSH_CONST;
+		});
+		functions.forEach((d, f) => {
+			const packed = d.e || '';
 			let byPc;
 			d.e = (pc) => {
 				if (!byPc) {
@@ -3053,12 +3329,17 @@
 						w = code[p];
 						if (!siteByte[w >> 8]) continue;
 						const x = v[n++];
-						if (x) byPc.set(p, [program.L[(x >> 1) - 1], x & 1 ? v[n++] : 0]);
+						if (x)
+							byPc.set(
+								p,
+								x > 1 && [program.L[(x - 2) >> 1], x & 1 ? v[n++] : 0],
+							);
 					}
 				}
-				return byPc.get(pc);
+				const site = byPc.get(pc);
+				return site === undefined ? derive(f, pc) : site || undefined;
 			};
-		}
+		});
 
 		// The class fields are positional, not an options object, so a call
 		// allocates the frame and nothing else.

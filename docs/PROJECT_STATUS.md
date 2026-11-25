@@ -161,9 +161,14 @@ as finished without testing the actual framework integrations.
   (`#p in 1`, a getter-only or setter-only accessor, a private method write).
   `crates/estrogen-core/src/vm/call_site.rs` ports V8's `CallPrinter` and the
   parser's constant folding, so `(1 + 2)()` reads "3 is not a function".
-  Each label sits once in the program's `L` table, and a function's `e`
-  string gives each site opcode the label's index, in code order with no
-  offsets. `tests/vm_error_message_parity.rs` compares the class and exact
+  Most call and construct sites ship no label: the runtime rebuilds it from
+  the bytecode when the site throws, by the walk `vm/derive.rs` runs at build
+  time, with the slot names it prints in the program's `N` string. A label
+  the walk cannot rebuild sits once in the program's `L` table, and a
+  function's `e` string gives each site opcode its source (derived, typed
+  fallback or a stored label), in code order with no offsets. On the vibeOS
+  babel chunk 32128 of 32241 labeled sites derive their label.
+  `tests/vm_error_message_parity.rs` compares the class and exact
   message of 482 cases against native Node, with callable names kept and
   dropped. A chunk that drops callable names also leaves out any label that
   prints a reference to a function or class binding, resolved by scope, so

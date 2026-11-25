@@ -3,9 +3,12 @@
 //! A program is `{ layout, consts, functions, mainIndex }`, compatible with
 //! abulxt's shield runtime (its `ShieldProgram`, minus the module descriptor
 //! estrogen does not emit). A function may have an optional `e` string that
-//! names, for each call, construct and iterator opcode in code order, its
-//! source label in the program's `L` table, for native-style TypeErrors.
-//! estrogen serializes it, then
+//! says, for each call, construct and iterator opcode in code order, where
+//! the label of its native-style TypeError comes from: derived from the
+//! bytecode when the site throws (see derive.rs), the typed
+//! fallback, or a label stored in the program's `L` table. The program's `N`
+//! string holds the slot names the derived labels print. estrogen serializes
+//! it, then
 //! wraps the JSON in its own ChaCha20 pool so the bytecode and the string
 //! constants never ship in the clear. The runtime decodes the pool, JSON-parses
 //! the program, and runs it. See [`super`] and docs/SHIELD-VM.md.
@@ -16,6 +19,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{Map, Value};
 
+use super::derive::{self, Ship};
 use super::layout::Layout;
 
 /// Encode a flat code array as a base64 string of unsigned LEB128 varints. Every
@@ -67,21 +71,30 @@ pub const SITE_OPS: &[&str] = &[
 ];
 
 /// How a program encodes its error sites: which per-build bytes are site
-/// opcodes, every byte's operand count, and each label's rank in the `L`
-/// table, most used first.
+/// opcodes, every byte's operand count, how each site ships (see
+/// [`derive::plan`]), and each stored label's rank in the `L` table, most
+/// used first.
 struct SiteCodec {
     site_byte: [bool; 256],
     arity: [usize; 256],
+    ships: HashMap<(usize, usize), Ship>,
     rank: Vec<u64>,
 }
 
 impl SiteCodec {
-    fn new(layout: &Layout, functions: &[FunctionDef], labels: usize) -> (Self, Vec<usize>) {
+    fn new(
+        layout: &Layout,
+        functions: &[FunctionDef],
+        consts: &[Value],
+        labels: &[String],
+    ) -> (Self, Vec<usize>, String) {
         use super::opcodes::{arity, OP_NAMES};
+        let (ships, names) = derive::plan(layout, functions, consts, labels);
         let mut codec = SiteCodec {
             site_byte: [false; 256],
             arity: [0; 256],
-            rank: vec![0; labels],
+            ships,
+            rank: vec![0; labels.len()],
         };
         for name in OP_NAMES {
             codec.arity[layout.byte_of(name) as usize] = arity(name);
@@ -89,59 +102,61 @@ impl SiteCodec {
         for name in SITE_OPS {
             codec.site_byte[layout.byte_of(name) as usize] = true;
         }
-        let mut uses = vec![0usize; labels];
-        for function in functions {
-            for &(_, site) in &function.error_sites {
-                uses[site >> 4] += 1;
+        let mut uses = vec![0usize; labels.len()];
+        for ship in codec.ships.values() {
+            if let Ship::Stored(label, _) = ship {
+                uses[*label] += 1;
             }
         }
-        let mut order: Vec<usize> = (0..labels).filter(|&l| uses[l] > 0).collect();
+        let mut order: Vec<usize> = (0..labels.len()).filter(|&l| uses[l] > 0).collect();
         order.sort_by(|a, b| uses[*b].cmp(&uses[*a]).then(a.cmp(b)));
         for (rank, &label) in order.iter().enumerate() {
             codec.rank[label] = rank as u64;
         }
-        (codec, order)
+        (codec, order, names)
     }
 
-    /// The `e` string of one function: base64 varints, one per site opcode in
-    /// code order. 0 is a site without a label; otherwise the label's rank
-    /// plus one, times 2, plus 1 when a nonzero message tail follows as its
-    /// own varint. Trailing zero entries are left out.
-    fn encode(&self, function: &FunctionDef) -> Option<String> {
-        if function.error_sites.is_empty() {
-            return None;
-        }
-        let sites: HashMap<usize, usize> = function.error_sites.iter().copied().collect();
+    /// The `e` string of function `index`: 5-bit digit varints, one per site
+    /// opcode in code order. 0 is a site whose label the runtime derives from
+    /// the code (or that has none to derive), 1 a site that takes the typed
+    /// fallback, and otherwise 2 plus the stored label's rank times 2, plus 1
+    /// when a nonzero message tail follows as its own varint. Trailing zero
+    /// entries are left out.
+    fn encode(&self, index: usize, function: &FunctionDef) -> Option<String> {
         let mut bytes = String::new();
         let mut kept = 0;
         let mut pos = 0;
         while pos < function.code.len() {
             let byte = (function.code[pos] as usize) & 0xff;
             if self.site_byte[byte] {
-                match sites.get(&pos) {
-                    Some(&site) => {
-                        let (label, tail) = (site >> 4, (site & 15) as u64);
+                match self.ships.get(&(index, pos)) {
+                    Some(Ship::Stored(label, tail)) => {
+                        let tail = *tail as u64;
                         push_site_digits(
                             &mut bytes,
-                            (self.rank[label] + 1) * 2 + u64::from(tail != 0),
+                            2 + self.rank[*label] * 2 + u64::from(tail != 0),
                         );
                         if tail != 0 {
                             push_site_digits(&mut bytes, tail);
                         }
                         kept = bytes.len();
                     }
-                    None => push_site_digits(&mut bytes, 0),
+                    Some(Ship::Fallback) => {
+                        push_site_digits(&mut bytes, 1);
+                        kept = bytes.len();
+                    }
+                    Some(Ship::Derive) | None => push_site_digits(&mut bytes, 0),
                 }
             } else {
                 debug_assert!(
-                    !sites.contains_key(&pos),
+                    !function.error_sites.iter().any(|&(pc, _)| pc == pos),
                     "estrogen vm: an error site sits on an opcode outside SITE_OPS"
                 );
             }
             pos += 1 + self.arity[byte];
         }
         bytes.truncate(kept);
-        Some(bytes)
+        (!bytes.is_empty()).then_some(bytes)
     }
 }
 
@@ -164,6 +179,10 @@ fn push_site_digits(out: &mut String, mut v: u64) {
         }
     }
 }
+
+/// One error site for [`Program::error_site_labels`]: its function, its
+/// code offset, its expected label and message tail, and how it ships.
+pub type ErrorSiteLabel = (usize, usize, Option<(String, usize)>, char);
 
 /// One compiled function: a flat code array, plus the metadata the runtime uses
 /// to build a closure. The slice emits one function (the module main), but the
@@ -206,10 +225,10 @@ impl FunctionDef {
     /// `r`=isArrow, `g`=isGenerator, `p`=numParams, `s`=isSloppy,
     /// `e`=errorSites, `t`=source, `m`=isMethod. A false flag, a zero param count, and an
     /// absent optional map or name are left out.
-    fn to_json(&self, sites: &SiteCodec) -> Value {
+    fn to_json(&self, index: usize, sites: &SiteCodec) -> Value {
         let mut obj = Map::new();
         obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
-        if let Some(packed) = sites.encode(self) {
+        if let Some(packed) = sites.encode(index, self) {
             obj.insert("e".to_string(), Value::from(packed));
         }
         if let Some(name) = &self.name {
@@ -504,14 +523,28 @@ impl Program {
         // name slots are left out: `l`=layout, `k`=consts, `f`=functions,
         // `m`=mainIndex, `g`=accessor table names, `x`=export names,
         // `i`=imported binding names, `L`=error labels.
-        let (sites, order) = SiteCodec::new(&self.layout, &self.functions, self.labels.len());
+        let (sites, order, names) = SiteCodec::new(
+            &self.layout,
+            &self.functions,
+            &self.consts.entries,
+            &self.labels,
+        );
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
         obj.insert(
             "f".to_string(),
-            Value::Array(self.functions.iter().map(|f| f.to_json(&sites)).collect()),
+            Value::Array(
+                self.functions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| f.to_json(i, &sites))
+                    .collect(),
+            ),
         );
+        if !names.is_empty() {
+            obj.insert("N".to_string(), Value::from(names));
+        }
         if !order.is_empty() {
             obj.insert(
                 "L".to_string(),
@@ -544,6 +577,38 @@ impl Program {
     /// The program serialized to a compact JSON string.
     pub fn into_json_string(self) -> String {
         self.into_json().to_string()
+    }
+
+    /// Every call, construct and labeled error site, by function and code
+    /// offset, with the label and message tail call_site.rs rendered for it
+    /// (`None` for the typed fallback) and how it ships: `d` with no entry,
+    /// so the runtime derives it, `f` with the typed fallback entry, `s` with
+    /// its label stored. Test support: the runtime must find exactly that
+    /// label at each one.
+    pub fn error_site_labels(&self) -> Vec<ErrorSiteLabel> {
+        let consts = &self.consts.entries;
+        let (ships, _) = derive::plan(&self.layout, &self.functions, consts, &self.labels);
+        let deriver = derive::Deriver::new(&self.layout, &self.functions, consts);
+        let mut out = Vec::new();
+        for (f, function) in self.functions.iter().enumerate() {
+            let expected: HashMap<usize, usize> = function.error_sites.iter().copied().collect();
+            let mut pcs = deriver.call_sites(f);
+            pcs.extend(expected.keys());
+            pcs.sort_unstable();
+            pcs.dedup();
+            for pc in pcs {
+                let label = expected
+                    .get(&pc)
+                    .map(|&e| (self.labels[e >> 4].clone(), e & 15));
+                let ship = match ships.get(&(f, pc)) {
+                    Some(Ship::Stored(..)) => 's',
+                    Some(Ship::Fallback) => 'f',
+                    Some(Ship::Derive) | None => 'd',
+                };
+                out.push((f, pc, label, ship));
+            }
+        }
+        out
     }
 
     /// The set of opcode names the program's bytecode actually references. Walk

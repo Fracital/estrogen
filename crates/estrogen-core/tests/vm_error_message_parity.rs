@@ -10,7 +10,10 @@
 //! cover each expression form the VM labels and the forms V8 reports by type.
 use std::{fs, process::Command, thread};
 
-use estrogen_core::{options::Options, vm::try_compile_chunk_with_kind};
+use estrogen_core::{
+    options::Options,
+    vm::{error_label_case, error_label_checker, try_compile_chunk_with_kind},
+};
 
 /// Each body runs at module top level inside `try`, after [`FIXTURES`]; the
 /// catch records the error. A body may use `await`.
@@ -872,4 +875,53 @@ fn type_error_messages_match_native() {
         }
     }
     assert!(failures.is_empty(), "VM messages differ: {failures:?}");
+}
+
+/// A call or construct the program ships no label for gets its label derived
+/// from the bytecode when it throws. At every site of every case, with names
+/// dropped and kept, the runtime must find the label call_site.rs rendered,
+/// or none where it rendered none.
+#[test]
+fn derived_labels_match_call_site_rendering() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("SKIP: Node unavailable");
+        return;
+    }
+    let mut script = error_label_checker();
+    script.push_str("const cases = [\n");
+    for (name, body) in CASES {
+        let source = format!("{FIXTURES}{body}{EPILOGUE}");
+        for (mode, source) in [
+            ("dropped", source.clone()),
+            ("kept", format!("{KEEP_NAMES}{source}")),
+        ] {
+            let case = error_label_case(&source, "error-message-native-parity")
+                .unwrap_or_else(|| panic!("{name} does not compile"));
+            let tag = serde_json::to_string(&format!("{name} {mode}")).unwrap();
+            script.push_str(&format!("\t[{tag}, {case}],\n"));
+        }
+    }
+    script
+        .push_str("];\nconsole.log(JSON.stringify(cases.map(([name, c]) => [name, check(c)])));\n");
+    let (ok, stdout, stderr) = node(&script, "derived-labels");
+    assert!(ok, "label check failed: {stderr}");
+    let results: Vec<(String, serde_json::Value)> =
+        serde_json::from_str(&stdout).expect("label check output");
+    let mut total = std::collections::BTreeMap::<String, u64>::new();
+    let mut wrong = Vec::new();
+    for (name, result) in results {
+        for (ship, n) in result["count"].as_object().expect("counts") {
+            *total.entry(ship.clone()).or_default() += n.as_u64().unwrap_or(0);
+        }
+        if result["wrong"] != 0 {
+            wrong.push(format!("{name}: {}", result["bad"]));
+        }
+    }
+    eprintln!("sites by how they ship: {total:?}");
+    assert!(total["d"] > 0, "no site derives its label");
+    assert!(
+        wrong.is_empty(),
+        "derived labels differ:\n{}",
+        wrong.join("\n")
+    );
 }
