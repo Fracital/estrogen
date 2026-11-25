@@ -137,6 +137,25 @@ as finished without testing the actual framework integrations.
   `tests/vm_async_generator_parity.rs` compares 163 cases with native Node 24,
   logging every `next`, `throw` and `return` call, every finally entry and a
   chain of microtask ticks, and asserts none declines.
+- The pruned runtime each VM chunk inlines no longer grows with features the
+  chunk does not use. At 0a17913 every chunk carried the sync generator,
+  async function and async generator drivers, `buildClass`, the async
+  iterator helpers, the label walk, every inline `runFrame` case and the
+  opcode declaration, whatever its program held. Program features now gate
+  them beside opcodes (`FEATURES` in `vm/program.rs`): a driver goes with
+  its function kind, the label walk with a derived label, the site decoder
+  with a shipped `e` string, and the classic, import and export wrapper
+  parts with the options the wrapper passes. `// Pruned with` markers work
+  at any depth and take `A+B` for a fused pair, and `inline_opcodes`
+  replaces each `OP_` binding with its number. The website2 classic script
+  `CwGSY61x.js` (326 bytes) comes out at 20906 bytes, down from 35660 at
+  0a17913 and 27961 at 0.5.7, all with the same seed; the vibeOS babel chunk
+  comes out at 1214015 bytes, down from 1225750. Its babel still transforms
+  a test input to the same output as the unprotected chunk.
+  `tests/vm_runtime_pruning.rs` runs one program per gated part through the
+  chunk's own pruned runtime against native Node, and
+  `no_pruned_runtime_reads_a_dropped_helper` checks that no kept part reads
+  a dropped one. See docs/SHIELD-VM.md.
 - Orphan `.map` assets are removed from served builds, and `--check` detects
   leftover maps. Private source maps must be outside the dist directory; that
   path is validated before rewriting any files. Filenames with spaces already

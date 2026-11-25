@@ -246,20 +246,78 @@ line of short names, with no comments, no opcode names, and nothing that spells
 The runtime is also tree-shaken per chunk. `runtime.js` defines a handler for
 every opcode, but a chunk dispatches only the opcodes its bytecode references, so
 each unused `HANDLERS[...]` assignment is weight in a prefix every VM chunk
-inlines. `Program::used_opcode_names` walks every function's code, maps each
-per-build byte back to its stable opcode through the layout, and collects the set
-the chunk actually uses; `prune_handlers` removes the assignment for every other
-opcode from the runtime source before `mangle_minify`. This is safe because the
-dispatch table fills a byte only when its handler is defined
+inlines. `Program::into_chunk_parts` returns the program JSON and the set of names
+the chunk reaches: every opcode its code dispatches (`used_opcode_names` walks each
+function's code and maps each per-build byte back to its stable opcode through the
+layout), and the features in `program.rs` `FEATURES`, which name the parts a
+program reaches through what it holds rather than through one opcode:
+
+| Feature           | Added when                             | Keeps                                    |
+| ----------------- | -------------------------------------- | ---------------------------------------- |
+| `GENERATOR`       | a function is a generator              | the generator driver, its prototypes     |
+| `ASYNC_FUNCTION`  | a function, arrow or the main is async | the async driver and prototype           |
+| `ASYNC_GENERATOR` | a function is an async generator       | its driver, `awaitValue`, its prototypes |
+| `SITES`           | a function ships an `e` string         | the site entry decoder, `SITE_OPS`       |
+| `DERIVE`          | a site leaves its label to the walk    | `makeDeriver` and `EFFECTS`              |
+| `CLASSIC`         | the chunk is a classic script          | the accessor table and its global paths  |
+| `IMPORTS`         | the module imports bindings            | the read-only import overlay             |
+| `EXPORTS`         | the module exports names               | the export slot table                    |
+
+Each tagged constant kind `decodeConst` reads has one more, `CONST_N`,
+`CONST_RE`, `CONST_BI`, `CONST_KEYS`, `CONST_UTF16` and `CONST_TPL`, added when
+the pool holds a constant with that tag, including a cooked string inside a
+template. A driver goes with the function kind, not with an opcode, so an async function
+with no `await` and a generator that never yields still get theirs. `compile_chunk`
+adds `CLASSIC`, `IMPORTS` and `EXPORTS` under the same conditions the wrapper
+passes `env`, `imports` and `exports`.
+
+`prune_handlers` removes the assignment for every opcode not in the set from the
+runtime source before `mangle_minify`. This is safe because the dispatch table
+fills a byte only when its handler is defined
 (`if (handler) handlers[byte] = handler`), so a removed handler leaves a trap
-slot, and a trap byte never appears in a code this program runs. A helper
-statement that only some handlers call follows a `// Pruned with <opcodes>`
-line and is removed with them when the chunk uses none of the named opcodes;
-the `super` helpers (`superBase`, `superPut` and the failed-write text) work
-this way. A small chunk
-keeps a handful of handlers instead of all of them; `a_small_chunk_ships_a_pruned_runtime`
-asserts a tiny chunk's whole output is smaller than the full runtime alone and
-still runs in node.
+slot, and a trap byte never appears in a code this program runs. Any other part
+that only some chunks reach follows a `// Pruned with <names>` line and is
+removed when the set holds none of the names. A name joined with `+`, as in
+`SEQ+JMP_IF_FALSE`, counts only when every part is in the set. A marker can sit
+at any depth: it removes the statement or `case` clause after it, which is its
+first line, every line indented deeper, and each line back at its depth that
+closes a bracket the statement opened. The markers cover the `super` and class
+helpers, `buildClass`, the three drivers and the yield* support inside the sync
+and async generator drivers (`YIELD_STAR`), the iterator helpers (`openIterator`,
+`step`, `asyncFromSync`, `asyncIteratorRecord` and the protocol checks), the
+label walk and its cases for `GET_PRIVATE`, `GET_PROP_DYN`, `ARR_EMPTY` and
+`ARR_APPEND`, the call and construct error helpers, and each inline case in
+`runFrame`, which goes with its opcode, or with both opcodes of a fused pair. A
+kept part never names a dropped one: `no_pruned_runtime_reads_a_dropped_helper`
+prunes the runtime with no names, with each name alone and with each `+` name's
+parts, and asserts the result reads no free name the full runtime does not.
+Whether a part is kept only grows with the set, so those sets cover every part's
+smallest one. `every_marker_name_is_an_opcode_or_a_feature` catches a misspelled
+name, which would prune its part from every chunk.
+
+Before mangling, `inline_opcodes` replaces each `OP_<name>` binding with its
+stable index and drops the declaration that counts them out. The mangler would
+keep all of those bindings, 1159 bytes in a small chunk, though a chunk reads
+only the few its kept code names. The shared runtime gets the same rewrite.
+
+On the website2 classic script `CwGSY61x.js`, 326 bytes of source, the pruned
+runtime is 18390 bytes. The parts pruned from it, with the bytes each would add
+back: the three drivers 4787, `buildClass` 3388, the iterator helpers 1946, the
+inline cases 1651, the opcode declaration 1159, the small error and slot helpers
+768, the module wrapper parts 495, the constant tags 492 and the label walk's
+cases 298. A chunk with no derived label also drops the label walk, 2855 bytes,
+and one with no site entries the decoder, 391 more.
+
+`tests/vm_runtime_pruning.rs` runs one small program per part through the
+chunk's own pruned runtime in Node and compares it with the same program run
+natively: a generator, an async function with no `await`, an async generator,
+`for await`, `yield*`, spread, destructuring, a call that throws with a derived
+label, one that throws with a stored label, a class, tagged constants, a classic
+script, a module with imports, and a program that uses most of these at once.
+Each case also asserts the features it reaches and the ones it does not, so a
+case cannot pass by keeping the part it is meant to test away from the pruner.
+`a_small_chunk_ships_a_pruned_runtime` asserts a tiny chunk's whole output is
+smaller than the full runtime alone and still runs in node.
 
 `embedded_runtime_has_no_comments` proves the embedded runtime has no comments,
 is one line with no run of two or more spaces, and still loads in node.
@@ -1097,8 +1155,8 @@ does, is still a large amount of further work. In rough dependency order:
 ## Shared runtime (`--shared-runtime`)
 
 A VM chunk inlines its own runtime, pruned to the opcodes it uses but still the
-bulk of a small chunk: a one-line `export const a = 1 + 2;` compiles to about
-13.5 KB, almost all runtime. A directory of many VM chunks repeats it many times.
+bulk of a small chunk: a one-line `export const a = 1 + 2;` compiles to 13876
+bytes, almost all runtime. A directory of many VM chunks repeats it many times.
 
 `--shared-runtime` (the `shared_runtime` option, off by default) emits the full
 runtime once as a module at the dist root, exporting the factory as `V`. Its

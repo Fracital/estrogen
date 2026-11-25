@@ -133,6 +133,25 @@ fn unresolved_names(source: &str) -> HashSet<String> {
 /// outside the subset. Used by the end-to-end tests, which run the JSON through
 /// the vendored runtime and compare to native `eval`.
 pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
+    compile_standalone(source, seed).map(program::Program::into_json_string)
+}
+
+/// Test support for runtime pruning: the opcode and feature names a chunk
+/// compiled from `source` passes `prune_handlers`, sorted, for the program
+/// [`compile_module_json`] compiles. The parts the wrapper adds for a classic
+/// script, imports or exports are not among them.
+#[doc(hidden)]
+pub fn program_features(source: &str, seed: &str) -> Option<Vec<&'static str>> {
+    let mut names: Vec<&'static str> = compile_standalone(source, seed)?
+        .into_chunk_parts()
+        .1
+        .into_iter()
+        .collect();
+    names.sort_unstable();
+    Some(names)
+}
+
+fn compile_standalone(source: &str, seed: &str) -> Option<program::Program> {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
     if ret
@@ -157,10 +176,7 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
     }
     let found = stringified::scan(&ret.program, source, true);
     let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
-    match compiler::compile_program(&ret.program, seed, true, module_names, found.sources) {
-        Ok(program) => Some(program.into_json_string()),
-        Err(_) => None,
-    }
+    compiler::compile_program(&ret.program, seed, true, module_names, found.sources).ok()
 }
 
 /// Test support for the error label derivation. Compile `source` as
@@ -364,10 +380,6 @@ fn compile_chunk(
             plain_names.push(name.clone());
         }
     }
-    // Which opcode handlers this chunk needs, computed before the program is
-    // consumed into JSON, so the emitted runtime drops the handlers it never
-    // dispatches.
-    let used = program.used_opcode_names();
     // The accessor table and the exports object are indexed by position, so
     // the wrapper never writes a global or export name as a plain key; the
     // program, which ships encrypted, maps each position to its name.
@@ -388,7 +400,21 @@ fn compile_chunk(
         .iter()
         .map(|name| program.consts.add_str(name))
         .collect();
-    let json = program.into_json_string();
+    // Which runtime parts this chunk reaches, its opcode handlers and the
+    // drivers and helpers its functions need, so the emitted runtime drops
+    // the rest.
+    let (json, mut used) = program.into_chunk_parts();
+    // The parts the wrapper reaches through the options it passes, under the
+    // same conditions emit_chunk and emit_classic_shell pass them.
+    if module.classic.is_some() {
+        used.insert(program::CLASSIC);
+    }
+    if !imports.bindings.is_empty() {
+        used.insert(program::IMPORTS);
+    }
+    if !module.exports.is_empty() {
+        used.insert(program::EXPORTS);
+    }
     let code = emit_chunk(
         &json,
         source,
@@ -547,7 +573,7 @@ fn emit_chunk(
     options: &Options,
     imports: &NativeImports,
     module: &ModuleContext,
-    used_opcodes: &HashSet<&'static str>,
+    features: &HashSet<&'static str>,
     shared_import: Option<&str>,
 ) -> Result<std::result::Result<(String, ChunkShape), String>> {
     let mut keys = FileKeys::new(options, source.as_bytes())?;
@@ -760,7 +786,7 @@ fn emit_chunk(
         }
         None => (
             String::new(),
-            format!("const {vm_name}={};", runtime_iife_pruned(used_opcodes)),
+            format!("const {vm_name}={};", runtime_iife_pruned(features)),
         ),
     };
     let shape = ChunkShape {
@@ -1139,7 +1165,7 @@ pub fn runtime_iife() -> String {
     static CACHE: OnceLock<String> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let printed = mangle_minify(RUNTIME_JS);
+            let printed = mangle_minify(&inline_opcodes(RUNTIME_JS));
             // `runtime.js` is a single expression statement; drop the trailing
             // `;` (and any surrounding whitespace) so the chunk can bind the
             // expression directly.
@@ -1148,66 +1174,50 @@ pub fn runtime_iife() -> String {
         .clone()
 }
 
-/// The runtime for one chunk, with the opcode handlers it never dispatches
-/// removed before mangling. The full runtime defines a handler for every
-/// opcode, but a chunk uses only a fraction, so each unused `HANDLERS[...]`
-/// assignment is pure weight in the prefix every VM chunk inlines. Removing them
-/// is safe: the dispatch table fills a byte only when its handler is defined
-/// (`if (handler) handlers[byte] = handler`), so a removed handler leaves a trap
-/// slot, and a trap byte never appears in a code this program runs. Not cached,
-/// because the kept set differs per chunk; the full `runtime_iife` stays for the
-/// tests that run every program through one runtime.
-fn runtime_iife_pruned(used_opcodes: &HashSet<&'static str>) -> String {
-    let pruned = prune_handlers(RUNTIME_JS, used_opcodes);
-    let printed = mangle_minify(&pruned);
+/// The runtime for one chunk, with the parts it never reaches removed before
+/// mangling. `features` holds the opcode names the program dispatches and the
+/// [`program::FEATURES`] names it needs, such as a function kind's driver. The
+/// full runtime defines a handler for every opcode, but a chunk uses only a
+/// fraction, so each unused `HANDLERS[...]` assignment is pure weight in the
+/// prefix every VM chunk inlines. Removing them is safe: the dispatch table
+/// fills a byte only when its handler is defined (`if (handler)
+/// handlers[byte] = handler`), so a removed handler leaves a trap slot, and a
+/// trap byte never appears in a code this program runs. Not cached, because
+/// the kept set differs per chunk; the full `runtime_iife` stays for the tests
+/// that run every program through one runtime.
+fn runtime_iife_pruned(features: &HashSet<&'static str>) -> String {
+    let pruned = prune_handlers(RUNTIME_JS, features);
+    let printed = mangle_minify(&inline_opcodes(&pruned));
     printed.trim().trim_end_matches(';').trim_end().to_string()
 }
 
 /// Remove each `HANDLERS[OP_X] = ...` statement whose opcode the chunk does not
-/// use. The handlers are top-level statements in the runtime IIFE at a single
-/// tab of indentation: a single-line form (`\tHANDLERS[OP_X] = ...;`) and a
-/// block form that opens with `{` and closes on a line that is exactly `\t};`,
-/// because a handler body is indented deeper. Nothing else in the runtime
-/// matches `\tHANDLERS[OP_`, so this touches only handler assignments and the
-/// helpers marked `\t// Pruned with <opcodes>`, which go with their handlers.
-fn prune_handlers(src: &str, used_opcodes: &HashSet<&'static str>) -> String {
+/// use, and each statement marked `// Pruned with <names>` when none of the
+/// names is in `features`. The handlers are top-level statements in the
+/// runtime IIFE at a single tab of indentation, and nothing else in the
+/// runtime starts with `\tHANDLERS[OP_`. A marker can sit at any depth: it
+/// names the helpers, `case` clauses, branches and drivers that only some
+/// opcodes or function kinds reach. A name joined with `+`, as in
+/// `LT+JMP_IF_FALSE`, counts only when every part is used.
+fn prune_handlers(src: &str, features: &HashSet<&'static str>) -> String {
     let lines: Vec<&str> = src.lines().collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        // A helper only some handlers call follows a `\t// Pruned with A B`
-        // line naming them, and goes when none of them is used. It is one
-        // statement: a single line ending in `;`, or a block that closes on
-        // a line that is exactly `\t};`.
-        if let Some(names) = line.strip_prefix("\t// Pruned with ") {
-            if !names.split(' ').any(|name| used_opcodes.contains(name)) {
-                i += 1;
-                if i < lines.len() && !lines[i].trim_end().ends_with(';') {
-                    while i < lines.len() && lines[i] != "\t};" {
-                        i += 1;
-                    }
-                }
-                i += 1;
+        let body = line.trim_start_matches('\t');
+        let depth = line.len() - body.len();
+        if let Some(names) = body.strip_prefix("// Pruned with ") {
+            let kept = names
+                .split(' ')
+                .any(|name| name.split('+').all(|part| features.contains(part)));
+            if !kept {
+                i = statement_end(&lines, i + 1, depth);
                 continue;
             }
         }
         match handler_opcode(line) {
-            Some(name) if !used_opcodes.contains(name) => {
-                if line.trim_end().ends_with("};") {
-                    // Single-line form: the whole assignment is this one line.
-                    i += 1;
-                } else {
-                    // Multi-line form, whether the first line opens the body (`{`)
-                    // or a multi-line parameter list (`(`). Drop through the one
-                    // line that is exactly `\t};`, which closes the statement.
-                    i += 1;
-                    while i < lines.len() && lines[i] != "\t};" {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
+            Some(name) if !features.contains(name) => i = statement_end(&lines, i, 1),
             _ => {
                 out.push(line);
                 i += 1;
@@ -1215,6 +1225,39 @@ fn prune_handlers(src: &str, used_opcodes: &HashSet<&'static str>) -> String {
         }
     }
     out.join("\n")
+}
+
+/// The index just past the statement or `case` clause that starts at
+/// `lines[start]`, indented `depth` tabs. Prettier writes the runtime, so a
+/// statement is its first line plus every line indented deeper (or blank),
+/// plus each line back at `depth` that closes a bracket the statement opened
+/// (`};`, `) => {`, `} else {`), and the deeper lines after such a line when
+/// it opens another. A clause or statement after it starts at `depth` with
+/// something other than a closing bracket, and an enclosing block closes at
+/// a smaller depth, so neither is taken.
+fn statement_end(lines: &[&str], start: usize, depth: usize) -> usize {
+    let deeper = |line: &str| {
+        line.trim().is_empty() || line.len() - line.trim_start_matches('\t').len() > depth
+    };
+    let mut i = start + 1;
+    loop {
+        while i < lines.len() && deeper(lines[i]) {
+            i += 1;
+        }
+        let Some(line) = lines.get(i) else {
+            return i;
+        };
+        let body = &line[depth.min(line.len())..];
+        if line.len() - line.trim_start_matches('\t').len() == depth
+            && body.starts_with(['}', ')', ']'])
+        {
+            i += 1;
+            if body.ends_with(['{', '(', '[']) {
+                continue;
+            }
+        }
+        return i;
+    }
 }
 
 /// The opcode name of a `\tHANDLERS[OP_<name>] = ...` assignment line, without
@@ -1228,6 +1271,48 @@ fn handler_opcode(line: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Replace each `OP_<name>` binding with its stable index, and drop the
+/// declaration that counts them out. The mangler would keep every one of
+/// those bindings, about 1.1 KB in each chunk, though a chunk reads only the
+/// few its kept code names. The numbers are the ones the `_n++` counter
+/// gives, in the declaration's own order, so the runtime behaves the same.
+fn inline_opcodes(src: &str) -> String {
+    let start = src
+        .find("\tlet _n = 0;\n")
+        .expect("runtime.js declares the opcode counter");
+    let end = src[start..]
+        .find("_n++;\n")
+        .map(|at| start + at + "_n++;\n".len())
+        .expect("runtime.js ends the opcode declaration");
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for entry in src[start..end].split(',') {
+        if let Some(at) = entry.find("OP_") {
+            let name = entry[at..].split(' ').next().unwrap_or_default();
+            let next = index.len();
+            index.insert(name, next);
+        }
+    }
+    let mut out = String::with_capacity(src.len());
+    let rest = format!("{}{}", &src[..start], &src[end..]);
+    let bytes = rest.as_bytes();
+    let ident = |b: u8| b == b'_' || b == b'$' || b.is_ascii_alphanumeric();
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i..].starts_with("OP_") && (i == 0 || !ident(bytes[i - 1])) {
+            let len = rest[i..].bytes().take_while(|&b| ident(b)).count();
+            if let Some(n) = index.get(&rest[i..i + len]) {
+                out.push_str(&n.to_string());
+                i += len;
+                continue;
+            }
+        }
+        let c = rest[i..].chars().next().expect("a char boundary");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// Mangle every binding in a self-contained JS source and print it minified,
@@ -1294,4 +1379,168 @@ fn layout_seed(options: &Options, source: &str) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every name a `// Pruned with` marker uses, each part of a `+` name on
+    /// its own, with the `+` names whole.
+    fn marker_names() -> (HashSet<&'static str>, Vec<Vec<&'static str>>) {
+        let mut names = HashSet::new();
+        let mut joined = Vec::new();
+        for line in RUNTIME_JS.lines() {
+            let Some(list) = line.trim_start().strip_prefix("// Pruned with ") else {
+                continue;
+            };
+            for name in list.split(' ') {
+                let parts: Vec<&str> = name.split('+').collect();
+                names.extend(parts.iter().copied());
+                if parts.len() > 1 {
+                    joined.push(parts);
+                }
+            }
+        }
+        (names, joined)
+    }
+
+    /// A marker names an opcode or a program feature. A misspelled name is
+    /// never in a chunk's set, so it would prune its part from every chunk.
+    #[test]
+    fn every_marker_name_is_an_opcode_or_a_feature() {
+        let (names, _) = marker_names();
+        for name in names {
+            assert!(
+                opcodes::OP_NAMES.contains(&name) || program::FEATURES.contains(&name),
+                "runtime.js prunes with unknown name {name}"
+            );
+        }
+        for feature in program::FEATURES {
+            assert!(
+                !opcodes::OP_NAMES.contains(feature),
+                "feature {feature} is also an opcode name"
+            );
+        }
+    }
+
+    /// No pruned runtime reads a name the full runtime does not, so no kept
+    /// part refers to a helper that went with a part the chunk dropped.
+    /// Whether a part is kept only grows with the set, so the empty set, each
+    /// name alone and each `+` name's parts together reach every part's
+    /// smallest set: a reference that resolves there resolves in any larger
+    /// set too.
+    #[test]
+    fn no_pruned_runtime_reads_a_dropped_helper() {
+        let full = unresolved_names(&inline_opcodes(RUNTIME_JS));
+        let (_, joined) = marker_names();
+        let mut sets: Vec<HashSet<&'static str>> = vec![HashSet::new()];
+        for name in opcodes::OP_NAMES.iter().chain(program::FEATURES) {
+            sets.push(HashSet::from([*name]));
+        }
+        for parts in joined {
+            sets.push(parts.into_iter().collect());
+        }
+        let mut failures = Vec::new();
+        for set in sets {
+            let pruned = inline_opcodes(&prune_handlers(RUNTIME_JS, &set));
+            let mut extra: Vec<String> = unresolved_names(&pruned)
+                .into_iter()
+                .filter(|name| !full.contains(name))
+                .collect();
+            extra.sort();
+            if !extra.is_empty() {
+                let mut set: Vec<&str> = set.into_iter().collect();
+                set.sort();
+                failures.push(format!("with {set:?} the pruned runtime reads {extra:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// The marker removes the one statement or clause after it at its own
+    /// depth, whatever its shape, and leaves the next one.
+    #[test]
+    fn a_marker_removes_exactly_its_statement() {
+        let src = "\
+\t// Pruned with ADD
+\tconst one = 1;
+\tconst two = 2;
+\t// Pruned with ADD
+\tconst f = (
+\t\ta,
+\t) => {
+\t\treturn a;
+
+\t\t// a blank line and a comment inside
+\t};
+\tconst three = 3;
+\t\tswitch (x) {
+\t\t\t// Pruned with SUB
+\t\t\tcase 1:
+\t\t\t\ty();
+\t\t\t\tcontinue;
+\t\t\t// Pruned with ADD+SUB
+\t\t\tcase 2:
+\t\t\t\tz();
+\t\t\tcase 3:
+\t\t\t\tw();
+\t\t}
+\t\t// Pruned with SUB
+\t\tif (a) {
+\t\t\tb();
+\t\t} else {
+\t\t\tc();
+\t\t}
+\t\tconst four = 4;
+\tHANDLERS[OP_SUB] = (frame) => {
+\t\tframe.x();
+\t};
+\tHANDLERS[OP_ADD] = (frame) => {};";
+        let pruned = prune_handlers(src, &HashSet::from(["ADD"]));
+        assert_eq!(
+            pruned,
+            "\
+\t// Pruned with ADD
+\tconst one = 1;
+\tconst two = 2;
+\t// Pruned with ADD
+\tconst f = (
+\t\ta,
+\t) => {
+\t\treturn a;
+
+\t\t// a blank line and a comment inside
+\t};
+\tconst three = 3;
+\t\tswitch (x) {
+\t\t\tcase 3:
+\t\t\t\tw();
+\t\t}
+\t\tconst four = 4;
+\tHANDLERS[OP_ADD] = (frame) => {};"
+        );
+        let none = prune_handlers(src, &HashSet::new());
+        assert_eq!(
+            none,
+            "\tconst two = 2;\n\tconst three = 3;\n\t\tswitch (x) {\n\t\t\tcase 3:\n\t\t\t\tw();\n\t\t}\n\t\tconst four = 4;"
+        );
+    }
+
+    /// Inlining the opcode numbers gives each name the value its `_n++`
+    /// counter does, which is its place in opcodes.rs OP_NAMES.
+    #[test]
+    fn inlined_opcodes_are_the_op_names_order() {
+        let start = RUNTIME_JS.find("\tlet _n = 0;").unwrap();
+        let block = &RUNTIME_JS[start..];
+        let block = &block[..block.find("_n++;").unwrap()];
+        let names: Vec<&str> = block
+            .split(',')
+            .filter_map(|entry| entry.find("OP_").map(|at| &entry[at + 3..]))
+            .map(|rest| rest.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(names, opcodes::OP_NAMES);
+        let inlined = inline_opcodes("\tlet _n = 0;\n\tconst\n\t\tOP_HALT = _n++, OP_NOP = _n++;\nx(OP_NOP, OP_HALT, MY_OP_NOP, OP_NOPE);");
+        assert_eq!(inlined, "x(1, 0, MY_OP_NOP, OP_NOPE);");
+    }
 }

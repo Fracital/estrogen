@@ -13,7 +13,7 @@
 //! constants never ship in the clear. The runtime decodes the pool, JSON-parses
 //! the program, and runs it. See [`super`] and docs/SHIELD-VM.md.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -69,6 +69,81 @@ pub const SITE_OPS: &[&str] = &[
     "ARR_SPREAD",
     "SUPER_CALL_APPLY",
 ];
+
+/// A program with a generator function needs the runtime's generator driver.
+pub const GENERATOR: &str = "GENERATOR";
+/// A program with an async function or arrow, or a top-level await, needs the
+/// async driver. A body with no `await` still returns a promise through it.
+pub const ASYNC_FUNCTION: &str = "ASYNC_FUNCTION";
+/// A program with an async generator function needs its driver.
+pub const ASYNC_GENERATOR: &str = "ASYNC_GENERATOR";
+/// A program with a function that ships error site entries (`e`) needs
+/// their decoder.
+pub const SITES: &str = "SITES";
+/// A program with a site whose label the runtime rebuilds from the code
+/// needs the label walk (`makeDeriver` and `EFFECTS`).
+pub const DERIVE: &str = "DERIVE";
+/// A classic script's chunk passes the runtime its accessor table (`env`).
+pub const CLASSIC: &str = "CLASSIC";
+/// A module chunk with imported bindings passes the runtime their getters.
+pub const IMPORTS: &str = "IMPORTS";
+/// A module chunk with exports passes the runtime the object they go to.
+pub const EXPORTS: &str = "EXPORTS";
+/// Each tagged constant kind decodeConst reads, by its `$` tag, with the
+/// name of the runtime part that decodes it. A program whose pool holds no
+/// constant of a kind ships no decoder for it.
+const CONST_TAGS: &[(&str, &str)] = &[
+    ("n", "CONST_N"),
+    ("re", "CONST_RE"),
+    ("bi", "CONST_BI"),
+    ("keys", "CONST_KEYS"),
+    ("utf16", "CONST_UTF16"),
+    ("tpl", "CONST_TPL"),
+];
+/// The names runtime.js's `// Pruned with` markers use beside opcode names,
+/// for the parts a program reaches by what it contains rather than by one
+/// opcode. None is an opcode name.
+#[cfg(test)]
+pub const FEATURES: &[&str] = &[
+    GENERATOR,
+    ASYNC_FUNCTION,
+    ASYNC_GENERATOR,
+    SITES,
+    DERIVE,
+    CLASSIC,
+    IMPORTS,
+    EXPORTS,
+    "CONST_N",
+    "CONST_RE",
+    "CONST_BI",
+    "CONST_KEYS",
+    "CONST_UTF16",
+    "CONST_TPL",
+];
+
+/// Add the [`CONST_TAGS`] name of a tagged constant, and of each tagged
+/// cooked string inside a template, which decodeConst decodes in turn.
+fn add_const_features(entry: &Value, features: &mut HashSet<&'static str>) {
+    let Some(object) = entry.as_object() else {
+        return;
+    };
+    let Some(tag) = object.get("$").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some((_, name)) = CONST_TAGS.iter().find(|(t, _)| *t == tag) {
+        features.insert(name);
+    }
+    if tag == "tpl" {
+        for cooked in object
+            .get("c")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            add_const_features(cooked, features);
+        }
+    }
+}
 
 /// How a program encodes its error sites: which per-build bytes are site
 /// opcodes, every byte's operand count, how each site ships (see
@@ -519,6 +594,35 @@ pub struct ClassicGlobals {
 impl Program {
     /// The program as its JSON value, the exact shape the runtime consumes.
     pub fn into_json(self) -> Value {
+        self.into_json_parts().0
+    }
+
+    /// The program as a compact JSON string, with the names of the runtime
+    /// parts it reaches: every opcode its bytecode dispatches, and the
+    /// [`FEATURES`] it needs. The chunk's inlined runtime keeps only the parts
+    /// these name (see `prune_handlers` in vm/mod.rs).
+    pub fn into_chunk_parts(self) -> (String, HashSet<&'static str>) {
+        let mut features = self.used_opcode_names();
+        for function in &self.functions {
+            features.insert(match (function.is_generator, function.is_async) {
+                (true, true) => ASYNC_GENERATOR,
+                (true, false) => GENERATOR,
+                (false, true) => ASYNC_FUNCTION,
+                (false, false) => continue,
+            });
+        }
+        for entry in &self.consts.entries {
+            add_const_features(entry, &mut features);
+        }
+        let (json, sites) = self.into_json_parts();
+        features.extend(sites);
+        (json.to_string(), features)
+    }
+
+    /// The JSON value, and the [`FEATURES`] its error sites need: [`SITES`]
+    /// when a function ships site entries, [`DERIVE`] when a site leaves its
+    /// label for the runtime to derive from the code.
+    fn into_json_parts(self) -> (Value, Vec<&'static str>) {
         // Short keys, and the unused version tag, a zero main index and empty
         // name slots are left out: `l`=layout, `k`=consts, `f`=functions,
         // `m`=mainIndex, `g`=accessor table names, `x`=export names,
@@ -529,19 +633,21 @@ impl Program {
             &self.consts.entries,
             &self.labels,
         );
+        let derives = sites
+            .ships
+            .values()
+            .any(|ship| matches!(ship, Ship::Derive));
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
-        obj.insert(
-            "f".to_string(),
-            Value::Array(
-                self.functions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| f.to_json(i, &sites))
-                    .collect(),
-            ),
-        );
+        let functions: Vec<Value> = self
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f.to_json(i, &sites))
+            .collect();
+        let entries = functions.iter().any(|f| f.get("e").is_some());
+        obj.insert("f".to_string(), Value::Array(functions));
         if !names.is_empty() {
             obj.insert("N".to_string(), Value::from(names));
         }
@@ -571,7 +677,11 @@ impl Program {
                 );
             }
         }
-        Value::Object(obj)
+        let features = [(entries, SITES), (derives, DERIVE)]
+            .into_iter()
+            .filter_map(|(needed, name)| needed.then_some(name))
+            .collect();
+        (Value::Object(obj), features)
     }
 
     /// The program serialized to a compact JSON string.

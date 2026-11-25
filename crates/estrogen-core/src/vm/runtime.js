@@ -496,6 +496,7 @@
 			sweep(globalThis);
 		} catch (e) {}
 	}
+	// Pruned with SET_FUNCTION_NAME BUILD_CLASS BUILD_CLASS_DYN
 	function setComputedFunctionName(fn, key, kind) {
 		let keyName = key;
 		if (typeof key === 'symbol') {
@@ -554,6 +555,7 @@
 	// completion through it, so END_FINALLY re-enters here for the next one.
 	// When no handler remains above `stop`, land at `target`, where the compiler
 	// placed a trampoline that exits the leftover scopes and jumps to the loop.
+	// Pruned with ABRUPT_JUMP END_FINALLY
 	function doJump(frame, target, stop) {
 		const handlers = frame.handlers;
 		while (handlers.length > stop) {
@@ -637,21 +639,28 @@
 	// directly. The compiler writes these; decodeConst reverses them.
 	function decodeConst(entry) {
 		if (entry && typeof entry === 'object') {
+			// Each tag goes with the programs whose pool holds one.
+			// Pruned with CONST_N
 			if (entry.$ === 'n') {
 				if (entry.v === 'NaN') return NaN;
 				if (entry.v === 'Inf') return Infinity;
 				if (entry.v === '-Inf') return -Infinity;
 				if (entry.v === '-0') return -0;
 			}
+			// Pruned with CONST_RE
 			if (entry.$ === 're') return new NativeRegExp(entry.s, entry.f);
+			// Pruned with CONST_BI
 			if (entry.$ === 'bi') return BigInt(entry.v);
 			// An OBJ_LITERAL key list, with the template its first run builds.
+			// Pruned with CONST_KEYS
 			if (entry.$ === 'keys') return { keys: entry.k, template: null };
+			// Pruned with CONST_UTF16
 			if (entry.$ === 'utf16') {
 				let text = '';
 				for (const unit of entry.u) text += String.fromCharCode(unit);
 				return text;
 			}
+			// Pruned with CONST_TPL
 			if (entry.$ === 'tpl') {
 				// One frozen strings object per tagged-template site, built once
 				// at load so every evaluation passes the same object. A null
@@ -675,6 +684,7 @@
 	// Slot-based locals: every lexical binding resolves to a (depth, index) pair
 	// at compile time. A scope is { parent, slots: [] }; a slot holds a cell
 	// { v, kind, init }. kind: 0=var, 1=let, 2=const, 3=using.
+	// Pruned with INIT_SLOT LOAD_SLOT STORE_SLOT TYPEOF_SLOT BUILD_CLASS BUILD_CLASS_DYN
 	function scopeAt(scope, depth) {
 		while (depth > 0) {
 			scope = scope.parent;
@@ -686,12 +696,14 @@
 	// A cell in its TDZ holds its name in `v` when the compiler found a read
 	// that can reach it there (see DECLARE_SLOT), so the error names it as V8
 	// does. A cell without one never throws this, or hides a dropped name.
+	// Pruned with LOAD_SLOT STORE_SLOT TYPEOF_SLOT
 	const tdzError = (b) =>
 		new ReferenceError(
 			b.v === undefined
 				? TDZ_READ
 				: "Cannot access '" + b.v + "' before initialization",
 		);
+	// Pruned with PUSH_THIS SUPER_BASE SUPER_GET BUILD_CLASS BUILD_CLASS_DYN
 	const SUPER_FIRST =
 		"Must call super constructor in derived class before accessing 'this' or returning from derived constructor";
 	// A derived-class constructor's `this` is uninitialized until super() runs.
@@ -700,6 +712,7 @@
 	// A frame that holds THIS_TDZ reads the binding its derived constructor
 	// shares with the arrows inside it, so a super() in an arrow binds `this`
 	// for the constructor and for every arrow made before it.
+	// Pruned with PUSH_THIS SUPER_BASE SUPER_GET
 	const thisOf = (frame) => {
 		const d = frame.derived;
 		if (!d || d.t === THIS_TDZ) throw new ReferenceError(SUPER_FIRST);
@@ -709,6 +722,7 @@
 	// Build a real arguments object from the call arguments. Applying a strict
 	// helper with no parameters yields an unmapped arguments object, so the
 	// result has the right length, indices, and iterator and is not an Array.
+	// Pruned with LOAD_ARGUMENTS
 	function buildArguments(args) {
 		'use strict';
 		return function () {
@@ -721,6 +735,7 @@
 	// prints it) and an index into ERROR_TAILS; frame.errorSites(pc) returns
 	// them. A site without a record gets V8's fallback: the value's type, and
 	// the value itself for null, booleans, numbers and strings.
+	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY NEW NEW_APPLY ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const ERROR_TAILS = [
 		' is not a function',
 		' is not a constructor',
@@ -730,6 +745,7 @@
 		' is not async iterable',
 		' is not a function or its return value is not async iterable',
 	];
+	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY NEW NEW_APPLY ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR REQUIRE_OBJECT
 	const callSite = (v) => {
 		const t = typeof v;
 		return v === null
@@ -746,6 +762,7 @@
 	// empty label there stands for the fallback name.
 	// Tail 8 is the last argument of a call or construct spread, which V8
 	// iterates in CallWithSpread with its own messages.
+	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY NEW NEW_APPLY ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const siteError = (frame, consts, back, v, tail) => {
 		const site = frame.errorSites?.(frame.pc - back);
 		let label = callSite(v);
@@ -770,7 +787,9 @@
 		);
 	};
 	// GetIterator(value, sync), with the site's TypeError for a value that has
-	// no callable Symbol.iterator.
+	// no callable Symbol.iterator. This and `step` go with the handlers that
+	// iterate and the generator driver's yield*.
+	// Pruned with ARR_SPREAD GET_ITERATOR YIELD_STAR
 	const openIterator = (frame, consts, value) => {
 		let method;
 		if (
@@ -787,6 +806,7 @@
 	};
 	// One call of an iterator's next (or return) method, with IteratorNext's
 	// checks in V8's words.
+	// Pruned with ARR_SPREAD GET_ITERATOR YIELD_STAR
 	const step = (method, iterator, args = []) => {
 		if (typeof method !== 'function') throw notCallable(method);
 		const result = nativeReflectApply(method, iterator, args);
@@ -803,9 +823,12 @@
 	// EFFECTS is each opcode's stack effect for the walk, in OP_NAMES order:
 	// a letter a + pops * 3 + pushes, p for the operand plus one pops, q for
 	// the operand plus two, r for an OBJ_LITERAL's key count. Any other
-	// character stops the walk. A jump counts as one pop.
+	// character stops the walk. A jump counts as one pop. A chunk with no
+	// derived label ships neither this nor makeDeriver.
+	// Pruned with DERIVE
 	const EFFECTS =
 		'_adf_i_bbbbbb________bbbedbadbeb________aahhhhhhhhhhhhhhhhhhhheeeeehhehhkehdddddd__pqphkhb__bhhbhkhhh_______________eebbh____e_e____eb__be___h___ae_br_b_eee________be';
+	// Pruned with DERIVE
 	const makeDeriver = (functions, consts, names, opAt) => {
 		const codes = [];
 		const parents = [];
@@ -1008,8 +1031,10 @@
 					return before();
 				case OP_GET_PROP:
 					return before() + '.' + str(v);
+				// Pruned with GET_PRIVATE
 				case OP_GET_PRIVATE:
 					return before() + '[' + str(v) + ']';
+				// Pruned with GET_PROP_DYN
 				case OP_GET_PROP_DYN: {
 					const s = start(a, i - 1, 1);
 					const key = consts[a.arg[s]];
@@ -1025,9 +1050,11 @@
 				case OP_CALL_APPLY:
 				case OP_CALL_METHOD_APPLY:
 					return callee(f, a, i, depth + 1)[0] + '(...)';
+				// Pruned with ARR_EMPTY
 				case OP_ARR_EMPTY:
 					return '[]';
 				// An element goes before the closing bracket of the array so far.
+				// Pruned with ARR_APPEND
 				case OP_ARR_APPEND: {
 					const array = render(f, a, start(a, i - 1, 1) - 1, depth + 1);
 					if (array.at(-1) !== ']') throw fail;
@@ -1058,6 +1085,7 @@
 		};
 	};
 	// derive:end
+	// Pruned with CALL CALL_APPLY CALL_METHOD CALL_METHOD_APPLY YIELD_STAR GET_ASYNC_ITERATOR
 	const callee = (frame, consts, back, fn) => {
 		if (typeof fn !== 'function') throw siteError(frame, consts, back, fn, 0);
 		return fn;
@@ -1065,7 +1093,9 @@
 	// Reflect.construct checks IsConstructor before it runs anything, so a
 	// throw from it is either that check or the constructor's own error. A
 	// proxy over the target has [[Construct]] exactly when the target does.
+	// Pruned with NEW NEW_APPLY
 	const CONSTRUCT_TRAP = { construct: () => ({}) };
+	// Pruned with NEW NEW_APPLY
 	const construct = (frame, consts, back, ctor, args) => {
 		if (typeof ctor === 'function')
 			try {
@@ -1100,14 +1130,14 @@
 	};
 	// An object as V8 prints it in a failed write: `#<Ctor>` when it keeps the
 	// default toString and has a named constructor, else its `[object Tag]`.
-	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const dataOf = (o, key) => {
 		for (; o !== null; o = getPrototypeOf(o)) {
 			const d = getOwnDescriptor(o, key);
 			if (d) return d.value;
 		}
 	};
-	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with SUPER_SET SUPER_SET_DYN SUPER_SET_DYN_SLOPPY BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const objectText = (o) => {
 		const ctor = dataOf(o, 'constructor');
 		return dataOf(o, 'toString') === OBJECT_PROTO.toString &&
@@ -1376,6 +1406,7 @@
 			frame.stack.push((value) => `${value}`);
 			return;
 		}
+		// Pruned with CLASSIC
 		if (moduleCtx.env) {
 			frame.stack.push(moduleCtx.env[name][0]());
 			return;
@@ -1400,6 +1431,7 @@
 	) {
 		const name = consts[arg];
 		const v = frame.stack.pop();
+		// Pruned with CLASSIC
 		if (moduleCtx.env) {
 			moduleCtx.env[name][1](v);
 			frame.stack.push(v);
@@ -1426,6 +1458,7 @@
 		moduleCtx,
 	) {
 		const name = consts[arg];
+		// Pruned with CLASSIC
 		if (moduleCtx.env) {
 			frame.stack.push(moduleCtx.env[name][2]());
 			return;
@@ -2228,11 +2261,11 @@
 	// class. V8 skips them in a class constructor's own super()
 	// (FindNonDefaultConstructorOrConstruct), so one is never named in an
 	// error, and a chain that ends at a base one never spreads the arguments.
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const DEFAULT_CTORS = new WeakMap();
 	// IsConstructor with no side effect: a Proxy has [[Construct]] only when
 	// its target does, and its trap answers without running the target.
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const isConstructor = (v) => {
 		if (typeof v !== 'function') return false;
 		try {
@@ -2246,17 +2279,17 @@
 	// holds: no array, Array.prototype or %ArrayIteratorPrototype% has had its
 	// iterator replaced. The runtime checks the two intrinsics it can see, and
 	// like the protector, once either changes the skip stays off.
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const ARRAY_ITER_PROTO = getPrototypeOf([][Symbol.iterator]());
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const ARRAY_VALUES = Array.prototype[Symbol.iterator];
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const ARRAY_NEXT = ARRAY_ITER_PROTO.next;
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	let skipDefaultCtors = true;
 	// GetSuperConstructor of the class F, past the default derived
 	// constructors V8 skips when `skip` is set.
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const superOf = (F, skip) => {
 		let c = getPrototypeOf(F);
 		if (
@@ -2273,7 +2306,7 @@
 	// V8's TypeError for a super() target that is not a constructor. It names
 	// the target by its own name, null when it has none, and the class or
 	// arrow that runs the super() by its name, or `anonymous class`.
-	// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+	// Pruned with BUILD_CLASS BUILD_CLASS_DYN SUPER_CALL SUPER_CALL_APPLY SUPER_FIND
 	const notSuperCtor = (c, by) => {
 		let name = 'null';
 		if (typeof c === 'function') {
@@ -2757,14 +2790,20 @@
 			},
 		});
 	};
-	// The async iterator protocol, shared by for-await-of and async yield*.
+	// The iterator protocol checks, shared by the sync helpers above,
+	// for-await-of and yield*. Each goes with the parts that use it.
+	// Pruned with ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const isObject = (v) =>
 		v !== null && (typeof v === 'object' || typeof v === 'function');
+	// Pruned with ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const resultError = (v) =>
 		new TypeError('Iterator result ' + String(v) + ' is not an object');
+	// Pruned with YIELD_STAR GET_ASYNC_ITERATOR
 	const NO_THROW_METHOD = "The iterator does not provide a 'throw' method.";
+	// Pruned with ARR_SPREAD GET_ITERATOR YIELD_STAR GET_ASYNC_ITERATOR
 	const notCallable = (v) => new TypeError(callSite(v) + ' is not a function');
 	// GetMethod: undefined for null or undefined, a TypeError when not callable.
+	// Pruned with YIELD_STAR GET_ASYNC_ITERATOR
 	const getMethod = (obj, key) => {
 		const method = obj[key];
 		if (method == null) return undefined;
@@ -2772,7 +2811,9 @@
 		return method;
 	};
 	// Await(value): PromiseResolve, which throws at once for a promise whose
-	// `constructor` getter throws, then a reaction a tick later.
+	// `constructor` getter throws, then a reaction a tick later. Only the
+	// async generator driver awaits this way.
+	// Pruned with ASYNC_GENERATOR
 	const awaitValue = (value, onFulfilled, onRejected) => {
 		let promise;
 		try {
@@ -2789,6 +2830,9 @@
 	// is not done closes the sync iterator (AsyncFromSyncIteratorContinuation's
 	// closeOnRejection); return() leaves it be. A method called with no
 	// argument calls the sync method with none, as the spec's "if present" does.
+	// This and asyncIteratorRecord go with for-await-of and an async
+	// generator's yield*.
+	// Pruned with GET_ASYNC_ITERATOR ASYNC_GENERATOR+YIELD_STAR
 	const asyncFromSync = (sync, syncNext) => {
 		// IteratorClose with a throw completion: the pending error wins.
 		const closeOnThrow = () => {
@@ -2875,6 +2919,7 @@
 	// GetIterator(value, async): the async iterator and its next method, read
 	// once, or a sync iterator wrapped as async-from-sync. A missing or
 	// uncallable method throws V8's message for the opcode site.
+	// Pruned with GET_ASYNC_ITERATOR ASYNC_GENERATOR+YIELD_STAR
 	const asyncIteratorRecord = (frame, consts, value) => {
 		const method = value[Symbol.asyncIterator];
 		if (method == null) {
@@ -3061,6 +3106,7 @@
 		// The wrapper passes the accessor table as an array and reads exports by
 		// slot, so it never spells a name; `g` and `x` give each position's name
 		// as a constant index.
+		// Pruned with CLASSIC
 		if (opts.env) {
 			const env = Object.create(null);
 			const names = program.g || [];
@@ -3073,6 +3119,7 @@
 		// overlaid read-only on the global object. An ordinary prototype chain
 		// would copy a free global assignment onto the wrapper rather than write
 		// back to globalThis, so the overlay proxies the real global object.
+		// Pruned with IMPORTS
 		if (opts.imports) {
 			const bindings = Object.create(null);
 			const names = program.i || [];
@@ -3098,6 +3145,7 @@
 					Object.hasOwn(bindings, key) || Reflect.has(target, key),
 			});
 		}
+		// Pruned with EXPORTS
 		if (program.x) {
 			const slots = Object.create(null);
 			for (let i = 0; i < program.x.length; i++) {
@@ -3281,6 +3329,7 @@
 		// plus the rank of its label in program.L times 2, plus 1 when a
 		// message tail follows. The function's first error maps them to code
 		// offsets; a site past the end of the string is derived.
+		// Pruned with SITES
 		const SITE_OPS = [
 			OP_CALL,
 			OP_CALL_METHOD,
@@ -3294,11 +3343,19 @@
 			OP_ARR_SPREAD,
 			OP_SUPER_CALL_APPLY,
 		];
+		// Pruned with SITES
 		const siteByte = new Uint8Array(tableSize);
+		// Pruned with SITES
 		for (const op of SITE_OPS) siteByte[slots[op]] = 1;
+		// A site with no entry gets its label from the walk, or none when
+		// the program derives no label, so its walk would find none.
+		let derive = () => {};
+		// Pruned with DERIVE
 		const opOfByte = [];
+		// Pruned with DERIVE
 		for (let k = 0; k < tableSize; k++) opOfByte[slots[k]] = k;
-		const derive = makeDeriver(functions, consts, program.N || '', (w) => {
+		// Pruned with DERIVE
+		derive = makeDeriver(functions, consts, program.N || '', (w) => {
 			const b = w >> 8;
 			return b < tableSize
 				? opOfByte[b]
@@ -3309,7 +3366,10 @@
 		functions.forEach((d, f) => {
 			const packed = d.e || '';
 			let byPc;
+			// A program whose functions ship no entries finds every label by
+			// the walk, so it decodes none.
 			d.e = (pc) => {
+				// Pruned with SITES
 				if (!byPc) {
 					byPc = new Map();
 					const v = [];
@@ -3336,7 +3396,7 @@
 							);
 					}
 				}
-				const site = byPc.get(pc);
+				const site = byPc?.get(pc);
 				return site === undefined ? derive(f, pc) : site || undefined;
 			};
 		});
@@ -3394,19 +3454,26 @@
 		// one of those kinds inherits from the matching one, so `.constructor`
 		// is AsyncFunction (bare-mux builds its loader that way), `instanceof`
 		// holds, and Object.prototype.toString reports the native tag.
+		// Each goes with the function kind that uses it.
+		// Pruned with ASYNC_FUNCTION
 		const ASYNC_FUNCTION_PROTO = Object.getPrototypeOf(async function () {});
+		// Pruned with GENERATOR
 		const GENERATOR_FUNCTION_PROTO = Object.getPrototypeOf(function* () {});
+		// Pruned with ASYNC_GENERATOR
 		const ASYNC_GENERATOR_FUNCTION_PROTO = Object.getPrototypeOf(
 			async function* () {},
 		);
 		// %GeneratorPrototype% and %AsyncGeneratorPrototype%: a generator
 		// function's own `prototype` inherits from one, and so does each
 		// generator object it returns.
+		// Pruned with GENERATOR
 		const GENERATOR_PROTO = GENERATOR_FUNCTION_PROTO.prototype;
+		// Pruned with ASYNC_GENERATOR
 		const ASYNC_GENERATOR_PROTO = ASYNC_GENERATOR_FUNCTION_PROTO.prototype;
 		// The [[Prototype]] of a generator object: the function's `prototype`
 		// when it is an object, else the intrinsic, as OrdinaryCreateFromConstructor
 		// reads it at call time.
+		// Pruned with GENERATOR ASYNC_GENERATOR
 		function generatorObjectProto(fn, intrinsic) {
 			const p = fn.prototype;
 			return p !== null && (typeof p === 'object' || typeof p === 'function')
@@ -3417,38 +3484,38 @@
 		// `prototype`. A method, accessor or async function is neither; a
 		// generator is not a constructor but has a `prototype` its generator
 		// objects inherit from.
+		// Pruned with GENERATOR ASYNC_GENERATOR
+		function generatorKind(fn, functionProto, proto) {
+			Object.setPrototypeOf(fn, functionProto);
+			Object.defineProperty(fn, 'prototype', {
+				value: Object.create(proto),
+				writable: true,
+				enumerable: false,
+				configurable: false,
+			});
+		}
 		function setFunctionKind(fn, def) {
 			// A function the chunk turns into a string keeps its own source as
 			// its text (`t`), so code that rebuilds it elsewhere still runs.
 			if (typeof def.t === 'string') register(fn, def.t);
 			else setNativeSource(fn);
-			if (def.a || def.g)
-				Object.setPrototypeOf(
+			// Pruned with ASYNC_FUNCTION
+			if (def.a && !def.g) Object.setPrototypeOf(fn, ASYNC_FUNCTION_PROTO);
+			// Pruned with GENERATOR
+			if (def.g && !def.a)
+				generatorKind(fn, GENERATOR_FUNCTION_PROTO, GENERATOR_PROTO);
+			// Pruned with ASYNC_GENERATOR
+			if (def.g && def.a)
+				generatorKind(
 					fn,
-					def.g
-						? def.a
-							? ASYNC_GENERATOR_FUNCTION_PROTO
-							: GENERATOR_FUNCTION_PROTO
-						: ASYNC_FUNCTION_PROTO,
+					ASYNC_GENERATOR_FUNCTION_PROTO,
+					ASYNC_GENERATOR_PROTO,
 				);
-			if (def.g)
-				Object.defineProperty(fn, 'prototype', {
-					value: Object.create(def.a ? ASYNC_GENERATOR_PROTO : GENERATOR_PROTO),
-					writable: true,
-					enumerable: false,
-					configurable: false,
-				});
 			return fn;
 		}
 		function createClosure(def, ctx) {
 			'use strict';
-			const drive = def.g
-				? def.a
-					? makeAsyncGenerator
-					: makeGenerator
-				: def.a
-					? runAsync
-					: runSync;
+			const drive = driverOf(def);
 			// A plain function takes its new.target and home from the call site;
 			// an arrow inherits both from the defining context. A method,
 			// accessor, async function or generator is not a constructor, so its
@@ -3526,8 +3593,11 @@
 		// `keyName` is the property key an anonymous class under a computed
 		// key takes as its name. A derived class's `heritage` value becomes
 		// the [superclass, prototype parent] pair classHeritage checks. `kit`
-		// holds the class helpers (see classKit).
-		function buildClass(
+		// holds the class helpers (see classKit). Only the class handlers call
+		// it, through the argument every handler gets.
+		let buildClass;
+		// Pruned with BUILD_CLASS BUILD_CLASS_DYN
+		buildClass = function (
 			desc,
 			classScope,
 			heritage,
@@ -3565,13 +3635,7 @@
 			// `super` and the class private env, driving async and generator
 			// bodies like any other method.
 			const privFn = (def, home, name) => {
-				const drive = def.g
-					? def.a
-						? makeAsyncGenerator
-						: makeGenerator
-					: def.a
-						? runAsync
-						: runSync;
+				const drive = driverOf(def);
 				const fn = {
 					[name](...args) {
 						return drive(
@@ -3724,13 +3788,7 @@
 			// the class for a static method, so `super` in a static method looks
 			// up the parent class.
 			const conciseFn = (name, def, home) => {
-				const drive = def.g
-					? def.a
-						? makeAsyncGenerator
-						: makeGenerator
-					: def.a
-						? runAsync
-						: runSync;
+				const drive = driverOf(def);
 				const fn = {
 					[name](...args) {
 						return drive(
@@ -3873,7 +3931,7 @@
 				}
 			}
 			return Class;
-		}
+		};
 
 		function callValue(fn, thisArg, args) {
 			if (typeof fn !== 'function')
@@ -3945,6 +4003,9 @@
 		//
 		// The cases below are the INLINE opcodes, each a copy of its HANDLERS
 		// entry: keep the two in step. Every other opcode goes through the table.
+		// A case goes with its opcode, and a fused case with both of its pair,
+		// since infoByByte routes a byte to a case only when those handlers
+		// are kept.
 		//
 		// The loop keeps the program counter in a local. frame.pc is written
 		// before each table handler, which may read or jump it, and read back
@@ -3972,6 +4033,7 @@
 				try {
 					let a, b, v, sc, d;
 					switch ((word >> 2) & 63) {
+						// Pruned with LOAD_SLOT
 						case 1:
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
@@ -3979,6 +4041,7 @@
 							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							continue;
+						// Pruned with STORE_SLOT
 						case 2:
 							v = stack.pop();
 							sc = scope;
@@ -3994,6 +4057,7 @@
 							b.v = v;
 							stack.push(v);
 							continue;
+						// Pruned with INIT_SLOT
 						case 3:
 							v = stack.pop();
 							sc = scope;
@@ -4002,6 +4066,7 @@
 							b.v = v;
 							b.init = true;
 							continue;
+						// Pruned with DECLARE_SLOT
 						case 4:
 							scope.slots[(arg >>> 2) & 0xffff] = {
 								v: consts[Math.floor(arg / 262144) - 1],
@@ -4009,6 +4074,7 @@
 								init: (arg & 3) === 0,
 							};
 							continue;
+						// Pruned with BIND_PARAM
 						case 5:
 							scope.slots[arg >>> 8] = {
 								v: frame.args[arg & 0xff],
@@ -4016,6 +4082,7 @@
 								init: true,
 							};
 							continue;
+						// Pruned with PUSH_CONST
 						case 6:
 							v = consts[arg];
 							stack.push(
@@ -4024,44 +4091,55 @@
 									: v,
 							);
 							continue;
+						// Pruned with PUSH_UNDEF
 						case 7:
 							stack.push(undefined);
 							continue;
+						// Pruned with PUSH_NULL
 						case 8:
 							stack.push(null);
 							continue;
+						// Pruned with PUSH_TRUE
 						case 9:
 							stack.push(true);
 							continue;
+						// Pruned with PUSH_FALSE
 						case 10:
 							stack.push(false);
 							continue;
+						// Pruned with PUSH_THIS
 						case 11:
 							stack.push(
 								frame.thisVal === THIS_TDZ ? thisOf(frame) : frame.thisVal,
 							);
 							continue;
+						// Pruned with POP
 						case 12:
 							stack.pop();
 							continue;
+						// Pruned with DUP
 						case 13:
 							stack.push(stack[stack.length - 1]);
 							continue;
+						// Pruned with GET_PROP
 						case 14:
 							a = stack.pop();
 							stack.push(a[consts[arg]]);
 							continue;
+						// Pruned with GET_PROP_DYN
 						case 15:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a[b]);
 							continue;
+						// Pruned with SET_PROP
 						case 16:
 							v = stack.pop();
 							a = stack.pop();
 							a[consts[arg]] = v;
 							stack.push(v);
 							continue;
+						// Pruned with SET_PROP_DYN
 						case 17:
 							v = stack.pop();
 							b = stack.pop();
@@ -4069,101 +4147,123 @@
 							a[b] = v;
 							stack.push(v);
 							continue;
+						// Pruned with ADD
 						case 18:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a + b);
 							continue;
+						// Pruned with SUB
 						case 19:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a - b);
 							continue;
+						// Pruned with MUL
 						case 20:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a * b);
 							continue;
+						// Pruned with DIV
 						case 21:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a / b);
 							continue;
+						// Pruned with MOD
 						case 22:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a % b);
 							continue;
+						// Pruned with LT
 						case 23:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a < b);
 							continue;
+						// Pruned with GT
 						case 24:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a > b);
 							continue;
+						// Pruned with SEQ
 						case 25:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a === b);
 							continue;
+						// Pruned with SNEQ
 						case 26:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a !== b);
 							continue;
+						// Pruned with BAND
 						case 27:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a & b);
 							continue;
+						// Pruned with BOR
 						case 28:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a | b);
 							continue;
+						// Pruned with BXOR
 						case 29:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a ^ b);
 							continue;
+						// Pruned with SHL
 						case 30:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a << b);
 							continue;
+						// Pruned with SHR
 						case 31:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a >> b);
 							continue;
+						// Pruned with USHR
 						case 32:
 							b = stack.pop();
 							a = stack.pop();
 							stack.push(a >>> b);
 							continue;
+						// Pruned with NOT
 						case 33:
 							stack.push(!stack.pop());
 							continue;
+						// Pruned with JMP
 						case 34:
 							pc = arg;
 							continue;
+						// Pruned with JMP_IF_FALSE
 						case 35:
 							if (!stack.pop()) pc = arg;
 							continue;
+						// Pruned with JMP_IF_TRUE
 						case 36:
 							if (stack.pop()) pc = arg;
 							continue;
+						// Pruned with ENTER_SCOPE
 						case 37:
 							frame.scope = scope = { parent: scope, slots: [] };
 							continue;
+						// Pruned with EXIT_SCOPE
 						case 38:
 							frame.scope = scope = scope.parent;
 							continue;
 						// The FUSED pairs. pc already points at the second
 						// instruction; each case runs it and steps past it.
+						// Pruned with LOAD_SLOT+LOAD_SLOT
 						case 39:
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
@@ -4178,6 +4278,7 @@
 							if (!b.init) throw tdzError(b);
 							stack.push(b.v);
 							continue;
+						// Pruned with LOAD_SLOT+PUSH_CONST
 						case 40:
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
@@ -4187,6 +4288,7 @@
 							stack.push(consts[code[pc + 1]]);
 							pc += 2;
 							continue;
+						// Pruned with LOAD_SLOT+GET_PROP
 						case 41:
 							sc = scope;
 							for (d = arg >>> 16; d > 0; d--) sc = sc.parent;
@@ -4196,6 +4298,7 @@
 							pc += 2;
 							stack.push(b.v[consts[a]]);
 							continue;
+						// Pruned with STORE_SLOT+POP
 						case 42:
 							v = stack.pop();
 							sc = scope;
@@ -4211,37 +4314,44 @@
 							b.v = v;
 							pc += 1;
 							continue;
+						// Pruned with DUP+GET_PROP
 						case 43:
 							a = stack[stack.length - 1];
 							b = code[pc + 1];
 							pc += 2;
 							stack.push(a[consts[b]]);
 							continue;
+						// Pruned with PUSH_CONST+ADD
 						case 44:
 							a = stack.pop();
 							pc += 1;
 							stack.push(a + consts[arg]);
 							continue;
+						// Pruned with LT+JMP_IF_FALSE
 						case 45:
 							b = stack.pop();
 							a = stack.pop();
 							pc = a < b ? pc + 2 : code[pc + 1];
 							continue;
+						// Pruned with SEQ+JMP_IF_FALSE
 						case 46:
 							b = stack.pop();
 							a = stack.pop();
 							pc = a === b ? pc + 2 : code[pc + 1];
 							continue;
+						// Pruned with GT+JMP_IF_FALSE
 						case 47:
 							b = stack.pop();
 							a = stack.pop();
 							pc = a > b ? pc + 2 : code[pc + 1];
 							continue;
+						// Pruned with SNEQ+JMP_IF_FALSE
 						case 48:
 							b = stack.pop();
 							a = stack.pop();
 							pc = a !== b ? pc + 2 : code[pc + 1];
 							continue;
+						// Pruned with PUSH_CONST
 						case 49:
 							stack.push(consts[arg]);
 							continue;
@@ -4283,7 +4393,13 @@
 		// until the next yield or the end. The frame keeps its handler stack
 		// across a yield: throw(e) unwinds it from the yield, and return(v) runs
 		// the pending finally blocks and iterator closes before it completes.
-		function makeGenerator(frame, fn) {
+		// Each driver goes with the function kind it runs, and a driver's
+		// yield* support with the YIELD_STAR opcode, so a chunk ships only the
+		// drivers its functions need. The program marks each function's kind
+		// (`a`, `g`), and Program::into_chunk_parts names the same kinds.
+		let makeGenerator, runAsync, makeAsyncGenerator;
+		// Pruned with GENERATOR
+		makeGenerator = function (frame, fn) {
 			// Bind the parameters now: the compiler ends the prologue with a
 			// yield, so an error in a default throws from the call.
 			runFrame(frame);
@@ -4292,7 +4408,9 @@
 			// The iterator of an active `yield*`, or null, and its next method,
 			// read once. While set, next/throw/return forward to it instead of
 			// the frame.
+			// Pruned with YIELD_STAR
 			let delegate = null;
+			// Pruned with YIELD_STAR
 			let delegateNext;
 
 			// Run the frame to the next suspend. A plain yield yields its value; a
@@ -4306,6 +4424,7 @@
 					throw error;
 				}
 				if (sig.type === SIG_YIELD) return { value: sig.value, done: false };
+				// Pruned with YIELD_STAR
 				if (sig.type === SIG_YIELD_STAR) {
 					// GetIterator throws at the yield*, inside the body. It reads
 					// the delegate's next method once.
@@ -4343,6 +4462,7 @@
 			// missing throw method closes the delegate, then throws. Every error
 			// lands at the yield*, inside the body; a method that is not
 			// callable gets V8's message for the yield* site.
+			// Pruned with YIELD_STAR
 			function driveDelegate(value, mode) {
 				const iterator = delegate;
 				const method = (key) => {
@@ -4381,6 +4501,7 @@
 					if (mode === 'throw') throw value;
 					return { value: mode === 'return' ? value : undefined, done: true };
 				}
+				// Pruned with YIELD_STAR
 				if (delegate) return driveDelegate(value, mode);
 				if (!started && mode !== 'next') {
 					// A throw or return before the body starts never runs it.
@@ -4432,13 +4553,14 @@
 				},
 			};
 			return gen;
-		}
+		};
 
 		// Drive an async frame to a promise. Each burst runs the frame until it
 		// returns, halts, or awaits. On await, the value is resolved and the
 		// frame resumed with the result pushed, or the rejection routed through
 		// its handler stack. A frame that returns or halts settles the promise.
-		function runAsync(frame) {
+		// Pruned with ASYNC_FUNCTION
+		runAsync = function (frame) {
 			return new Promise(function (resolve, reject) {
 				function settle(sig) {
 					if (sig.type === SIG_AWAIT) {
@@ -4471,7 +4593,7 @@
 				}
 				step();
 			});
-		}
+		};
 
 		// Drive an async generator frame. Calling the function returns an async
 		// iterator; each next/throw/return returns a promise and is queued, so
@@ -4484,7 +4606,8 @@
 		// Each await is one PromiseResolve and one reaction, the same ticks the
 		// spec's Await takes, so settlements interleave with other microtasks
 		// as a native async generator's do.
-		function makeAsyncGenerator(frame, fn) {
+		// Pruned with ASYNC_GENERATOR
+		makeAsyncGenerator = function (frame, fn) {
 			// The parameters bind at the call, as in makeGenerator.
 			runFrame(frame);
 			let done = false;
@@ -4492,6 +4615,7 @@
 			let running = false;
 			// The iterator record of an active yield*, or null. While set, each
 			// resumption goes to the delegate instead of the frame.
+			// Pruned with YIELD_STAR
 			let delegate = null;
 			const queue = [];
 
@@ -4553,6 +4677,7 @@
 			// result leaves the yield* with its value, as a normal completion
 			// (next, throw) or a return completion (return). Otherwise the value
 			// is yielded as is, without the await a plain yield adds.
+			// Pruned with YIELD_STAR
 			function forward(value, mode) {
 				const iterator = delegate.iterator;
 				let result;
@@ -4627,6 +4752,7 @@
 			// Resume the frame, then react to how it suspends. Called first for the
 			// queued request, then again after each awaited value settles.
 			function advance(value, mode) {
+				// Pruned with YIELD_STAR
 				if (delegate) {
 					// A return request awaits its value at the yield* first
 					// (AsyncGeneratorUnwrapYieldResumption). A PromiseResolve that
@@ -4705,6 +4831,7 @@
 					awaitValue(sig.value, yielded, (e) => advance(e, 'throw'));
 					return;
 				}
+				// Pruned with YIELD_STAR
 				if (sig.type === SIG_YIELD_STAR) {
 					let record;
 					try {
@@ -4750,7 +4877,17 @@
 				},
 			};
 			return gen;
-		}
+		};
+		// The driver for a function of def's kind. A kind the program has no
+		// function of never reaches here, so its pruned driver is never read.
+		const driverOf = (def) =>
+			def.g
+				? def.a
+					? makeAsyncGenerator
+					: makeGenerator
+				: def.a
+					? runAsync
+					: runSync;
 
 		// A classic script passes `self`, its top-level `this`. With `step`, run
 		// returns a resume function instead of running to the end: each call runs
