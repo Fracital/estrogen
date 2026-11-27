@@ -89,6 +89,11 @@ pub const CLASSIC: &str = "CLASSIC";
 pub const IMPORTS: &str = "IMPORTS";
 /// A module chunk with exports passes the runtime the object they go to.
 pub const EXPORTS: &str = "EXPORTS";
+/// A program whose constant pool is non-empty ships it as one inner blob `kz`,
+/// the `k` array compressed then ChaCha20'd under a per-build key `K`, so
+/// decrypting the outer pool still turns up no readable string. The runtime
+/// keeps the small decryptor that rebuilds `k` before `decodeConst`.
+pub const CONST_ENC: &str = "CONST_ENC";
 /// Each tagged constant kind decodeConst reads, by its `$` tag, with the
 /// name of the runtime part that decodes it. A program whose pool holds no
 /// constant of a kind ships no decoder for it.
@@ -113,6 +118,7 @@ pub const FEATURES: &[&str] = &[
     CLASSIC,
     IMPORTS,
     EXPORTS,
+    CONST_ENC,
     "CONST_N",
     "CONST_RE",
     "CONST_BI",
@@ -635,6 +641,11 @@ impl Program {
         }
         for entry in &self.consts.entries {
             add_const_features(entry, &mut features);
+        }
+        // emit_chunk seals every pool entry under the inner key `K` when the
+        // pool is non-empty, so the chunk keeps the CONST_ENC decryptor.
+        if !self.consts.entries.is_empty() {
+            features.insert(CONST_ENC);
         }
         let (json, sites) = self.into_json_parts();
         features.extend(sites);

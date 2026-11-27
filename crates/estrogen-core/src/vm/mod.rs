@@ -562,6 +562,43 @@ impl NativeImports {
     }
 }
 
+/// Seal the whole constant pool under the inner key, so decrypting the outer
+/// pool still turns up no readable constant. The `k` array is serialized,
+/// LZSS-compressed (so the pool keeps most of the size the compressor saves),
+/// ChaCha20'd with `inner_key` at a zero nonce, and shipped base64 as `kz` with
+/// `k` removed; the key rides in `K` under the outer seal. An empty pool (no
+/// `k`, or `k` empty) is returned unchanged, matching the runtime's `program.kz`
+/// guard. The runtime's CONST_ENC block reverses this into `program.k` before
+/// `decodeConst`.
+fn encrypt_pool(program_json: &str, inner_key: &[u8; 32], inner_key_b64: &str) -> Result<String> {
+    use base64::Engine as _;
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let mut program: serde_json::Value = serde_json::from_str(program_json).map_err(|_| {
+        crate::error::Error::Engine("vm program JSON did not parse for pool sealing")
+    })?;
+    let Some(entries) = program.get("k").and_then(serde_json::Value::as_array) else {
+        return Ok(program_json.to_string());
+    };
+    if entries.is_empty() {
+        return Ok(program_json.to_string());
+    }
+    let pool_json = serde_json::to_vec(entries)
+        .map_err(|_| crate::error::Error::Engine("vm pool did not serialize for sealing"))?;
+    let compressed = compress::compress(&pool_json);
+    let ciphertext = crate::chacha::chacha20_xor(inner_key, &[0u8; 12], &compressed);
+    let obj = program
+        .as_object_mut()
+        .expect("vm program is a JSON object");
+    obj.remove("k");
+    obj.insert(
+        "kz".to_string(),
+        serde_json::Value::from(base64.encode(&ciphertext)),
+    );
+    obj.insert("K".to_string(), serde_json::Value::from(inner_key_b64));
+    serde_json::to_string(&program)
+        .map_err(|_| crate::error::Error::Engine("sealed vm program did not serialize"))
+}
+
 /// Assemble the replacement chunk: the marker, the runtime, the encrypted
 /// program as an estrogen ChaCha20 pool of one entry, and the call that decodes
 /// and runs it, with its shape. `Err` declines a classic script whose global
@@ -583,6 +620,10 @@ fn emit_chunk(
     // the only other top-level name is the pool decoder; draw the helper name
     // first, then the pool, and guard against the astronomically unlikely clash.
     let mut vm_name = keys.decoder_name()?;
+    // The inner key seals every constant-pool entry (CONST_ENC). It is drawn
+    // before the outer pool key and rides in the program's `K` under the outer
+    // seal, so the file carries no second cleartext key beside the pool.
+    let (inner_key, inner_key_b64) = keys.draw_key()?;
     let mut pool = PoolBuilder::new(keys)?;
     let mut pool_name = pool.name().to_string();
     while source.contains(&vm_name) || vm_name == pool_name {
@@ -610,6 +651,10 @@ fn emit_chunk(
     // Pick whichever final size is smallest, falling back to the plain pooled
     // string. A program below the floor never compresses; the saved bytes could
     // not beat even the smaller decoder.
+    // Seal the pool entries under the inner key before any compression, so a
+    // decrypt of the outer pool still yields ciphertext for every constant.
+    let sealed = encrypt_pool(program_json, &inner_key, &inner_key_b64)?;
+    let program_json: &str = &sealed;
     let json_bytes = program_json.as_bytes();
     let lzss = compress::compress(json_bytes);
     let huff = compress::huffman_pack(&lzss);
@@ -1384,6 +1429,101 @@ fn layout_seed(options: &Options, source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Inflate the LZSS the compressor wrote, mirroring the runtime's
+    /// decryptPool and emit_decompressor: a leading unsigned LEB128 length,
+    /// then one flag byte per eight tokens, each a literal byte or a two-byte
+    /// back reference. Test support only.
+    fn lzss_inflate(data: &[u8]) -> Vec<u8> {
+        let (mut size, mut shift, mut pos) = (0usize, 0u32, 0usize);
+        loop {
+            let b = data[pos];
+            pos += 1;
+            size |= ((b & 127) as usize) << shift;
+            shift += 7;
+            if b & 128 == 0 {
+                break;
+            }
+        }
+        let mut out = vec![0u8; size];
+        let mut w = 0usize;
+        while w < size {
+            let flags = data[pos];
+            pos += 1;
+            for k in 0..8 {
+                if w >= size {
+                    break;
+                }
+                if flags & (1 << k) != 0 {
+                    out[w] = data[pos];
+                    pos += 1;
+                    w += 1;
+                } else {
+                    let (x, y) = (data[pos] as usize, data[pos + 1] as usize);
+                    pos += 2;
+                    let dist = ((x << 4) | (y >> 4)) + 1;
+                    let len = (y & 15) + 3;
+                    let copy = w - dist;
+                    // Byte by byte, so an overlapping run (dist < len) reads the
+                    // bytes it just wrote.
+                    for i in 0..len {
+                        out[w + i] = out[copy + i];
+                    }
+                    w += len;
+                }
+            }
+        }
+        out
+    }
+
+    /// encrypt_pool seals the whole pool so a decrypt of the outer pool turns
+    /// up no readable constant: `k` is replaced by the ciphertext blob `kz`,
+    /// the key rides in `K`, a distinctive plaintext string is gone from the
+    /// sealed JSON, and decrypt then inflate reproduce the original `k` array.
+    #[test]
+    fn encrypt_pool_hides_constants_and_round_trips() {
+        use base64::Engine as _;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let secret = "https://detect.example/finish?v=webdriver";
+        let pool = serde_json::json!([secret, 7, { "$": "re", "s": "cdc_", "f": "g" }]);
+        let plain = serde_json::json!({ "l": 1, "k": pool, "f": [{ "c": "AA" }] }).to_string();
+        assert!(
+            plain.contains(secret),
+            "the plaintext program names the secret"
+        );
+
+        let key = [0x5au8; 32];
+        let key_b64 = base64.encode(key);
+        let sealed_json = encrypt_pool(&plain, &key, &key_b64).unwrap();
+        assert!(
+            !sealed_json.contains(secret),
+            "the sealed program must not carry the plaintext constant"
+        );
+
+        let sealed: serde_json::Value = serde_json::from_str(&sealed_json).unwrap();
+        assert_eq!(sealed["K"], serde_json::Value::from(key_b64.as_str()));
+        assert!(sealed.get("k").is_none(), "the plaintext `k` is removed");
+
+        // Reverse the blob exactly as the runtime does: decode, decrypt at a
+        // zero nonce, inflate, parse. It reproduces the original pool array.
+        let blob = base64.decode(sealed["kz"].as_str().unwrap()).unwrap();
+        let compressed = crate::chacha::chacha20_xor(&key, &[0u8; 12], &blob);
+        let recovered: serde_json::Value =
+            serde_json::from_slice(&lzss_inflate(&compressed)).unwrap();
+        assert_eq!(recovered, pool);
+    }
+
+    /// An empty pool has nothing to seal and ships no `kz` or `K`, matching the
+    /// runtime's `program.kz` guard.
+    #[test]
+    fn encrypt_pool_leaves_an_empty_pool_untouched() {
+        let plain = serde_json::json!({ "l": 1, "k": [], "f": [] }).to_string();
+        let out = encrypt_pool(&plain, &[1u8; 32], "unused").unwrap();
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(value.get("K").is_none(), "an empty pool ships no inner key");
+        assert!(value.get("kz").is_none(), "an empty pool ships no blob");
+        assert_eq!(value["k"], serde_json::json!([]));
+    }
 
     /// Every name a `// Pruned with` marker uses, each part of a `+` name on
     /// its own, with the `+` names whole.
