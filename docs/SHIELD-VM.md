@@ -12,6 +12,36 @@ devtools can run the code back. The README says the same about the rest of
 estrogen, and it is true here too: the VM raises reading cost, it does not hide
 anything.
 
+## What the layers do, and the one thing they cannot
+
+A 2026-11-27 external review unpacked a build in an afternoon. The layers below
+answer each step it used, worst first, and the last point is the limit none of
+them can pass.
+
+- The constant pool shipped readable once the outer layer was peeled. It now
+  ships compressed and ChaCha20-sealed under a per-build inner key and decodes
+  only at load (the `CONST_ENC` path and `encrypt_pool` in `vm/mod.rs`), so a
+  decrypt of the outer pool yields ciphertext, not strings.
+- The decoder, ChaCha20 and the LZSS inflate, was plain JavaScript the reviewer
+  reimplemented in about sixty lines of Node. It now runs in a 1.8 KB
+  WebAssembly module (`vm-decoder/`, embedded as `decoder.wasm`), so the cipher
+  is not readable source.
+- Once opcodes were known a generic stack-tracking pass rebuilt near-source,
+  because the bytecode had no control-flow obfuscation. `--vm-harden` adds
+  opaque-predicate dead branches, drawn per build so they are polymorphic.
+
+The one thing these cannot do is stop an offline decode. A post-build obfuscator
+seals a static file at build time, so its key must travel in that file for the
+page to open it; there is no server in the decode path to withhold a nonce. A
+reader who runs the file, in a browser or a headless one, has the key and the
+decoder by definition. Gating the decode on a browser API only moves the bar
+from `node file.js` to a stubbed global or a headless browser, and the check is
+in the file for the reader to delete, so estrogen does not ship it as a defense:
+that would sell secrecy it does not have. Protecting the decision a client
+reaches, the anti-bot verdict in the reviewed build, needs that decision to run
+server-side or in attested code the server checks, which is an application
+choice above estrogen, not a transform estrogen can apply.
+
 The mechanism is a port of abulxt's shield VM
 (`~/src/abulxt/main/src/server/shield/`). The shield is TypeScript on acorn,
 shipped as a Vite plugin. estrogen is one Rust binary on OXC. So the port is the
