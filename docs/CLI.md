@@ -343,9 +343,21 @@ false, so a `JMP_IF_FALSE` jumps over an unreachable body that never runs; the
 sequence is net-zero on the operand stack and carries no call, so behavior and
 the V8 error text a thrown call rebuilds are unchanged, which the node parity
 corpus checks. A static devirtualizer that does not model array truthiness
-keeps the dead branch, so it must reconstruct code that never executes. Off by
-default: it adds inert work and a few bytes to every scope body, trading a
-little speed and size for a higher reconstruction cost. The config equivalent
+keeps the dead branch, so it must reconstruct code that never executes. The
+predicate and the dead body are drawn per build from the seed, so the guards
+are polymorphic: one devirtualizer signature does not match them all, and two
+builds place different forms.
+
+It also masks each bytecode operand's low six bits with a per-build value,
+shipped as the program's `o`. Six bits keeps every operand the same varint
+length, so the program is the same size, and the runtime reverses the mask once
+at load, before the dispatch loop runs, so the hot path is byte for byte what
+it was. A fixed decoder that reads operands raw then gets the wrong constant
+index, slot or jump target; one that reads `o` reverses it, the same strength
+as the per-build opcode layout.
+
+Off by default: it adds inert work and a few bytes to every scope body, trading
+a little speed and size for a higher reconstruction cost. The config equivalent
 is `[options] vm_harden = true`.
 
 `--watch`

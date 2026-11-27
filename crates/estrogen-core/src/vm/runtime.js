@@ -3497,6 +3497,22 @@
 		// loop reads the operand count and the inline case from the word it
 		// already loaded instead of a second table. Operand words are left
 		// as they are.
+		// --vm-harden: the compiler masked each operand's low 6 bits with the
+		// per-build mask `o`. Reverse it once here, while the bytes are still
+		// raw opcodes, before the pack loop reads an operand (plainConst looks
+		// at the next op's const index), so the dispatch loop never sees the
+		// mask. arityByByte gives each opcode's operand count.
+		if (program.o) {
+			const mask = program.o;
+			for (const d of functions) {
+				const code = d.c;
+				for (let p = 0; p < code.length;) {
+					const n = arityByByte[code[p]];
+					if (n) code[p + 1] ^= mask;
+					p += 1 + n;
+				}
+			}
+		}
 		for (const d of functions) {
 			const code = d.c;
 			for (let p = 0; p < code.length;) {

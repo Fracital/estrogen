@@ -219,6 +219,7 @@ pub fn compile_program(
         export_consts: Vec::new(),
         import_consts: Vec::new(),
         labels: c.labels,
+        harden: c.harden,
     })
 }
 

@@ -27,16 +27,49 @@ use super::layout::Layout;
 /// slot addresses, absolute jump targets, and counts), so unsigned LEB128 is
 /// exact. This is far smaller than a JSON number array, which pays a comma and
 /// several digits per value; the runtime unpacks it once when the program loads.
-fn encode_code(code: &[i64]) -> String {
+fn encode_code(code: &[i64], mask: u8, arity: &[usize; 256]) -> String {
     let mut bytes = Vec::with_capacity(code.len());
-    for &n in code {
-        debug_assert!(
-            n >= 0,
-            "VM code value must be non-negative for unsigned LEB128, got {n}"
-        );
-        push_varint(&mut bytes, n as u64);
+    if mask == 0 {
+        // No operand masking: the flat array, exactly as before.
+        for &n in code {
+            debug_assert!(
+                n >= 0,
+                "VM code value must be non-negative for unsigned LEB128, got {n}"
+            );
+            push_varint(&mut bytes, n as u64);
+        }
+    } else {
+        // --vm-harden: XOR each operand's low 6 bits with the per-build mask,
+        // walking the code by arity so only operands are touched. The mask is
+        // at most 63, so it flips no bit above bit 5 and never changes a
+        // varint's length; the opcode byte is left as the layout placed it. The
+        // runtime reverses this once at load with the shipped mask `o`.
+        let mut p = 0;
+        while p < code.len() {
+            let op = (code[p] as usize) & 0xff;
+            debug_assert!(code[p] >= 0);
+            push_varint(&mut bytes, code[p] as u64);
+            if arity[op] == 1 {
+                let operand = code[p + 1];
+                debug_assert!(operand >= 0);
+                push_varint(&mut bytes, (operand as u64) ^ u64::from(mask));
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
     }
     STANDARD.encode(&bytes)
+}
+
+/// The per-build operand mask (`--vm-harden`): six bits drawn from the hashed
+/// seed, forced nonzero so masking is a real change. Six bits keeps every
+/// masked operand the same varint length. 0 means no masking.
+fn operand_mask(harden: bool, seed_hash: u32) -> u8 {
+    if !harden {
+        return 0;
+    }
+    (((seed_hash >> 8) & 0x3f) | 1) as u8
 }
 
 fn push_varint(bytes: &mut Vec<u8>, mut v: u64) {
@@ -319,9 +352,12 @@ impl FunctionDef {
     /// `e`=errorSites, `t`=source, `m`=isMethod, `d`=directParams,
     /// `k`=numSlots, `q`=argsUnused. A false flag, a zero param count, and an
     /// absent optional map or name are left out.
-    fn to_json(&self, index: usize, sites: &SiteCodec) -> Value {
+    fn to_json(&self, index: usize, sites: &SiteCodec, mask: u8) -> Value {
         let mut obj = Map::new();
-        obj.insert("c".to_string(), Value::from(encode_code(&self.code)));
+        obj.insert(
+            "c".to_string(),
+            Value::from(encode_code(&self.code, mask, &sites.arity)),
+        );
         if let Some(packed) = sites.encode(index, self) {
             obj.insert("e".to_string(), Value::from(packed));
         }
@@ -577,6 +613,8 @@ pub struct Program {
     /// The error labels the functions' sites name, interned. They ship as the
     /// `L` table, most used first.
     pub labels: Vec<String>,
+    /// `--vm-harden`: mask operand low bits per build and ship the mask as `o`.
+    pub harden: bool,
 }
 
 /// Read access to a free name: the accessor table needs `() => name`.
@@ -670,6 +708,7 @@ impl Program {
             .ships
             .values()
             .any(|ship| matches!(ship, Ship::Derive));
+        let mask = operand_mask(self.harden, self.layout.seed_hash());
         let mut obj = Map::new();
         obj.insert("l".to_string(), self.layout.to_json());
         obj.insert("k".to_string(), Value::Array(self.consts.into_values()));
@@ -677,7 +716,7 @@ impl Program {
             .functions
             .iter()
             .enumerate()
-            .map(|(i, f)| f.to_json(i, &sites))
+            .map(|(i, f)| f.to_json(i, &sites, mask))
             .collect();
         let entries = functions.iter().any(|f| f.get("e").is_some());
         obj.insert("f".to_string(), Value::Array(functions));
@@ -709,6 +748,11 @@ impl Program {
                     Value::Array(slots.iter().map(|&i| Value::from(i as u64)).collect()),
                 );
             }
+        }
+        // The per-build operand mask, so the runtime reverses the masking once
+        // at load. Absent when masking is off, so a plain chunk is unchanged.
+        if mask != 0 {
+            obj.insert("o".to_string(), Value::from(mask));
         }
         let features = [(entries, SITES), (derives, DERIVE)]
             .into_iter()
@@ -804,12 +848,101 @@ mod tests {
         assert_eq!(names, SITE_OPS, "runtime.js SITE_OPS is out of sync");
     }
 
+    /// Masking an operand's low 6 bits never changes its varint length, so a
+    /// hardened `c` is the same size as the plain one. The mask is at most 63,
+    /// so it flips no bit above bit 5, and the LEB128 length depends only on
+    /// the highest set bit.
+    #[test]
+    fn operand_mask_preserves_varint_length() {
+        fn varint_len(v: u64) -> usize {
+            let mut bytes = Vec::new();
+            push_varint(&mut bytes, v);
+            bytes.len()
+        }
+        for mask in 1u8..=63 {
+            for v in [
+                0u64,
+                1,
+                5,
+                63,
+                64,
+                100,
+                127,
+                128,
+                200,
+                1000,
+                16383,
+                16384,
+                1 << 30,
+            ] {
+                assert_eq!(
+                    varint_len(v),
+                    varint_len(v ^ u64::from(mask)),
+                    "mask {mask} changed the length of {v}"
+                );
+            }
+        }
+        // operand_mask is nonzero only when hardening, and six bits wide.
+        assert_eq!(operand_mask(false, 0xdead_beef), 0);
+        let m = operand_mask(true, 0xdead_beef);
+        assert!(m != 0 && m <= 63, "mask {m} is not a nonzero six-bit value");
+    }
+
+    /// Masking only the operands leaves the opcode bytes alone and reverses
+    /// exactly, so a round trip through encode and the same XOR restores the
+    /// code. The arity map marks which positions are operands.
+    #[test]
+    fn operand_mask_round_trips_through_encode() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        // Two arity-1 opcodes (bytes 10 and 20) and one nullary (byte 30).
+        let mut arity = [0usize; 256];
+        arity[10] = 1;
+        arity[20] = 1;
+        let code: Vec<i64> = vec![10, 5, 30, 20, 1000, 30, 10, 0];
+        let mask = 0x2b;
+        let packed = encode_code(&code, mask, &arity);
+        let plain = encode_code(&code, 0, &arity);
+        assert_eq!(packed.len(), plain.len(), "masking changed the size");
+        // Decode the masked bytes and un-XOR operands by arity, as the runtime
+        // does, and confirm the original code comes back.
+        let bytes = STANDARD.decode(&packed).unwrap();
+        let mut values = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let (mut v, mut shift) = (0u64, 0u32);
+            loop {
+                let b = bytes[i];
+                i += 1;
+                v |= u64::from(b & 0x7f) << shift;
+                shift += 7;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            values.push(v as i64);
+        }
+        let mut p = 0;
+        while p < values.len() {
+            let op = values[p] as usize & 0xff;
+            if arity[op] == 1 {
+                values[p + 1] ^= i64::from(mask);
+                p += 2;
+            } else {
+                p += 1;
+            }
+        }
+        assert_eq!(values, code);
+    }
+
     /// The packed base64 form of a representative code array is smaller than the
     /// JSON number array it replaces, and the varints decode back to the input.
     #[test]
     fn packed_code_is_smaller_and_round_trips() {
         let code: Vec<i64> = vec![12, 5, 34, 0, 100, 200, 5, 65536, 131073, 42, 7];
-        let packed = encode_code(&code);
+        // mask 0: the flat form this test checks; operand masking is exercised
+        // by the node parity corpus under --vm-harden.
+        let packed = encode_code(&code, 0, &[0; 256]);
         let array = serde_json::to_string(&code).unwrap();
         assert!(
             packed.len() < array.len(),
