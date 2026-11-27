@@ -441,6 +441,7 @@ struct ConfigOptions {
     minify_html: Option<bool>,
     minify_css: Option<bool>,
     inline_vm: bool,
+    vm_harden: bool,
     header: Option<bool>,
     marker: Option<String>,
     require_vm: bool,
@@ -634,6 +635,10 @@ pub struct Options {
     /// pool, because each inline VM chunk carries its own runtime (about 9 KB
     /// gzip). The CLI exposes `--inline-vm`.
     pub inline_vm: bool,
+    /// Insert opaque-predicate dead branches in VM bytecode, a flag-gated
+    /// anti-devirtualization measure. Off by default, since it adds inert work
+    /// and bytes to every scope body; the CLI exposes `--vm-harden`.
+    pub vm_harden: bool,
     /// Write the generated comment header at the top of each protected file and
     /// inline script. On by default. With it off, a repeat run recognizes the
     /// generated pool decoder and the exact shared-runtime module. Decoder-less
@@ -721,6 +726,7 @@ impl Default for Options {
             minify_html: true,
             minify_css: true,
             inline_vm: false,
+            vm_harden: false,
             require_vm: false,
             max_function_source: None,
             header: true,
@@ -777,6 +783,7 @@ impl Options {
             minify_html: file.options.minify_html.unwrap_or(true),
             minify_css: file.options.minify_css.unwrap_or(true),
             inline_vm: file.options.inline_vm,
+            vm_harden: file.options.vm_harden,
             require_vm: file.options.require_vm,
             max_function_source: file.options.max_function_source,
             header: file.options.header.unwrap_or(true),

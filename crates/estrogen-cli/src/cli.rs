@@ -198,6 +198,13 @@ pub struct Common {
     #[arg(long = "inline-vm")]
     pub inline_vm: bool,
 
+    /// Insert opaque-predicate dead branches in VM bytecode, an
+    /// anti-devirtualization measure. Off by default: it adds inert work and
+    /// bytes to every scope body, so it trades a little speed and size for a
+    /// higher reconstruction cost.
+    #[arg(long = "vm-harden")]
+    pub vm_harden: bool,
+
     /// Write no generated comment header. Decoder-backed repeat runs recognize
     /// the existing code structure instead. Cannot be combined with --marker
     #[arg(long = "no-header", conflicts_with = "marker")]
@@ -332,6 +339,9 @@ impl Cli {
         }
         if common.inline_vm {
             options.inline_vm = true;
+        }
+        if common.vm_harden {
+            options.vm_harden = true;
         }
         if common.no_header {
             options.header = false;
@@ -682,6 +692,7 @@ mod tests {
             "--report",
             "out.json",
             "--require-vm",
+            "--vm-harden",
             "--max-function-source",
             "5",
             "dist",
@@ -689,9 +700,11 @@ mod tests {
         assert_eq!(cli.common().report, Some(PathBuf::from("out.json")));
         let opts = cli.build_options().unwrap();
         assert!(opts.require_vm);
+        assert!(opts.vm_harden);
         assert_eq!(opts.max_function_source, Some(5));
         let off = parse(&["estrogen", "dist"]).build_options().unwrap();
         assert!(!off.require_vm);
+        assert!(!off.vm_harden);
         assert_eq!(off.max_function_source, None);
     }
 }

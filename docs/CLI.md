@@ -336,6 +336,18 @@ config equivalent is `[options] inline_vm = true`. A page whose
 Content-Security-Policy allows inline scripts by hash needs new hashes after
 either.
 
+`--vm-harden`
+: Insert an opaque-predicate dead branch at every VM scope body entry, an
+anti-devirtualization measure. The guard computes `![]`, which is always
+false, so a `JMP_IF_FALSE` jumps over an unreachable body that never runs; the
+sequence is net-zero on the operand stack and carries no call, so behavior and
+the V8 error text a thrown call rebuilds are unchanged, which the node parity
+corpus checks. A static devirtualizer that does not model array truthiness
+keeps the dead branch, so it must reconstruct code that never executes. Off by
+default: it adds inert work and a few bytes to every scope body, trading a
+little speed and size for a higher reconstruction cost. The config equivalent
+is `[options] vm_harden = true`.
+
 `--watch`
 : Watch the given directories and re-run on each change, debounced. Works with
 `estrogen` and `estrogen build`. estrogen re-obfuscates only the fresh chunks a

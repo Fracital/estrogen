@@ -12,7 +12,8 @@ use std::process::Command;
 
 use estrogen_core::options::Options;
 use estrogen_core::vm::{
-    compile_module_json, runtime_iife, try_compile_chunk, try_compile_chunk_with_kind,
+    compile_module_json, compile_module_json_harden, runtime_iife, try_compile_chunk,
+    try_compile_chunk_with_kind,
 };
 
 /// Whether `node` can be run. Prints a SKIP line and returns false when not.
@@ -791,6 +792,62 @@ fn vm_bytecode_matches_native_eval() {
 
     let (ok, stdout, stderr) = run_node(&script, "corpus");
     assert!(ok, "vm corpus mismatch or node error:\n{stderr}\n{stdout}");
+    assert!(
+        stdout.starts_with("OK "),
+        "unexpected node output: {stdout}"
+    );
+}
+
+/// `--vm-harden` inserts an opaque-predicate dead branch (`![]` guarding an
+/// unreachable body) at every scope body entry. The guard is never taken, so
+/// behavior, thrown error types, and the V8 TypeError text the error-site
+/// deriver rebuilds for a call on a non-function must all match native eval,
+/// including when the throwing call sits in a function whose body now opens
+/// with a guard.
+#[test]
+fn hardening_preserves_behavior_and_error_text() {
+    let cases = [
+        "let s = 0; for (let i = 0; i < 5; i++) s += i; s",
+        "function f(a) { return a * a; } f(7)",
+        "class A { m() { return 3; } } new A().m()",
+        "[1, 2, 3].map((x) => x + 1).join(',')",
+        "let o = { a: 1 }; let t = 0; { let a = 2; t = a; } t + o.a",
+        "let m; try { let o = { a: {} }; o.a.b(); } catch (e) { m = e.message; } m",
+        "let m; try { let x = 5; x(); } catch (e) { m = e.message; } m",
+        "function g() { let o = {}; return o.missing(); } let m; try { g(); } catch (e) { m = e.message; } m",
+        "let m; try { undefined(); } catch (e) { m = e.message; } m",
+        "let m; try { null.x; } catch (e) { m = e.message; } m",
+        "let r = []; for (const v of [1, 2, 3]) { if (v === 2) continue; r.push(v); } r.join('')",
+    ];
+    let mut block = String::from("const CASES = [\n");
+    for src in cases {
+        let json = compile_module_json_harden(src, "vm-harden-seed")
+            .unwrap_or_else(|| panic!("hardened source did not compile: {src}"));
+        let src_lit = serde_json::to_string(src).unwrap();
+        block.push_str(&format!("  {{ src: {src_lit}, program: {json} }},\n"));
+    }
+    block.push_str("];\n");
+    let script = format!(
+        "const __mk = {runtime};\n\
+         {block}\n\
+         const fails = [];\n\
+         for (const c of CASES) {{\n\
+         \tlet vm, nat;\n\
+         \ttry {{ vm = __mk(c.program)(); }} catch (e) {{ vm = {{ __err: e && e.message }}; }}\n\
+         \ttry {{ nat = (0, eval)(c.src); }} catch (e) {{ nat = {{ __err: e && e.message }}; }}\n\
+         \tconst a = JSON.stringify(vm), b = JSON.stringify(nat);\n\
+         \tif (!(Object.is(vm, nat) || a === b))\n\
+         \t\tfails.push(c.src + '  vm=' + a + '  native=' + b);\n\
+         }}\n\
+         if (fails.length) {{ console.error(fails.join('\\n')); process.exit(1); }}\n\
+         console.log('OK ' + CASES.length);\n",
+        runtime = runtime_iife(),
+    );
+    let (ok, stdout, stderr) = run_node(&script, "harden");
+    assert!(
+        ok,
+        "hardened corpus mismatch or node error:\n{stderr}\n{stdout}"
+    );
     assert!(
         stdout.starts_with("OK "),
         "unexpected node output: {stdout}"

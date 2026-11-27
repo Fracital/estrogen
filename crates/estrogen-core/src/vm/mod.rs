@@ -147,7 +147,15 @@ fn unresolved_names(source: &str) -> HashSet<String> {
 /// outside the subset. Used by the end-to-end tests, which run the JSON through
 /// the vendored runtime and compare to native `eval`.
 pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
-    compile_standalone(source, seed).map(program::Program::into_json_string)
+    compile_standalone(source, seed, false).map(program::Program::into_json_string)
+}
+
+/// Test support: the program JSON for `source` compiled with `--vm-harden` on,
+/// so the corpus can run the hardened output against native and prove the
+/// opaque-predicate guard changes nothing it observes.
+#[doc(hidden)]
+pub fn compile_module_json_harden(source: &str, seed: &str) -> Option<String> {
+    compile_standalone(source, seed, true).map(program::Program::into_json_string)
 }
 
 /// Test support for runtime pruning: the opcode and feature names a chunk
@@ -156,7 +164,7 @@ pub fn compile_module_json(source: &str, seed: &str) -> Option<String> {
 /// script, imports or exports are not among them.
 #[doc(hidden)]
 pub fn program_features(source: &str, seed: &str) -> Option<Vec<&'static str>> {
-    let mut names: Vec<&'static str> = compile_standalone(source, seed)?
+    let mut names: Vec<&'static str> = compile_standalone(source, seed, false)?
         .into_chunk_parts()
         .1
         .into_iter()
@@ -165,7 +173,7 @@ pub fn program_features(source: &str, seed: &str) -> Option<Vec<&'static str>> {
     Some(names)
 }
 
-fn compile_standalone(source: &str, seed: &str) -> Option<program::Program> {
+fn compile_standalone(source: &str, seed: &str, harden: bool) -> Option<program::Program> {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, SourceType::mjs()).parse();
     if ret
@@ -190,7 +198,15 @@ fn compile_standalone(source: &str, seed: &str) -> Option<program::Program> {
     }
     let found = stringified::scan(&ret.program, source, true);
     let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
-    compiler::compile_program(&ret.program, seed, true, module_names, found.sources).ok()
+    compiler::compile_program(
+        &ret.program,
+        seed,
+        true,
+        module_names,
+        found.sources,
+        harden,
+    )
+    .ok()
 }
 
 /// Test support for the error label derivation. Compile `source` as
@@ -213,7 +229,8 @@ pub fn error_label_case(source: &str, seed: &str) -> Option<String> {
     let found = stringified::scan(&ret.program, source, true);
     let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
     let program =
-        compiler::compile_program(&ret.program, seed, true, module_names, found.sources).ok()?;
+        compiler::compile_program(&ret.program, seed, true, module_names, found.sources, false)
+            .ok()?;
     let sites: Vec<serde_json::Value> = program
         .error_site_labels()
         .into_iter()
@@ -353,6 +370,7 @@ fn compile_chunk(
         known_module,
         module_names,
         found.sources,
+        options.vm_harden,
     ) {
         Ok(p) => p,
         Err(_reason) => {

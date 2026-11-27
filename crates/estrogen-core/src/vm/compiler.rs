@@ -174,8 +174,10 @@ pub fn compile_program(
     known_module: bool,
     module_names: HashMap<String, String>,
     sources: HashMap<u32, String>,
+    harden: bool,
 ) -> R<VmProgram> {
     let mut c = Compiler {
+        harden,
         layout: Layout::build(seed),
         consts: ConstPool::default(),
         functions: Vec::new(),
@@ -352,6 +354,9 @@ struct Compiler {
     /// `super(...)` directly in it, and not in an arrow inside it, compiles
     /// V8's search for a non-default constructor.
     derived_ctor: Option<usize>,
+    /// Insert an opaque-predicate dead branch at each scope body entry, a
+    /// flag-gated anti-devirtualization measure (`--vm-harden`). Off by default.
+    harden: bool,
     layout: Layout,
     consts: ConstPool,
     /// Completed function definitions. `main_index` names the entry.
@@ -1784,6 +1789,12 @@ impl Compiler {
     /// statements in order. `top_level` is true only for the module body, where
     /// the last expression statement sets the module completion value.
     fn compile_scope_body(&mut self, stmts: &[Statement<'_>], top_level: bool) -> R<()> {
+        // An opaque-predicate dead branch at the body entry (--vm-harden). The
+        // guard is net-zero and never taken, so it is safe before any
+        // statement and the deriver never walks back into it.
+        if self.harden {
+            self.emit_opaque_guard();
+        }
         // A classic script's top level binds into the global environment, not
         // into slots: the native wrapper declares every name, so nothing here
         // allocates a slot for a top-level declaration.
@@ -6181,6 +6192,22 @@ impl Compiler {
 
     fn code_len(&self) -> usize {
         self.fns.last().expect("frame").code.len()
+    }
+
+    /// Emit an opaque-predicate dead branch: `![]` is always false, so
+    /// JMP_IF_FALSE always jumps over the dead body, which never runs. The
+    /// sequence is net-zero on the operand stack (ARR_EMPTY pushes, NOT
+    /// replaces, JMP_IF_FALSE pops), so it is safe at any point the stack is
+    /// consistent, and the dead body carries no call or construct, so the error
+    /// deriver has nothing to reconstruct inside it. A static devirtualizer
+    /// that does not model array truthiness keeps the unreachable branch.
+    fn emit_opaque_guard(&mut self) {
+        self.emit0("ARR_EMPTY");
+        self.emit0("NOT");
+        let over = self.emit_jump("JMP_IF_FALSE");
+        self.emit0("PUSH_UNDEF");
+        self.emit0("POP");
+        self.patch_here(over);
     }
 
     fn emit0(&mut self, name: &str) {
