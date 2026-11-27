@@ -1,0 +1,21 @@
+# Detached from the estrogen workspace (its own [workspace] table) so the main
+# build never compiles it for the host. It is built to wasm32-unknown-unknown by
+# hand; the stripped .wasm is checked in and embedded by estrogen-core. See
+# src/lib.rs and crates/estrogen-core/src/vm/wasm_decoder.rs.
+[workspace]
+
+[package]
+name = "estrogen-vm-decoder"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1
+strip = true

@@ -709,12 +709,12 @@
 		return entry;
 	}
 
-	// The constant pool ships as one inner blob (CONST_ENC) under the per-build
-	// key `K`: the `k` array, LZSS-compressed then ChaCha20'd at a zero nonce,
-	// base64 as `kz`, so decrypting the outer pool still yields no readable
-	// constant. This reverses `kz` to the `k` array (decrypt, inflate, parse),
-	// matching encrypt_pool and emit_decompressor in vm/mod.rs. decodeConst then
-	// runs on the entries as before.
+	// The decoder, ChaCha20 and the LZSS inflate of emit_decompressor, ships as
+	// a ~1.8 KB WebAssembly module (vm-decoder/src/lib.rs), base64 below, so the
+	// cipher is not readable JavaScript. The loader instantiates it synchronously
+	// (the module is well under the 4 KB sync-compile cap) and runs the decode in
+	// its linear memory: the key, a zero nonce and the ciphertext, decrypted in
+	// place, then inflated just past the input. This reverses `kz` to `k`.
 	// Pruned with CONST_ENC
 	function decryptPool(keyB64, blobB64) {
 		const bytes = (s) => {
@@ -723,91 +723,27 @@
 			for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
 			return out;
 		};
-		const rot = (a, b) => ((a << b) | (a >>> (32 - b))) >>> 0;
+		const wasm = new WebAssembly.Instance(
+			new WebAssembly.Module(
+				bytes(
+					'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',
+				),
+			),
+		).exports;
 		const key = bytes(keyB64),
-			words = new Uint32Array(8);
-		for (let i = 0; i < 8; i++)
-			words[i] =
-				(key[i * 4] |
-					(key[i * 4 + 1] << 8) |
-					(key[i * 4 + 2] << 16) |
-					(key[i * 4 + 3] << 24)) >>>
-				0;
-		const data = bytes(blobB64),
-			out = new Uint8Array(data.length),
-			state = new Uint32Array(16),
-			work = new Uint32Array(16),
-			block = new Uint8Array(64);
-		const quarter = (a, b, c, d) => {
-			work[a] = (work[a] + work[b]) >>> 0;
-			work[d] = rot(work[d] ^ work[a], 16);
-			work[c] = (work[c] + work[d]) >>> 0;
-			work[b] = rot(work[b] ^ work[c], 12);
-			work[a] = (work[a] + work[b]) >>> 0;
-			work[d] = rot(work[d] ^ work[a], 8);
-			work[c] = (work[c] + work[d]) >>> 0;
-			work[b] = rot(work[b] ^ work[c], 7);
-		};
-		for (let off = 0, counter = 0; off < data.length; off += 64, counter++) {
-			state[0] = 0x61707865;
-			state[1] = 0x3320646e;
-			state[2] = 0x79622d32;
-			state[3] = 0x6b206574;
-			for (let i = 0; i < 8; i++) state[4 + i] = words[i];
-			state[12] = counter >>> 0;
-			state[13] = 0;
-			state[14] = 0;
-			state[15] = 0;
-			for (let i = 0; i < 16; i++) work[i] = state[i];
-			for (let r = 0; r < 10; r++) {
-				quarter(0, 4, 8, 12);
-				quarter(1, 5, 9, 13);
-				quarter(2, 6, 10, 14);
-				quarter(3, 7, 11, 15);
-				quarter(0, 5, 10, 15);
-				quarter(1, 6, 11, 12);
-				quarter(2, 7, 8, 13);
-				quarter(3, 4, 9, 14);
-			}
-			for (let i = 0; i < 16; i++) {
-				const v = (work[i] + state[i]) >>> 0;
-				block[i * 4] = v & 255;
-				block[i * 4 + 1] = (v >>> 8) & 255;
-				block[i * 4 + 2] = (v >>> 16) & 255;
-				block[i * 4 + 3] = (v >>> 24) & 255;
-			}
-			const n = Math.min(64, data.length - off);
-			for (let i = 0; i < n; i++) out[off + i] = data[off + i] ^ block[i];
-		}
-		// Inflate the LZSS the compressor wrote: a leading unsigned LEB128
-		// length, then one flag byte per eight tokens, each a literal byte or a
-		// two-byte back reference, matching emit_decompressor.
-		let size = 0,
-			shift = 0,
-			pos = 0,
-			read;
-		do {
-			read = out[pos++];
-			size |= (read & 127) << shift;
-			shift += 7;
-		} while (read & 128);
-		const plain = new Uint8Array(size);
-		let w = 0;
-		while (w < size) {
-			let flags = out[pos++];
-			for (let k = 0; k < 8 && w < size; k++) {
-				if (flags & (1 << k)) plain[w++] = out[pos++];
-				else {
-					const x = out[pos++],
-						y = out[pos++],
-						dist = ((x << 4) | (y >> 4)) + 1;
-					let len = (y & 15) + 3,
-						copy = w - dist;
-					while (len--) plain[w++] = plain[copy++];
-				}
-			}
-		}
-		return JSON.parse(new TextDecoder().decode(plain));
+			blob = bytes(blobB64),
+			start = wasm.base() >>> 0;
+		let view = new Uint8Array(wasm.memory.buffer);
+		// key | zero nonce | ciphertext from the module's work buffer; decrypt the
+		// ciphertext in place, then inflate it just past the input.
+		view.set(key, start);
+		view.fill(0, start + 32, start + 44);
+		view.set(blob, start + 44);
+		wasm.chacha(start, start + 32, start + 44, blob.length);
+		const out = start + 44 + blob.length,
+			size = wasm.inflate(start + 44, blob.length, out) >>> 0;
+		view = new Uint8Array(wasm.memory.buffer);
+		return JSON.parse(new TextDecoder().decode(view.subarray(out, out + size)));
 	}
 
 	function fatal(message) {

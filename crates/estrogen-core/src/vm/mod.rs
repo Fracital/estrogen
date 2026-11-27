@@ -104,6 +104,20 @@ impl VmOutcome {
 /// it before it ships, so the shipped runtime carries no readable names.
 const RUNTIME_JS: &str = include_str!("runtime.js");
 
+/// The VM decoder WebAssembly module (ChaCha20 + the LZSS inflate), built from
+/// `vm-decoder/src/lib.rs` to wasm32-unknown-unknown. runtime.js embeds its
+/// base64 in `decryptPool`; `runtime_embeds_the_decoder_wasm` checks the two do
+/// not drift. Its work buffer is [`DECODER_WORK_CAP`]; a pool whose decode would
+/// not fit ships unsealed. Only the drift test reads the bytes; the shipped
+/// decoder is the base64 already in runtime.js.
+#[cfg(test)]
+const DECODER_WASM: &[u8] = include_bytes!("decoder.wasm");
+
+/// The size of the decoder module's linear work buffer, matching `CAP` in
+/// `vm-decoder/src/lib.rs`. The sealed blob and its inflated output both live
+/// in it, so a pool is sealed only when 44 + blob + inflated fits.
+const DECODER_WORK_CAP: usize = 2 * 1024 * 1024;
+
 /// Every free identifier that the embedded runtime can read. A native import
 /// is lexical across the whole module, including the VM helper emitted after
 /// it. Importing a name the helper uses would silently capture that binding.
@@ -585,6 +599,13 @@ fn encrypt_pool(program_json: &str, inner_key: &[u8; 32], inner_key_b64: &str) -
     let pool_json = serde_json::to_vec(entries)
         .map_err(|_| crate::error::Error::Engine("vm pool did not serialize for sealing"))?;
     let compressed = compress::compress(&pool_json);
+    // The runtime decodes the blob in the wasm module's fixed work buffer: the
+    // ciphertext decrypts in place and inflates just past it. A pool whose
+    // decode would overflow that buffer ships unsealed (its runtime keeps the
+    // unused decryptor). Web chunks are far smaller than this.
+    if 44 + compressed.len() + pool_json.len() > DECODER_WORK_CAP {
+        return Ok(program_json.to_string());
+    }
     let ciphertext = crate::chacha::chacha20_xor(inner_key, &[0u8; 12], &compressed);
     let obj = program
         .as_object_mut()
@@ -1523,6 +1544,20 @@ mod tests {
         assert!(value.get("K").is_none(), "an empty pool ships no inner key");
         assert!(value.get("kz").is_none(), "an empty pool ships no blob");
         assert_eq!(value["k"], serde_json::json!([]));
+    }
+
+    /// runtime.js's decryptPool embeds the decoder wasm as base64. It must match
+    /// the checked-in decoder.wasm byte for byte, so a rebuilt vm-decoder that
+    /// was not re-embedded is caught here rather than shipping a stale decoder.
+    #[test]
+    fn runtime_embeds_the_decoder_wasm() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(DECODER_WASM);
+        assert!(
+            RUNTIME_JS.contains(&b64),
+            "runtime.js decryptPool must embed the current decoder.wasm base64; \
+             rebuild vm-decoder and re-embed its base64"
+        );
     }
 
     /// Every name a `// Pruned with` marker uses, each part of a `+` name on
