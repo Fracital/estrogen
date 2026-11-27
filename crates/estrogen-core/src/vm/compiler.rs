@@ -178,6 +178,7 @@ pub fn compile_program(
 ) -> R<VmProgram> {
     let mut c = Compiler {
         harden,
+        harden_counter: 0,
         layout: Layout::build(seed),
         consts: ConstPool::default(),
         functions: Vec::new(),
@@ -357,6 +358,10 @@ struct Compiler {
     /// Insert an opaque-predicate dead branch at each scope body entry, a
     /// flag-gated anti-devirtualization measure (`--vm-harden`). Off by default.
     harden: bool,
+    /// Counts the opaque guards emitted, so each one draws a different form
+    /// from the seed. The guards are then polymorphic within and across builds,
+    /// so one devirtualizer signature does not match them all.
+    harden_counter: u32,
     layout: Layout,
     consts: ConstPool,
     /// Completed function definitions. `main_index` names the entry.
@@ -6194,19 +6199,56 @@ impl Compiler {
         self.fns.last().expect("frame").code.len()
     }
 
-    /// Emit an opaque-predicate dead branch: `![]` is always false, so
-    /// JMP_IF_FALSE always jumps over the dead body, which never runs. The
-    /// sequence is net-zero on the operand stack (ARR_EMPTY pushes, NOT
-    /// replaces, JMP_IF_FALSE pops), so it is safe at any point the stack is
-    /// consistent, and the dead body carries no call or construct, so the error
-    /// deriver has nothing to reconstruct inside it. A static devirtualizer
-    /// that does not model array truthiness keeps the unreachable branch.
+    /// Emit an opaque-predicate dead branch: a value that is always false, so
+    /// JMP_IF_FALSE always jumps over the dead body, which never runs. Every
+    /// form is net-zero on the operand stack (the predicate pushes one value,
+    /// JMP_IF_FALSE pops it, the dead body balances itself), so it is safe at
+    /// any point the stack is consistent, and the dead body carries no call or
+    /// construct, so the error deriver has nothing to reconstruct inside it.
+    ///
+    /// The predicate and the dead body are drawn per guard from the seed, so the
+    /// guards are polymorphic: one devirtualizer signature does not match them
+    /// all, and two builds place different forms. Each form is always false: a
+    /// static devirtualizer that folds none of `![]`, `!!undefined` or `!true`
+    /// keeps the unreachable branch and must reconstruct code that never runs.
     fn emit_opaque_guard(&mut self) {
-        self.emit0("ARR_EMPTY");
-        self.emit0("NOT");
+        let draw = self
+            .layout
+            .seed_hash()
+            .wrapping_add(self.harden_counter.wrapping_mul(0x9e37_79b9));
+        self.harden_counter = self.harden_counter.wrapping_add(1);
+        // The always-false predicate.
+        match draw % 3 {
+            0 => {
+                self.emit0("ARR_EMPTY");
+                self.emit0("NOT");
+            }
+            1 => {
+                self.emit0("PUSH_UNDEF");
+                self.emit0("NOT");
+                self.emit0("NOT");
+            }
+            _ => {
+                self.emit0("PUSH_TRUE");
+                self.emit0("NOT");
+            }
+        }
         let over = self.emit_jump("JMP_IF_FALSE");
-        self.emit0("PUSH_UNDEF");
-        self.emit0("POP");
+        // The unreachable, net-zero dead body.
+        match (draw / 3) % 3 {
+            0 => {
+                self.emit0("PUSH_UNDEF");
+                self.emit0("POP");
+            }
+            1 => {
+                self.emit0("PUSH_TRUE");
+                self.emit0("POP");
+            }
+            _ => {
+                self.emit0("ARR_EMPTY");
+                self.emit0("POP");
+            }
+        }
         self.patch_here(over);
     }
 

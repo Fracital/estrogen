@@ -45,6 +45,12 @@ impl Layout {
         Layout { byte_of, seed_hash }
     }
 
+    /// The hashed seed, so a per-build pass (such as the `--vm-harden` guard
+    /// variety) can derive its choices from the same seed the layout uses.
+    pub fn seed_hash(&self) -> u32 {
+        self.seed_hash
+    }
+
     /// The byte assigned to `name`. Panics on an unknown name, which is a
     /// compiler bug (every emitted name is in [`OP_NAMES`]).
     pub fn byte_of(&self, name: &str) -> u8 {
