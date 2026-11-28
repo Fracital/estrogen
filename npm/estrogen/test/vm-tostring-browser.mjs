@@ -92,7 +92,7 @@ Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', { ...frameWi
 </script><script src="app.js"></script>`;
 const hostPage =
 	'<!doctype html><meta charset="utf-8"><iframe src="child.html"></iframe>';
-for (const kind of ['native', 'vm']) {
+for (const kind of ['native', 'vm', 'novm']) {
 	mkdirSync(join(temp, kind));
 	writeFileSync(join(temp, kind, 'app.js'), script);
 	writeFileSync(join(temp, kind, 'index.html'), page);
@@ -105,6 +105,15 @@ for (const kind of ['native', 'vm']) {
 	writeFileSync(join(temp, kind, 'uv.js'), uvScript);
 }
 execFileSync(cli, ['--seed', '0102', join(temp, 'vm')], { stdio: 'pipe' });
+// The `novm` build runs only the literal and name passes (--no-vm), so its
+// late.html inline script is literal-pooled exactly as the VM build's is (same
+// seed, same pool names). It is the baseline for a script-replaced native's
+// toString and stack: estrogen obfuscates that inline script in both builds, so
+// the VM hook must report that obfuscated source, not the raw original, and the
+// late comparison is obfuscated-vs-obfuscated rather than against a raw native.
+execFileSync(cli, ['--no-vm', '--seed', '0102', join(temp, 'novm')], {
+	stdio: 'pipe',
+});
 
 const server = createServer((request, response) => {
 	const path = new URL(request.url, 'http://x').pathname;
@@ -330,6 +339,7 @@ try {
 	const vmHost = await run('vm', 'host.html', hostProbe);
 	const nativeLate = await run('native', 'late.html', lateProbe);
 	const vmLate = await run('vm', 'late.html', lateProbe);
+	const novmLate = await run('novm', 'late.html', lateProbe);
 	const builtin = (name) => `function ${name}() { [native code] }`;
 	const paths = {
 		parser: 'secret',
@@ -362,11 +372,16 @@ try {
 	assert.deepEqual(vm.real, native.real);
 	assert.deepEqual(vm.uv, native.uv);
 	assert.equal(vm.uvFromPage, vm.uv[0]);
-	assert.deepEqual(vmLate.text, nativeLate.text);
-	// The two builds are served from different directories.
+	// estrogen obfuscates late.html's inline script in both the vm and novm
+	// builds, so the VM hook's reported source for a script-replaced native is
+	// compared against the --no-vm build, not the raw native.
+	assert.deepEqual(vmLate.text, novmLate.text);
+	// The builds are served from different directories.
 	const sameDir = (stacks) =>
-		JSON.parse(JSON.stringify(stacks).replace(/\/(?:vm|native)\//g, '/build/'));
-	assert.deepEqual(sameDir(vmLate.stacks), sameDir(nativeLate.stacks));
+		JSON.parse(
+			JSON.stringify(stacks).replace(/\/(?:vm|native|novm)\//g, '/build/'),
+		);
+	assert.deepEqual(sameDir(vmLate.stacks), sameDir(novmLate.stacks));
 	assert.match(nativeLate.secret, /^function secret\(a\) \{/);
 	if (vmLate.secret !== builtin('secret'))
 		failures.push(`late: ${vmLate.secret}`);
