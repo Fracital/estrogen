@@ -289,13 +289,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
 
+      # Do not pass registry-url here: actions/setup-node writes a placeholder
+      # _authToken=${NODE_AUTH_TOKEN} into .npmrc, which makes npm skip OIDC
+      # trusted publishing and fail with E404.
       - uses: actions/setup-node@v4.1.0
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
 
-      # Trusted publishing needs npm 11.5.1 or newer. Node 22 ships npm 10, so
-      # upgrade the global npm. No token is set; publish authenticates by OIDC.
+      # Trusted publishing needs npm 11.5.1 or newer. Upgrade global npm to be
+      # sure; no token is set so publish authenticates by OIDC.
       - name: Upgrade npm
         run: npm install -g npm@11
 
