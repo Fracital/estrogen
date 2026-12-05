@@ -129,6 +129,13 @@ fn fracital_chunk(seed: &[u8], plaintext: &str) -> String {
     modern.replace(modern_name, "__frx$abc123")
 }
 
+fn has_node() -> bool {
+    std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 fn node_globals(path: &Path) -> String {
     let out = std::process::Command::new("node")
         .arg("-e")
@@ -159,8 +166,11 @@ fn a_fracital_decoder_without_a_header_is_input_and_goes_into_the_vm() {
         fracital_chunk(b"fracital-pass", "hidden by fracital")
     );
     fs::write(&path, &source).unwrap();
-    let native = node_globals(&path);
-    assert_eq!(native.trim(), r#"["hidden by fracital","BareClient"]"#);
+    let native = has_node().then(|| {
+        let out = node_globals(&path);
+        assert_eq!(out.trim(), r#"["hidden by fracital","BareClient"]"#);
+        out
+    });
 
     let report = Obfuscator::new(Options {
         vm: true,
@@ -185,7 +195,9 @@ fn a_fracital_decoder_without_a_header_is_input_and_goes_into_the_vm() {
     let output = fs::read_to_string(&path).unwrap();
     assert!(!output.contains("BareClient"));
     assert!(!output.contains("hidden by fracital"));
-    assert_eq!(node_globals(&path), native);
+    if let Some(native) = native {
+        assert_eq!(node_globals(&path), native);
+    }
 }
 
 #[test]

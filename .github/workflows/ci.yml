@@ -76,14 +76,6 @@ jobs:
         with:
           node-version: '22'
 
-      # vendor.test.mjs and function-source-warning.test.mjs run the debug
-      # binary at target/debug/estrogen, and skip without it.
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2.7.3
-        with:
-          key: node-tests
-
       # Prettier config and format scripts live at the repo root.
       - name: Install root tooling
         run: npm ci
@@ -105,6 +97,16 @@ jobs:
       - name: Build the npm package
         working-directory: npm/estrogen
         run: npm run build
+
+      # Run rust-toolchain after the npm steps so this [divide, ci] job does
+      # not race with the x86_64-unknown-linux-gnu job on /home/runner/.rustup.
+      # vendor.test.mjs and function-source-warning.test.mjs run the debug
+      # binary at target/debug/estrogen, and skip without it.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2.7.3
+        with:
+          key: node-tests
 
       - name: Build the debug binary
         run: cargo build --bin estrogen
