@@ -207,11 +207,16 @@ mod tests {
                     },
                 )
             });
-            // Let the initial pass finish and the watcher attach.
-            thread::sleep(Duration::from_millis(400));
+            // Wait for the initial pass to finish and the watcher to attach
+            // before creating second.js; a fixed sleep races on slow CI runners.
+            let attach_deadline = Instant::now() + Duration::from_secs(10);
+            while count.load(Relaxed) == 0 && Instant::now() < attach_deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(Duration::from_millis(250));
             fs::write(dir.join("second.js"), "const b = 'bravo';\n").unwrap();
 
-            let deadline = Instant::now() + Duration::from_secs(8);
+            let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let seen = fs::read_to_string(dir.join("second.js"))
                     .map(|t| t.contains(estrogen_core::format::MARKER))

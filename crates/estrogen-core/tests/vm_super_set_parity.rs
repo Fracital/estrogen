@@ -5,8 +5,18 @@ use std::{fs, process::Command};
 fn node(source: &str, tag: &str) -> (bool, String, String) {
     // `.cjs` keeps the chunk sloppy at the top level, so object literal methods
     // outside a class exercise the non-throwing write path.
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     let path = std::env::temp_dir().join(format!(
-        "estrogen-super-set-{}-{tag}.cjs",
+        "estrogen-super-set-{}-{safe_tag}.cjs",
         std::process::id()
     ));
     fs::write(&path, source).expect("write fixture");
