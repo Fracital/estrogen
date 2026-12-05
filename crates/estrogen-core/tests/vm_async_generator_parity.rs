@@ -16,12 +16,26 @@ fn node(source: &str, tag: &str) -> (bool, String, String) {
     let path = std::env::temp_dir().join(format!("estrogen-agen-{}-{tag}.mjs", std::process::id()));
     fs::write(&path, source).expect("write fixture");
     // A VM bug that loops forever must fail the case, not hang the suite.
-    let out = Command::new("timeout")
-        .arg("30")
-        .arg("node")
+    // Poll in Rust rather than shelling out to GNU timeout so macOS and Windows run too.
+    let mut child = Command::new("node")
         .arg(&path)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("run Node");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = loop {
+        if child.try_wait().expect("poll Node").is_some() {
+            break child.wait_with_output().expect("collect Node output");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            fs::remove_file(&path).ok();
+            panic!("Node timed out after 30s for {tag}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     fs::remove_file(path).ok();
     (
         out.status.success(),

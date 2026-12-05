@@ -1365,10 +1365,16 @@ fn handler_opcode(line: &str) -> Option<&str> {
 fn inline_opcodes(src: &str) -> String {
     let start = src
         .find("\tlet _n = 0;\n")
+        .or_else(|| src.find("\tlet _n = 0;\r\n"))
         .expect("runtime.js declares the opcode counter");
     let end = src[start..]
         .find("_n++;\n")
         .map(|at| start + at + "_n++;\n".len())
+        .or_else(|| {
+            src[start..]
+                .find("_n++;\r\n")
+                .map(|at| start + at + "_n++;\r\n".len())
+        })
         .expect("runtime.js ends the opcode declaration");
     let mut index: HashMap<&str, usize> = HashMap::new();
     for entry in src[start..end].split(',') {
