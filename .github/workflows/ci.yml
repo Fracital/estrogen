@@ -42,6 +42,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4.2.2
 
+      # Node-backed VM parity tests target current ECMAScript semantics (Node 24).
+      - uses: actions/setup-node@v4.1.0
+        with:
+          node-version: '24'
+
       # rust-toolchain.toml pins the channel to stable, so @stable matches it.
       # The action has no semver tags; stable is the documented pin. It also
       # installs the matrix target for the build.
@@ -69,6 +74,10 @@ jobs:
   node:
     name: format, npm typecheck and node tests
     runs-on: [divide, ci]
+    env:
+      # Isolate CARGO_HOME from /home/runner/.cargo so Swatinem/rust-cache
+      # cleanup in this job never removes cargo from the concurrent Linux job.
+      CARGO_HOME: ${{ runner.temp }}/cargo-home
     steps:
       - uses: actions/checkout@v4.2.2
 
