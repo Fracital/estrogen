@@ -74,10 +74,6 @@ jobs:
   node:
     name: format, npm typecheck and node tests
     runs-on: [divide, ci]
-    env:
-      # Isolate CARGO_HOME from /home/runner/.cargo so Swatinem/rust-cache
-      # cleanup in this job never removes cargo from the concurrent Linux job.
-      CARGO_HOME: ${{ runner.temp }}/cargo-home
     steps:
       - uses: actions/checkout@v4.2.2
 
@@ -106,6 +102,11 @@ jobs:
       - name: Build the npm package
         working-directory: npm/estrogen
         run: npm run build
+
+      # Isolate CARGO_HOME from /home/runner/.cargo so Swatinem/rust-cache
+      # cleanup in this job never removes cargo from the concurrent Linux job.
+      - name: Isolate CARGO_HOME
+        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
 
       # Run rust-toolchain after the npm steps so this [divide, ci] job does
       # not race with the x86_64-unknown-linux-gnu job on /home/runner/.rustup.
