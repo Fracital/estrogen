@@ -208,7 +208,7 @@ jobs:
             pkg: estrogen-darwin-x64
             ext: ''
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             pkg: estrogen-darwin-arm64
             ext: ''
           - target: x86_64-pc-windows-msvc
