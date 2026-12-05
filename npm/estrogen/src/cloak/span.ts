@@ -8,6 +8,7 @@ export type SpanNavigate = (href: string) => void | Promise<void>;
 let installed = false;
 let navigate: SpanNavigate | undefined;
 const textRoots = new WeakMap<HTMLSpanElement, ShadowRoot>();
+const textValues = new WeakMap<HTMLSpanElement, string>();
 const linkStates = new WeakMap<
 	HTMLSpanElement,
 	{ href: string; target: string | null }
@@ -28,6 +29,7 @@ export function revealSpanText(root: ParentNode = document): void {
 			textRoots
 				.get(host)
 				?.replaceChildren(document.createTextNode(host.textContent || '---'));
+			textValues.delete(host);
 			continue;
 		}
 		try {
@@ -36,7 +38,10 @@ export function revealSpanText(root: ParentNode = document): void {
 				shadow = host.attachShadow({ mode: 'closed' });
 				textRoots.set(host, shadow);
 			}
-			shadow.replaceChildren(document.createTextNode(plaintext));
+			if (textValues.get(host) !== plaintext) {
+				shadow.replaceChildren(document.createTextNode(plaintext));
+				textValues.set(host, plaintext);
+			}
 			host.removeAttribute('data-ectext');
 		} catch {
 			// Leave the dash placeholder and ciphertext for a later hydration pass.
@@ -67,13 +72,13 @@ export function bindSpanLinks(root: ParentNode = document): void {
 			existing.href = href;
 			existing.target = target;
 			host.removeAttribute('data-eclink');
-			host.removeAttribute('data-target');
+			if (target !== null) host.removeAttribute('data-target');
 			continue;
 		}
 		const current = { href, target };
 		linkStates.set(host, current);
 		host.removeAttribute('data-eclink');
-		host.removeAttribute('data-target');
+		if (target !== null) host.removeAttribute('data-target');
 		host.addEventListener('mouseup', (event) => {
 			if (event.button === 1 && current.href) {
 				event.preventDefault();

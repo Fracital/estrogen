@@ -2,11 +2,13 @@ import {
 	Children,
 	createElement,
 	forwardRef,
+	memo,
 	useCallback,
 	useEffect,
 	useLayoutEffect,
 	useMemo,
 	useRef,
+	type CSSProperties,
 	type ElementType,
 	type HTMLAttributes,
 	type InputHTMLAttributes,
@@ -17,9 +19,18 @@ import type { CloakTextProps } from './props.js';
 import {
 	cipherFor,
 	ELLIPSIS_SHADOW_CSS,
+	getEllipsisStyleSheet,
 	makeDashPlaceholder,
 	resolveHoly,
 } from './render.js';
+
+const ELLIPSIS_HOST_STYLE: CSSProperties = Object.freeze({
+	display: 'inline-block',
+	maxWidth: '100%',
+	overflow: 'hidden',
+	textOverflow: 'ellipsis',
+	whiteSpace: 'nowrap',
+});
 
 export interface HolyRichProps extends HTMLAttributes<HTMLElement> {
 	as?: ElementType;
@@ -27,7 +38,7 @@ export interface HolyRichProps extends HTMLAttributes<HTMLElement> {
 }
 
 /** Encrypt static inline text runs, leaving wrapped elements and numbers alone. */
-export function HolyRich({
+export const HolyRich = memo(function HolyRich({
 	as: Component = 'span',
 	className = '',
 	children,
@@ -42,10 +53,10 @@ export function HolyRich({
 		{ ...props, className: `holy-rich ${className}`.trim() },
 		mapped,
 	);
-}
+});
 
 /** A visible dynamic span inside HolyRich. */
-export function HolyDynamic({
+export const HolyDynamic = memo(function HolyDynamic({
 	className = '',
 	children,
 	...props
@@ -55,7 +66,7 @@ export function HolyDynamic({
 		{ ...props, className: `holy-dynamic ${className}`.trim() },
 		children,
 	);
-}
+});
 
 export interface HolyProseProps
 	extends HTMLAttributes<HTMLElement>, CloakTextProps {
@@ -69,7 +80,7 @@ export interface HolyProseProps
  * Long selectable text, revealed into the light DOM or an open shadow root.
  * Unlike HolyText, selection and copying take priority over a closed root.
  */
-export function HolyProse({
+export const HolyProse = memo(function HolyProse({
 	as: Component = 'span',
 	text,
 	children,
@@ -89,17 +100,25 @@ export function HolyProse({
 		if (!host) return;
 		const result = resolveHoly(content, cipher, { revealForBots });
 		if (result.kind === 'keep') {
-			if (shadow.current)
-				shadow.current.textContent = makeDashPlaceholder(content);
+			if (shadow.current) {
+				const placeholder = makeDashPlaceholder(content);
+				if (shadow.current.textContent !== placeholder) {
+					shadow.current.textContent = placeholder;
+				}
+			}
 			return;
 		}
 		if (mode === 'shadow') {
 			if (!shadow.current) shadow.current = host.attachShadow({ mode: 'open' });
-			shadow.current.textContent = result.plaintext;
+			if (shadow.current.textContent !== result.plaintext) {
+				shadow.current.textContent = result.plaintext;
+			}
 		} else if (shadow.current) {
 			// A shadow root cannot be detached; keep it after a mode change.
-			shadow.current.textContent = result.plaintext;
-		} else {
+			if (shadow.current.textContent !== result.plaintext) {
+				shadow.current.textContent = result.plaintext;
+			}
+		} else if (host.textContent !== result.plaintext) {
 			host.textContent = result.plaintext;
 		}
 	}, [content, cipher, mode, revealForBots]);
@@ -113,7 +132,7 @@ export function HolyProse({
 		},
 		makeDashPlaceholder(content),
 	);
-}
+});
 
 export type HolyAttrName =
 	'aria-label' | 'aria-description' | 'title' | 'placeholder' | 'alt';
@@ -126,6 +145,18 @@ export interface UseHolyAttrResult {
 	placeholder: Record<string, string>;
 }
 
+function attrValuesSignature(values: HolyAttrValues): string {
+	let sig = '';
+	for (const key in values) {
+		if (!Object.prototype.hasOwnProperty.call(values, key)) continue;
+		const value = values[key as HolyAttrName];
+		if (typeof value === 'string') {
+			sig += `${key.length}:${key}=${value.length}:${value};`;
+		}
+	}
+	return sig;
+}
+
 /**
  * Keep accessible attributes as dashes in SSR HTML, then restore their text
  * on mount. The pre-hydration accessible name is dashes, not the real label.
@@ -134,19 +165,28 @@ export function useHolyAttr(
 	values: HolyAttrValues,
 	opts?: UseHolyAttrOptions,
 ): UseHolyAttrResult {
-	const signature = JSON.stringify(values);
+	const signature = attrValuesSignature(values);
 	const revealForBots = opts?.revealForBots ?? false;
 	const placeholder = useMemo(() => {
 		const out: Record<string, string> = Object.create(null);
-		for (const [name, value] of Object.entries(values)) {
+		for (const name in values) {
+			if (!Object.prototype.hasOwnProperty.call(values, name)) continue;
+			const value = values[name as HolyAttrName];
 			if (typeof value === 'string') out[name] = makeDashPlaceholder(value);
 		}
 		return out;
+		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [signature]);
 	const nodeRef = useRef<HTMLElement | null>(null);
+	const appliedRef = useRef<{
+		node: HTMLElement | null;
+		apply: ((node: HTMLElement) => void) | null;
+	}>({ node: null, apply: null });
 	const apply = useCallback(
 		(node: HTMLElement) => {
-			for (const [name, value] of Object.entries(values)) {
+			for (const name in values) {
+				if (!Object.prototype.hasOwnProperty.call(values, name)) continue;
+				const value = values[name as HolyAttrName];
 				if (typeof value !== 'string') continue;
 				const resolved = resolveHoly(value, cipherFor(value), {
 					revealForBots,
@@ -159,15 +199,25 @@ export function useHolyAttr(
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 		[signature, revealForBots],
 	);
-	const ref = useCallback<RefCallback<HTMLElement>>(
-		(node) => {
-			nodeRef.current = node;
-			if (node) apply(node);
-		},
-		[apply],
-	);
+	const applyRef = useRef(apply);
+	applyRef.current = apply;
+	const ref = useCallback<RefCallback<HTMLElement>>((node) => {
+		nodeRef.current = node;
+		if (!node) {
+			appliedRef.current = { node: null, apply: null };
+			return;
+		}
+		const fn = applyRef.current;
+		fn(node);
+		appliedRef.current = { node, apply: fn };
+	}, []);
 	useLayoutEffect(() => {
-		if (nodeRef.current) apply(nodeRef.current);
+		const node = nodeRef.current;
+		if (!node) return;
+		if (appliedRef.current.node === node && appliedRef.current.apply === apply)
+			return;
+		apply(node);
+		appliedRef.current = { node, apply };
 	}, [apply]);
 	return { ref, placeholder };
 }
@@ -180,30 +230,31 @@ export interface HolyInputProps extends Omit<
 }
 
 /** Input and textarea with cloaked placeholder, title and aria-label. */
-export const HolyInput = forwardRef<
-	HTMLInputElement | HTMLTextAreaElement,
-	HolyInputProps
->(function HolyInput(
-	{ as = 'input', placeholder, title, 'aria-label': ariaLabel, ...rest },
-	forwardedRef,
-) {
-	const values: HolyAttrValues = {};
-	if (typeof placeholder === 'string') values.placeholder = placeholder;
-	if (typeof title === 'string') values.title = title;
-	if (typeof ariaLabel === 'string') values['aria-label'] = ariaLabel;
-	const { ref, placeholder: attrs } = useHolyAttr(values);
-	const combined = useCallback<
-		RefCallback<HTMLInputElement | HTMLTextAreaElement>
-	>(
-		(node) => {
-			ref(node);
-			if (typeof forwardedRef === 'function') forwardedRef(node);
-			else if (forwardedRef) forwardedRef.current = node;
+export const HolyInput = memo(
+	forwardRef<HTMLInputElement | HTMLTextAreaElement, HolyInputProps>(
+		function HolyInput(
+			{ as = 'input', placeholder, title, 'aria-label': ariaLabel, ...rest },
+			forwardedRef,
+		) {
+			const values: HolyAttrValues = {};
+			if (typeof placeholder === 'string') values.placeholder = placeholder;
+			if (typeof title === 'string') values.title = title;
+			if (typeof ariaLabel === 'string') values['aria-label'] = ariaLabel;
+			const { ref, placeholder: attrs } = useHolyAttr(values);
+			const combined = useCallback<
+				RefCallback<HTMLInputElement | HTMLTextAreaElement>
+			>(
+				(node) => {
+					ref(node);
+					if (typeof forwardedRef === 'function') forwardedRef(node);
+					else if (forwardedRef) forwardedRef.current = node;
+				},
+				[ref, forwardedRef],
+			);
+			return createElement(as, { ...attrs, ...rest, ref: combined });
 		},
-		[ref, forwardedRef],
-	);
-	return createElement(as, { ...attrs, ...rest, ref: combined });
-});
+	),
+);
 
 export interface HolyDomTextProps
 	extends CloakTextProps, HTMLAttributes<HTMLElement> {
@@ -213,7 +264,7 @@ export interface HolyDomTextProps
 }
 
 /** Preserve a native DOM host (`as='h1'`, `as='span'`) from legacy React sites. */
-export function HolyDomText({
+export const HolyDomText = memo(function HolyDomText({
 	as: Component,
 	text,
 	children,
@@ -229,36 +280,82 @@ export function HolyDomText({
 	const cipher = cipherFor(content, ciphertext ?? encrypted);
 	const host = useRef<HTMLElement | null>(null);
 	const shadow = useRef<ShadowRoot | null>(null);
+	const ellipsisNodes = useRef<{
+		style: HTMLStyleElement | null;
+		span: HTMLSpanElement;
+		adopted: boolean;
+	} | null>(null);
+	const lastText = useRef<string | undefined>(undefined);
 	useEffect(() => {
 		if (!host.current) return;
 		const resolved = resolveHoly(content, cipher, { revealForBots });
 		if (resolved.kind === 'keep') {
-			if (shadow.current)
-				shadow.current.textContent = makeDashPlaceholder(content);
+			if (shadow.current) {
+				if (ellipsisNodes.current) {
+					if (
+						ellipsisNodes.current.adopted &&
+						'adoptedStyleSheets' in shadow.current
+					) {
+						shadow.current.adoptedStyleSheets = [];
+					}
+					ellipsisNodes.current = null;
+					lastText.current = undefined;
+				}
+				const placeholder = makeDashPlaceholder(content);
+				if (lastText.current !== placeholder) {
+					shadow.current.textContent = placeholder;
+					lastText.current = placeholder;
+				}
+			}
 			return;
 		}
 		if (!shadow.current)
 			shadow.current = host.current.attachShadow({ mode: 'closed' });
 		if (!ellipsis) {
-			shadow.current.textContent = resolved.plaintext;
+			if (ellipsisNodes.current) {
+				if (
+					ellipsisNodes.current.adopted &&
+					'adoptedStyleSheets' in shadow.current
+				) {
+					shadow.current.adoptedStyleSheets = [];
+				}
+				ellipsisNodes.current = null;
+				lastText.current = undefined;
+			}
+			if (lastText.current !== resolved.plaintext) {
+				shadow.current.textContent = resolved.plaintext;
+				lastText.current = resolved.plaintext;
+			}
 			return;
 		}
-		const style = document.createElement('style');
-		style.textContent = ELLIPSIS_SHADOW_CSS;
-		const span = document.createElement('span');
-		span.className = 'holy-ellipsis';
-		span.textContent = resolved.plaintext;
-		shadow.current.replaceChildren(style, span);
+		if (ellipsisNodes.current) {
+			if (lastText.current !== resolved.plaintext) {
+				ellipsisNodes.current.span.textContent = resolved.plaintext;
+				lastText.current = resolved.plaintext;
+			}
+			return;
+		}
+		const spanEl = document.createElement('span');
+		spanEl.className = 'holy-ellipsis';
+		spanEl.textContent = resolved.plaintext;
+		const sheet =
+			'adoptedStyleSheets' in shadow.current ? getEllipsisStyleSheet() : null;
+		if (sheet) {
+			shadow.current.adoptedStyleSheets = [sheet];
+			shadow.current.replaceChildren(spanEl);
+			ellipsisNodes.current = { style: null, span: spanEl, adopted: true };
+		} else {
+			const styleEl = document.createElement('style');
+			styleEl.textContent = ELLIPSIS_SHADOW_CSS;
+			shadow.current.replaceChildren(styleEl, spanEl);
+			ellipsisNodes.current = { style: styleEl, span: spanEl, adopted: false };
+		}
+		lastText.current = resolved.plaintext;
 	}, [content, cipher, ellipsis, revealForBots]);
 	const hostStyle = ellipsis
-		? {
-				display: 'inline-block',
-				maxWidth: '100%',
-				overflow: 'hidden',
-				textOverflow: 'ellipsis',
-				whiteSpace: 'nowrap',
-				...style,
-			}
+		? style
+			? { ...ELLIPSIS_HOST_STYLE, ...style }
+			: ELLIPSIS_HOST_STYLE
 		: style;
 	return createElement(
 		Component,
@@ -271,4 +368,4 @@ export function HolyDomText({
 		},
 		makeDashPlaceholder(content),
 	);
-}
+});

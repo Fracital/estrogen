@@ -9,14 +9,19 @@ import { runInNewContext } from 'node:vm';
 import { transform } from '@astrojs/compiler';
 import {
 	defineCloakElements,
+	fromBase64,
 	getObfuscatedCiphertext,
 	holyDecrypt,
 	holyDecryptJson,
 	linkElementProps,
+	loadDecryptionKey,
+	makeDashPlaceholder,
 	registerObfuscatedStrings,
 	setCloakKeyProvider,
+	setCloakRoot,
 	setCloakStringMapProvider,
 	textElementProps,
+	toBase64,
 } from '@sysce/estrogen/cloak';
 import {
 	buildEncryptedStringMap,
@@ -338,5 +343,649 @@ test('Svelte and Astro component sources compile', async () => {
 		assert.ok(
 			readFileSync(`${astro}.d.ts`, 'utf8').includes('AstroComponentFactory'),
 		);
+	}
+});
+
+function createReactHookHarness() {
+	const hooks = [];
+	let cursor = 0;
+	const pendingLayout = [];
+	const pendingPassive = [];
+
+	function depsChanged(prev, next) {
+		if (!prev || !next || prev.length !== next.length) return true;
+		for (let i = 0; i < prev.length; i++) {
+			if (!Object.is(prev[i], next[i])) return true;
+		}
+		return false;
+	}
+
+	const dispatcher = {
+		useRef(initial) {
+			const idx = cursor++;
+			if (!(idx in hooks)) hooks[idx] = { current: initial };
+			return hooks[idx];
+		},
+		useMemo(factory, deps) {
+			const idx = cursor++;
+			const prev = hooks[idx];
+			if (!prev || depsChanged(prev.deps, deps)) {
+				const value = factory();
+				hooks[idx] = { value, deps };
+				return value;
+			}
+			return prev.value;
+		},
+		useCallback(fn, deps) {
+			return dispatcher.useMemo(() => fn, deps);
+		},
+		useLayoutEffect(effect, deps) {
+			const idx = cursor++;
+			const prev = hooks[idx];
+			if (!prev || depsChanged(prev.deps, deps)) {
+				hooks[idx] = { deps, cleanup: prev?.cleanup };
+				pendingLayout.push({ idx, effect });
+			}
+		},
+		useEffect(effect, deps) {
+			const idx = cursor++;
+			const prev = hooks[idx];
+			if (!prev || depsChanged(prev.deps, deps)) {
+				hooks[idx] = { deps, cleanup: prev?.cleanup };
+				pendingPassive.push({ idx, effect });
+			}
+		},
+	};
+
+	const internals =
+		React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+
+	function render(fn) {
+		cursor = 0;
+		const prev = internals.H;
+		internals.H = dispatcher;
+		try {
+			return fn();
+		} finally {
+			internals.H = prev;
+		}
+	}
+
+	function flushQueue(queue) {
+		while (queue.length > 0) {
+			const item = queue.shift();
+			hooks[item.idx].cleanup?.();
+			hooks[item.idx].cleanup = item.effect();
+		}
+	}
+
+	return {
+		render,
+		flushLayoutEffects: () => flushQueue(pendingLayout),
+		flushEffects: () => flushQueue(pendingPassive),
+	};
+}
+
+test('holyDecrypt caches key and plaintext and invalidates cache on key change', () => {
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const sessionA = createEncryptionSession();
+	const sessionB = createEncryptionSession();
+	const cipherA = encryptText('Alpha secret', sessionA);
+	const cipherB = encryptText('Beta secret', sessionB);
+	let activeKey = sessionA.combinedKeyBase64;
+	let providerCalls = 0;
+
+	try {
+		setCloakKeyProvider(() => {
+			providerCalls++;
+			return activeKey;
+		});
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+		assert.equal(
+			providerCalls,
+			1,
+			'holyDecrypt should not reload the key once cachedKey is loaded',
+		);
+
+		// Changing provider clears both cachedKey and decryptCache.
+		activeKey = sessionB.combinedKeyBase64;
+		setCloakKeyProvider(() => {
+			providerCalls++;
+			return activeKey;
+		});
+		assert.equal(
+			holyDecrypt(cipherA),
+			'',
+			'stale plaintext from previous key must not be served after setCloakKeyProvider',
+		);
+		assert.equal(holyDecrypt(cipherB), 'Beta secret');
+
+		// Reloading a different key via loadDecryptionKey() clears decryptCache.
+		setCloakKeyProvider(undefined);
+		let domKeyText = sessionA.combinedKeyBase64;
+		let getElementCalls = 0;
+		const root = {
+			getElementById(id) {
+				if (id !== 'eckey') return null;
+				getElementCalls++;
+				return { textContent: domKeyText };
+			},
+		};
+		Object.defineProperty(globalThis, 'document', {
+			value: { getElementById: () => null },
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+		setCloakRoot(() => root);
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+		assert.equal(
+			getElementCalls,
+			1,
+			'repeated decrypts should not re-query #eckey in the DOM',
+		);
+
+		// Mutate #eckey and explicitly reload key: cache must invalidate.
+		domKeyText = sessionB.combinedKeyBase64;
+		assert.equal(loadDecryptionKey(), true);
+		assert.equal(
+			holyDecrypt(cipherA),
+			'',
+			'stale plaintext must not be served after loadDecryptionKey loads a new key',
+		);
+		assert.equal(holyDecrypt(cipherB), 'Beta secret');
+
+		// Calling setCloakRoot clears the cache even if the same ciphertext is requested.
+		setCloakRoot(() => ({
+			getElementById: (id) =>
+				id === 'eckey' ? { textContent: sessionA.combinedKeyBase64 } : null,
+		}));
+		assert.equal(
+			holyDecrypt(cipherB),
+			'',
+			'stale plaintext must not be served after setCloakRoot changes the key',
+		);
+		assert.equal(holyDecrypt(cipherA), 'Alpha secret');
+	} finally {
+		setCloakKeyProvider(undefined);
+		setCloakRoot(undefined);
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+	}
+});
+
+test('useHolyAttr applies attributes once on mount and avoids JSON.stringify', async () => {
+	const { useHolyAttr } = await import('@sysce/estrogen/cloak/react');
+	const session = createEncryptionSession();
+	const originalStringify = JSON.stringify;
+	let stringifyCalls = 0;
+	JSON.stringify = (...args) => {
+		stringifyCalls++;
+		return originalStringify(...args);
+	};
+
+	const setCalls = [];
+	const nodeA = {
+		attrs: new Map(),
+		setAttribute(name, value) {
+			setCalls.push([this, name, value]);
+			this.attrs.set(name, value);
+		},
+	};
+	const nodeB = {
+		attrs: new Map(),
+		setAttribute(name, value) {
+			setCalls.push([this, name, value]);
+			this.attrs.set(name, value);
+		},
+	};
+
+	try {
+		setCloakKeyProvider(() => session.combinedKeyBase64);
+		setCloakStringMapProvider(() => ({
+			'Search games': encryptText('Search games', session),
+			'Filter input': encryptText('Filter input', session),
+			'Updated label': encryptText('Updated label', session),
+		}));
+
+		const harness = createReactHookHarness();
+		const first = harness.render(() =>
+			useHolyAttr({
+				placeholder: 'Search games',
+				'aria-label': 'Filter input',
+			}),
+		);
+		assert.deepEqual(
+			{ ...first.placeholder },
+			{ placeholder: '------ -----', 'aria-label': '------ -----' },
+		);
+
+		// Simulate React mount commit: ref(node) runs, then useLayoutEffect runs.
+		first.ref(nodeA);
+		harness.flushLayoutEffects();
+		assert.equal(
+			setCalls.length,
+			2,
+			'mount should apply each attribute once, not twice',
+		);
+		assert.equal(nodeA.attrs.get('placeholder'), 'Search games');
+		assert.equal(nodeA.attrs.get('aria-label'), 'Filter input');
+
+		// Re-render with a fresh object holding identical values: zero DOM writes.
+		const second = harness.render(() =>
+			useHolyAttr({
+				placeholder: 'Search games',
+				'aria-label': 'Filter input',
+			}),
+		);
+		harness.flushLayoutEffects();
+		assert.equal(second.ref, first.ref, 'ref callback identity stays stable');
+		assert.equal(second.placeholder, first.placeholder);
+		assert.equal(setCalls.length, 2);
+
+		// Re-render with changed values on the same node: applies once via layout effect.
+		harness.render(() =>
+			useHolyAttr({
+				placeholder: 'Updated label',
+				'aria-label': 'Filter input',
+			}),
+		);
+		harness.flushLayoutEffects();
+		assert.equal(setCalls.length, 4);
+		assert.equal(nodeA.attrs.get('placeholder'), 'Updated label');
+
+		// Swapping the DOM node applies once to the new node.
+		second.ref(null);
+		second.ref(nodeB);
+		harness.flushLayoutEffects();
+		assert.equal(setCalls.length, 6);
+		assert.equal(nodeB.attrs.get('placeholder'), 'Updated label');
+
+		assert.equal(
+			stringifyCalls,
+			0,
+			'useHolyAttr should not call JSON.stringify on render',
+		);
+	} finally {
+		JSON.stringify = originalStringify;
+		setCloakKeyProvider(undefined);
+		setCloakStringMapProvider(undefined);
+	}
+});
+
+test('HolyDomText reuses ellipsis shadow DOM nodes and components are memoized', async () => {
+	const { HolyDomText, HolyText } = await import('@sysce/estrogen/cloak/react');
+	assert.equal(HolyDomText.$$typeof, Symbol.for('react.memo'));
+	assert.equal(HolyText.$$typeof, Symbol.for('react.memo'));
+	assert.equal(makeDashPlaceholder('Hello world'), '----- -----');
+	assert.equal(makeDashPlaceholder('Hello world'), '----- -----');
+
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const session = createEncryptionSession();
+	const cipher1 = encryptText('First ellipsis text', session);
+	const cipher2 = encryptText('Second ellipsis text', session);
+	const cipher3 = encryptText('Plain shadow text', session);
+	const cipher4 = encryptText('Ellipsis restored', session);
+
+	const created = { style: 0, span: 0 };
+	const shadow = {
+		children: [],
+		replaceCalls: 0,
+		_textContent: '',
+		get textContent() {
+			return this._textContent;
+		},
+		set textContent(value) {
+			this._textContent = value;
+			this.children = [];
+		},
+		replaceChildren(...nodes) {
+			this.replaceCalls++;
+			this.children = nodes;
+		},
+	};
+	let attachCalls = 0;
+	const hostNode = {
+		attachShadow({ mode }) {
+			assert.equal(mode, 'closed');
+			attachCalls++;
+			return shadow;
+		},
+	};
+
+	try {
+		Object.defineProperty(globalThis, 'document', {
+			value: {
+				getElementById: () => null,
+				createElement(tag) {
+					if (tag === 'style') created.style++;
+					if (tag === 'span') created.span++;
+					return { tagName: tag.toUpperCase(), className: '', textContent: '' };
+				},
+			},
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+		setCloakKeyProvider(() => session.combinedKeyBase64);
+
+		const harness = createReactHookHarness();
+		const el1 = harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'First ellipsis text',
+				ciphertext: cipher1,
+				ellipsis: true,
+			}),
+		);
+		el1.props.ref.current = hostNode;
+		harness.flushEffects();
+
+		assert.equal(attachCalls, 1);
+		assert.equal(created.style, 1);
+		assert.equal(created.span, 1);
+		assert.equal(shadow.replaceCalls, 1);
+		const initialStyle = shadow.children[0];
+		const initialSpan = shadow.children[1];
+		assert.equal(initialSpan.className, 'holy-ellipsis');
+		assert.equal(initialSpan.textContent, 'First ellipsis text');
+
+		// Updating text in ellipsis mode reuses the existing style and span nodes.
+		harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Second ellipsis text',
+				ciphertext: cipher2,
+				ellipsis: true,
+			}),
+		);
+		harness.flushEffects();
+
+		assert.equal(attachCalls, 1);
+		assert.equal(created.style, 1);
+		assert.equal(created.span, 1);
+		assert.equal(shadow.replaceCalls, 1);
+		assert.equal(shadow.children[0], initialStyle);
+		assert.equal(shadow.children[1], initialSpan);
+		assert.equal(initialSpan.textContent, 'Second ellipsis text');
+
+		// Turning ellipsis off writes directly to shadow.textContent.
+		harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Plain shadow text',
+				ciphertext: cipher3,
+				ellipsis: false,
+			}),
+		);
+		harness.flushEffects();
+		assert.equal(shadow.textContent, 'Plain shadow text');
+
+		// Turning ellipsis back on rebuilds the style and span cleanly.
+		harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Ellipsis restored',
+				ciphertext: cipher4,
+				ellipsis: true,
+			}),
+		);
+		harness.flushEffects();
+		assert.equal(created.style, 2);
+		assert.equal(created.span, 2);
+		assert.equal(shadow.replaceCalls, 2);
+		assert.equal(shadow.children[1].textContent, 'Ellipsis restored');
+	} finally {
+		setCloakKeyProvider(undefined);
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+	}
+});
+
+test('AES-256-CBC decryptor matches node:crypto across block boundaries and caches failures', () => {
+	const session = createEncryptionSession();
+	let providerCalls = 0;
+	setCloakKeyProvider(() => {
+		providerCalls++;
+		return session.combinedKeyBase64;
+	});
+
+	try {
+		const samples = [
+			'a',
+			'123456789012345',
+			'1234567890123456',
+			'12345678901234567',
+			'x'.repeat(32),
+			'y'.repeat(48),
+			'z'.repeat(1024),
+			'hello \u0000 世界 🪿 café',
+		];
+		for (const sample of samples) {
+			const cipher = createCipheriv(
+				'aes-256-cbc',
+				Buffer.from(session.key),
+				Buffer.from(session.iv),
+			);
+			const expected = Buffer.concat([
+				cipher.update(sample, 'utf8'),
+				cipher.final(),
+			]).toString('base64');
+			assert.equal(holyDecrypt(expected), sample);
+		}
+		assert.equal(
+			providerCalls,
+			1,
+			'all block sizes should reuse the single expanded key schedule',
+		);
+
+		// Invalid lengths and corrupt ciphertext fail cleanly and are negatively cached.
+		const badCipher = toBase64(new Uint8Array(16));
+		const shortCipher = toBase64(new Uint8Array(15));
+		assert.equal(holyDecrypt(badCipher), '');
+		const callsAfterFirstFailure = providerCalls;
+		assert.equal(holyDecrypt(badCipher), '');
+		assert.equal(holyDecrypt(badCipher), '');
+		assert.equal(
+			providerCalls,
+			callsAfterFirstFailure,
+			'repeated corrupt ciphertext calls must hit the negative cache without reloading the key',
+		);
+		assert.equal(holyDecrypt(shortCipher), '');
+	} finally {
+		setCloakKeyProvider(undefined);
+	}
+});
+
+test('base64 chunked round-trip, Unicode makeDashPlaceholder, and empty-string registry fast path', () => {
+	const large = new Uint8Array(20_000);
+	for (let i = 0; i < large.length; i++) large[i] = i & 0xff;
+	const encoded = toBase64(large);
+	assert.deepEqual(fromBase64(encoded), large);
+
+	assert.equal(
+		makeDashPlaceholder('hello 世界 🪿\n\t ok'),
+		'----- -- -\n\t --',
+	);
+
+	let providerCalls = 0;
+	setCloakStringMapProvider(() => {
+		providerCalls++;
+		return { nonEmpty: 'cipher' };
+	});
+	try {
+		assert.equal(getObfuscatedCiphertext(''), undefined);
+		assert.equal(
+			providerCalls,
+			0,
+			'empty string should short-circuit before calling stringMapProvider',
+		);
+		assert.equal(getObfuscatedCiphertext('nonEmpty'), 'cipher');
+		assert.equal(providerCalls, 1);
+	} finally {
+		setCloakStringMapProvider(undefined);
+	}
+});
+
+test('HolyDomText uses adoptedStyleSheets when supported and all React cloak wrappers are memoized', async () => {
+	const {
+		HolyDomText,
+		HolyText,
+		HolyRich,
+		HolyDynamic,
+		HolyProse,
+		HolyInput,
+		HolyLink,
+		HolyNativeLink,
+	} = await import('@sysce/estrogen/cloak/react');
+	const memoSymbol = Symbol.for('react.memo');
+	for (const component of [
+		HolyDomText,
+		HolyText,
+		HolyRich,
+		HolyDynamic,
+		HolyProse,
+		HolyInput,
+		HolyLink,
+		HolyNativeLink,
+	]) {
+		assert.equal(component.$$typeof, memoSymbol);
+	}
+
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const originalSheet = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'CSSStyleSheet',
+	);
+	const session = createEncryptionSession();
+	const cipher1 = encryptText('Adopted first', session);
+	const cipher2 = encryptText('Adopted second', session);
+	const cipher3 = encryptText('Plain text', session);
+
+	let sheetConstructions = 0;
+	class FakeStyleSheet {
+		constructor() {
+			sheetConstructions++;
+			this.cssText = '';
+		}
+		replaceSync(css) {
+			this.cssText = css;
+		}
+	}
+
+	const created = { style: 0, span: 0 };
+	const shadow = {
+		adoptedStyleSheets: [],
+		children: [],
+		replaceCalls: 0,
+		_textContent: '',
+		get textContent() {
+			return this._textContent;
+		},
+		set textContent(value) {
+			this._textContent = value;
+			this.children = [];
+		},
+		replaceChildren(...nodes) {
+			this.replaceCalls++;
+			this.children = nodes;
+		},
+	};
+	const hostNode = {
+		attachShadow() {
+			return shadow;
+		},
+	};
+
+	try {
+		Object.defineProperty(globalThis, 'CSSStyleSheet', {
+			value: FakeStyleSheet,
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+		Object.defineProperty(globalThis, 'document', {
+			value: {
+				getElementById: () => null,
+				createElement(tag) {
+					if (tag === 'style') created.style++;
+					if (tag === 'span') created.span++;
+					return { tagName: tag.toUpperCase(), className: '', textContent: '' };
+				},
+			},
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+		setCloakKeyProvider(() => session.combinedKeyBase64);
+
+		const harness = createReactHookHarness();
+		const el1 = harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Adopted first',
+				ciphertext: cipher1,
+				ellipsis: true,
+			}),
+		);
+		const el1Again = harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Adopted first',
+				ciphertext: cipher1,
+				ellipsis: true,
+			}),
+		);
+		assert.equal(
+			el1.props.style,
+			el1Again.props.style,
+			'ellipsis host style should reuse the frozen constant when no style prop is passed',
+		);
+
+		el1.props.ref.current = hostNode;
+		harness.flushEffects();
+		assert.equal(sheetConstructions, 1);
+		assert.equal(created.style, 0, 'adoptedStyleSheets avoids <style> nodes');
+		assert.equal(created.span, 1);
+		assert.equal(shadow.adoptedStyleSheets.length, 1);
+		assert.equal(shadow.replaceCalls, 1);
+		assert.equal(shadow.children[0].textContent, 'Adopted first');
+
+		// Updating text reuses the same span and keeps the adopted stylesheet.
+		harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Adopted second',
+				ciphertext: cipher2,
+				ellipsis: true,
+			}),
+		);
+		harness.flushEffects();
+		assert.equal(created.style, 0);
+		assert.equal(created.span, 1);
+		assert.equal(shadow.replaceCalls, 1);
+		assert.equal(shadow.children[0].textContent, 'Adopted second');
+
+		// Leaving ellipsis mode clears adoptedStyleSheets.
+		harness.render(() =>
+			HolyDomText.type({
+				as: 'span',
+				text: 'Plain text',
+				ciphertext: cipher3,
+				ellipsis: false,
+			}),
+		);
+		harness.flushEffects();
+		assert.equal(shadow.adoptedStyleSheets.length, 0);
+		assert.equal(shadow.textContent, 'Plain text');
+	} finally {
+		setCloakKeyProvider(undefined);
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+		if (!originalSheet) delete globalThis.CSSStyleSheet;
+		else Object.defineProperty(globalThis, 'CSSStyleSheet', originalSheet);
 	}
 });

@@ -42,6 +42,7 @@ export function registerObfuscatedStrings(map: Record<string, string>): void {
  * registered, which tells callers to render the plaintext directly.
  */
 export function getObfuscatedCiphertext(text: string): string | undefined {
+	if (!text) return undefined;
 	if (typeof window !== 'undefined') {
 		const map = window[GLOBAL];
 		const fromGlobal = map && Object.hasOwn(map, text) ? map[text] : undefined;

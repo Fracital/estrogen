@@ -8,6 +8,7 @@ import { holyDecrypt, isLikelyBot } from './decrypt.js';
 import {
 	cipherFor,
 	ELLIPSIS_SHADOW_CSS,
+	getEllipsisStyleSheet,
 	makeDashPlaceholder,
 	resolveHoly,
 } from './render.js';
@@ -43,6 +44,15 @@ export class HolyTextElement extends ElementBase {
 
 	private shadow?: ShadowRoot;
 	private observer?: MutationObserver;
+	private ellipsisStyle?: HTMLStyleElement;
+	private ellipsisSpan?: HTMLSpanElement;
+	private adoptedEllipsis = false;
+	private textNode?: Text;
+	private lastRender?: {
+		kind: 'keep' | 'reveal';
+		value: string;
+		ellipsis: boolean;
+	};
 
 	connectedCallback(): void {
 		this.reveal();
@@ -85,28 +95,76 @@ export class HolyTextElement extends ElementBase {
 		const res = resolveHoly(text, cipher, {
 			revealForBots: this.hasAttribute('reveal-for-bots'),
 		});
+		const isEllipsis = this.hasAttribute('ellipsis');
+		const value =
+			res.kind === 'keep' ? makeDashPlaceholder(text) : res.plaintext;
+		if (
+			this.lastRender &&
+			this.lastRender.kind === res.kind &&
+			this.lastRender.value === value &&
+			this.lastRender.ellipsis === (res.kind === 'reveal' && isEllipsis)
+		) {
+			return;
+		}
 		if (res.kind === 'keep') {
 			// Once a closed shadow root exists, the browser no longer displays the
 			// light DOM. Keep the placeholder visible after a failed re-decrypt.
 			if (this.shadow) {
-				this.shadow.replaceChildren(
-					document.createTextNode(makeDashPlaceholder(text)),
-				);
+				if (this.adoptedEllipsis) {
+					this.shadow.adoptedStyleSheets = [];
+					this.adoptedEllipsis = false;
+				}
+				this.ellipsisStyle = undefined;
+				this.ellipsisSpan = undefined;
+				if (this.textNode) {
+					this.textNode.data = value;
+				} else {
+					this.textNode = document.createTextNode(value);
+					this.shadow.replaceChildren(this.textNode);
+				}
+				this.lastRender = { kind: 'keep', value, ellipsis: false };
 			}
 			return;
 		}
 
 		if (!this.shadow) this.shadow = this.attachShadow({ mode: 'closed' });
-		if (this.hasAttribute('ellipsis')) {
-			const style = document.createElement('style');
-			style.textContent = ELLIPSIS_SHADOW_CSS;
-			const span = document.createElement('span');
-			span.className = 'holy-ellipsis';
-			span.textContent = res.plaintext;
-			this.shadow.replaceChildren(style, span);
+		if (isEllipsis) {
+			if (this.ellipsisSpan) {
+				this.ellipsisSpan.textContent = value;
+			} else {
+				const sheet = getEllipsisStyleSheet();
+				const span = document.createElement('span');
+				span.className = 'holy-ellipsis';
+				span.textContent = value;
+				if (sheet && 'adoptedStyleSheets' in this.shadow) {
+					this.shadow.adoptedStyleSheets = [sheet];
+					this.adoptedEllipsis = true;
+					this.shadow.replaceChildren(span);
+					this.ellipsisStyle = undefined;
+				} else {
+					const style = document.createElement('style');
+					style.textContent = ELLIPSIS_SHADOW_CSS;
+					this.shadow.replaceChildren(style, span);
+					this.ellipsisStyle = style;
+				}
+				this.ellipsisSpan = span;
+				this.textNode = undefined;
+			}
 		} else {
-			this.shadow.replaceChildren(document.createTextNode(res.plaintext));
+			if (this.adoptedEllipsis) {
+				this.shadow.adoptedStyleSheets = [];
+				this.adoptedEllipsis = false;
+			}
+			this.ellipsisStyle = undefined;
+			this.ellipsisSpan = undefined;
+			if (this.textNode) {
+				this.textNode.data = value;
+			} else {
+				this.textNode = document.createTextNode(value);
+				this.shadow.replaceChildren(this.textNode);
+			}
 		}
+		this.lastRender = { kind: 'reveal', value, ellipsis: isEllipsis };
 	}
 }
 
@@ -124,12 +182,16 @@ export class HolyLinkElement extends ElementBase {
 
 	private shadow?: ShadowRoot;
 	private anchor?: HTMLAnchorElement;
+	private revealedHref?: string;
 
 	connectedCallback(): void {
 		this.build();
 	}
 
-	attributeChangedCallback(): void {
+	attributeChangedCallback(name: string): void {
+		if (name === 'href-cipher' || name === 'data-eclink' || name === 'href') {
+			this.revealedHref = undefined;
+		}
 		if (this.isConnected) this.build();
 	}
 
@@ -150,16 +212,26 @@ export class HolyLinkElement extends ElementBase {
 			this.anchor = a;
 
 			const reveal = (): void => {
-				if (!isLikelyBot()) a.setAttribute('href', this.realHref());
+				if (isLikelyBot()) return;
+				if (this.revealedHref !== undefined) return;
+				const next = this.realHref();
+				this.revealedHref = next;
+				a.setAttribute('href', next);
 			};
 			const hide = (): void => {
-				if (!this.matches(':focus-within')) a.setAttribute('href', '#');
+				if (!this.matches(':focus-within')) {
+					this.revealedHref = undefined;
+					a.setAttribute('href', '#');
+				}
 			};
 			a.addEventListener('pointerenter', reveal);
 			a.addEventListener('pointerdown', reveal);
 			a.addEventListener('focus', reveal);
 			a.addEventListener('pointerleave', hide);
-			a.addEventListener('blur', () => a.setAttribute('href', '#'));
+			a.addEventListener('blur', () => {
+				this.revealedHref = undefined;
+				a.setAttribute('href', '#');
+			});
 			// Preserve the browser's native behavior for middle click,
 			// Ctrl/Meta/Shift click, download, target and keyboard activation.
 			// Do not call window.open or preventDefault for a valid href.

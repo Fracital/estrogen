@@ -1,10 +1,14 @@
 import {
 	createElement,
+	memo,
+	useCallback,
 	useRef,
 	type ElementType,
 	type HTMLAttributes,
+	type FocusEvent as ReactFocusEvent,
 	type MouseEvent as ReactMouseEvent,
 	type ReactNode,
+	type PointerEvent as ReactPointerEvent,
 } from 'react';
 import './elements.js';
 import { holyDecrypt } from './decrypt.js';
@@ -54,7 +58,7 @@ export interface HolyLinkProps
 	onNavigate?: (href: string) => void;
 }
 
-export function HolyText({
+export const HolyText = memo(function HolyText({
 	text,
 	ciphertext,
 	encrypted,
@@ -83,9 +87,9 @@ export function HolyText({
 		revealForBots,
 	});
 	return createElement('holy-text', { ...attributes, ...cloak }, placeholder);
-}
+});
 
-export function HolyLink({
+export const HolyLink = memo(function HolyLink({
 	as,
 	href,
 	hrefCipher,
@@ -149,6 +153,29 @@ export function HolyLink({
 		},
 		label,
 	);
+});
+
+function revealAnchor(
+	host: HTMLAnchorElement | null,
+	revealedHref: { current: string | undefined },
+	cipher: string | undefined,
+	href: string | undefined,
+): string {
+	if (revealedHref.current !== undefined) return revealedHref.current;
+	const next = (cipher ? holyDecrypt(cipher) : href) || '#';
+	if (host) {
+		host.setAttribute('href', next);
+		revealedHref.current = next;
+	}
+	return next;
+}
+
+function hideAnchor(
+	host: HTMLAnchorElement | null,
+	revealedHref: { current: string | undefined },
+): void {
+	revealedHref.current = undefined;
+	host?.setAttribute('href', '#');
 }
 
 /**
@@ -156,7 +183,7 @@ export function HolyLink({
  * Use this for sites whose link CSS and browser semantics depend on <a>.
  * The real URL is set only during interaction, then hidden on blur or leave.
  */
-export function HolyNativeLink({
+export const HolyNativeLink = memo(function HolyNativeLink({
 	href,
 	hrefCipher,
 	encryptedHref,
@@ -178,34 +205,132 @@ export function HolyNativeLink({
 }: HolyLinkProps): ReactNode {
 	const host = useRef<HTMLAnchorElement>(null);
 	const cipher = cipherFor(href ?? '', hrefCipher ?? encryptedHref);
-	const destination = (): string =>
-		(cipher ? holyDecrypt(cipher) : href) || '#';
-	const reveal = (): void => {
-		const next = destination();
-		if (host.current) host.current.setAttribute('href', next);
-	};
-	const hide = (): void => {
-		host.current?.setAttribute('href', '#');
-	};
-	const handleClick = (event: ReactMouseEvent<HTMLAnchorElement>): void => {
-		onClick?.(event);
-		if (event.defaultPrevented) return;
-		reveal();
-		const next = host.current?.getAttribute('href') ?? '#';
-		if (
-			!onNavigate ||
-			event.button !== 0 ||
-			event.ctrlKey ||
-			event.metaKey ||
-			event.shiftKey ||
-			event.altKey ||
-			(target && target !== '_self') ||
-			/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(next)
-		)
-			return;
-		event.preventDefault();
-		onNavigate(next);
-	};
+	const revealedHref = useRef<string | undefined>(undefined);
+	const propsRef = useRef({
+		cipher,
+		href,
+		target,
+		onNavigate,
+		onClick,
+		onAuxClick,
+		onPointerDown,
+		onPointerLeave,
+		onFocus,
+		onBlur,
+		onContextMenu,
+	});
+	if (propsRef.current.cipher !== cipher || propsRef.current.href !== href) {
+		revealedHref.current = undefined;
+	}
+	propsRef.current.cipher = cipher;
+	propsRef.current.href = href;
+	propsRef.current.target = target;
+	propsRef.current.onNavigate = onNavigate;
+	propsRef.current.onClick = onClick;
+	propsRef.current.onAuxClick = onAuxClick;
+	propsRef.current.onPointerDown = onPointerDown;
+	propsRef.current.onPointerLeave = onPointerLeave;
+	propsRef.current.onFocus = onFocus;
+	propsRef.current.onBlur = onBlur;
+	propsRef.current.onContextMenu = onContextMenu;
+
+	const handleClick = useCallback(
+		(event: ReactMouseEvent<HTMLAnchorElement>): void => {
+			const {
+				cipher: currentCipher,
+				href: currentHref,
+				target: linkTarget,
+				onClick: click,
+				onNavigate: navigate,
+			} = propsRef.current;
+			click?.(event);
+			if (event.defaultPrevented) return;
+			const next = revealAnchor(
+				host.current,
+				revealedHref,
+				currentCipher,
+				currentHref,
+			);
+			if (
+				!navigate ||
+				event.button !== 0 ||
+				event.ctrlKey ||
+				event.metaKey ||
+				event.shiftKey ||
+				event.altKey ||
+				(linkTarget && linkTarget !== '_self') ||
+				/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(next)
+			)
+				return;
+			event.preventDefault();
+			navigate(next);
+		},
+		[],
+	);
+	const handleAuxClick = useCallback(
+		(event: ReactMouseEvent<HTMLAnchorElement>): void => {
+			const {
+				cipher: currentCipher,
+				href: currentHref,
+				onAuxClick: auxClick,
+			} = propsRef.current;
+			auxClick?.(event);
+			if (!event.defaultPrevented && event.button === 1) {
+				revealAnchor(host.current, revealedHref, currentCipher, currentHref);
+			}
+		},
+		[],
+	);
+	const handlePointerDown = useCallback(
+		(event: ReactPointerEvent<HTMLAnchorElement>): void => {
+			const {
+				cipher: currentCipher,
+				href: currentHref,
+				onPointerDown: pointerDown,
+			} = propsRef.current;
+			revealAnchor(host.current, revealedHref, currentCipher, currentHref);
+			pointerDown?.(event);
+		},
+		[],
+	);
+	const handlePointerLeave = useCallback(
+		(event: ReactPointerEvent<HTMLAnchorElement>): void => {
+			hideAnchor(host.current, revealedHref);
+			propsRef.current.onPointerLeave?.(event);
+		},
+		[],
+	);
+	const handleFocus = useCallback(
+		(event: ReactFocusEvent<HTMLAnchorElement>): void => {
+			const {
+				cipher: currentCipher,
+				href: currentHref,
+				onFocus: focus,
+			} = propsRef.current;
+			revealAnchor(host.current, revealedHref, currentCipher, currentHref);
+			focus?.(event);
+		},
+		[],
+	);
+	const handleBlur = useCallback(
+		(event: ReactFocusEvent<HTMLAnchorElement>): void => {
+			hideAnchor(host.current, revealedHref);
+			propsRef.current.onBlur?.(event);
+		},
+		[],
+	);
+	const handleContextMenu = useCallback(
+		(event: ReactMouseEvent<HTMLAnchorElement>): void => {
+			const {
+				cipher: currentCipher,
+				href: currentHref,
+				onContextMenu: contextMenu,
+			} = propsRef.current;
+			revealAnchor(host.current, revealedHref, currentCipher, currentHref);
+			contextMenu?.(event);
+		},
+		[],
+	);
 	const label =
 		typeof text === 'string'
 			? createElement(HolyText, { as: 'span', text, ciphertext: encryptedText })
@@ -220,31 +345,13 @@ export function HolyNativeLink({
 			target,
 			className: `holy-link ${className}`.trim(),
 			onClick: handleClick,
-			onAuxClick: (event: ReactMouseEvent<HTMLAnchorElement>) => {
-				onAuxClick?.(event);
-				if (!event.defaultPrevented && event.button === 1) reveal();
-			},
-			onPointerDown: (event: React.PointerEvent<HTMLAnchorElement>) => {
-				reveal();
-				onPointerDown?.(event);
-			},
-			onPointerLeave: (event: React.PointerEvent<HTMLAnchorElement>) => {
-				hide();
-				onPointerLeave?.(event);
-			},
-			onFocus: (event: React.FocusEvent<HTMLAnchorElement>) => {
-				reveal();
-				onFocus?.(event);
-			},
-			onBlur: (event: React.FocusEvent<HTMLAnchorElement>) => {
-				hide();
-				onBlur?.(event);
-			},
-			onContextMenu: (event: React.MouseEvent<HTMLAnchorElement>) => {
-				reveal();
-				onContextMenu?.(event);
-			},
+			onAuxClick: handleAuxClick,
+			onPointerDown: handlePointerDown,
+			onPointerLeave: handlePointerLeave,
+			onFocus: handleFocus,
+			onBlur: handleBlur,
+			onContextMenu: handleContextMenu,
 		},
 		label,
 	);
-}
+});

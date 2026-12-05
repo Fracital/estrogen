@@ -1,4 +1,4 @@
-import { createComponent } from 'solid-js';
+import { createComponent, createMemo } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 import './elements.js';
 import {
@@ -20,7 +20,7 @@ export interface HolyLinkProps extends CloakLinkProps {
 }
 
 export function HolyText(props: HolyTextProps) {
-	const get = () => textElementProps(props);
+	const resolved = createMemo(() => textElementProps(props));
 	return createComponent(Dynamic, {
 		component: 'holy-text',
 		get id() {
@@ -30,21 +30,22 @@ export function HolyText(props: HolyTextProps) {
 			return props.class;
 		},
 		get 'attr:ciphertext'() {
-			return get().attributes.ciphertext;
+			return resolved().attributes.ciphertext;
 		},
 		get 'attr:ellipsis'() {
-			return get().attributes.ellipsis;
+			return resolved().attributes.ellipsis;
 		},
 		get 'attr:reveal-for-bots'() {
-			return get().attributes['reveal-for-bots'];
+			return resolved().attributes['reveal-for-bots'];
 		},
 		get children() {
-			return get().placeholder;
+			return resolved().placeholder;
 		},
 	});
 }
 
 export function HolyLink(props: HolyLinkProps) {
+	const resolved = createMemo(() => linkElementProps(props));
 	return createComponent(Dynamic, {
 		component: 'holy-link',
 		get id() {
@@ -54,10 +55,10 @@ export function HolyLink(props: HolyLinkProps) {
 			return props.class;
 		},
 		get 'attr:href'() {
-			return linkElementProps(props).href;
+			return resolved().href;
 		},
 		get 'attr:href-cipher'() {
-			return linkElementProps(props)['href-cipher'];
+			return resolved()['href-cipher'];
 		},
 		get 'attr:target'() {
 			return props.target;

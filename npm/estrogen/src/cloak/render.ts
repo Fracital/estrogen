@@ -6,6 +6,9 @@
 import { holyDecrypt, isLikelyBot } from './decrypt.js';
 import { getObfuscatedCiphertext } from './strings.js';
 
+const MAX_PLACEHOLDER_CACHE = 2048;
+const placeholderCache = new Map<string, string>();
+
 /**
  * Build the dash placeholder shown before JS reveals the real text (and the
  * value a naive scraper of the shipped HTML sees). Whitespace is preserved
@@ -14,9 +17,15 @@ import { getObfuscatedCiphertext } from './strings.js';
  */
 export function makeDashPlaceholder(text: string): string {
 	if (!text) return '---';
-	return Array.from(text)
-		.map((c) => (/\s/.test(c) ? c : '-'))
-		.join('');
+	const cached = placeholderCache.get(text);
+	if (cached !== undefined) return cached;
+	const out = text.replace(/\S/gu, '-');
+	if (placeholderCache.size >= MAX_PLACEHOLDER_CACHE) {
+		const oldest = placeholderCache.keys().next().value;
+		if (oldest !== undefined) placeholderCache.delete(oldest);
+	}
+	placeholderCache.set(text, out);
+	return out;
 }
 
 /**
@@ -64,3 +73,28 @@ export function resolveHoly(
  */
 export const ELLIPSIS_SHADOW_CSS =
 	'.holy-ellipsis{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}';
+
+let ellipsisSheet: CSSStyleSheet | null | undefined;
+
+/**
+ * Return one shared constructable stylesheet for ellipsis shadow roots, or null
+ * when constructable stylesheets are unavailable so callers can fall back to a
+ * per-shadow <style> element.
+ */
+export function getEllipsisStyleSheet(): CSSStyleSheet | null {
+	if (ellipsisSheet !== undefined) return ellipsisSheet;
+	try {
+		if (typeof CSSStyleSheet !== 'undefined') {
+			const sheet = new CSSStyleSheet();
+			if (typeof sheet.replaceSync === 'function') {
+				sheet.replaceSync(ELLIPSIS_SHADOW_CSS);
+				ellipsisSheet = sheet;
+				return ellipsisSheet;
+			}
+		}
+	} catch {
+		// Environments without constructable stylesheets fall back to <style>.
+	}
+	ellipsisSheet = null;
+	return null;
+}
