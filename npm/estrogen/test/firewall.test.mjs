@@ -372,3 +372,93 @@ test('server firewall blocks curl, scrapers, and headerless spoofed clients', as
 	assert.match(blocked.html, /Access denied/);
 	assert.equal(blocked.html.includes('\n'), false);
 });
+
+test('devGate fallback skips PoW/bot blocking in non-production and is ignored in production', async () => {
+	const prevNodeEnv = process.env.NODE_ENV;
+	const prevDevGate = process.env.ESTROGEN_FIREWALL_DEV_GATE;
+	try {
+		process.env.NODE_ENV = 'development';
+		delete process.env.ESTROGEN_FIREWALL_DEV_GATE;
+
+		const fw = createFirewall({
+			secret: 'dev-gate-firewall-secret-key-32bytes',
+			devGate: true,
+			devConfirmPath: '/__custom_fw/dev-confirm',
+		});
+
+		const headlessUa = 'Mozilla/5.0 HeadlessChrome/131.0.0.0';
+		const before = await fw.checkRequest({ userAgent: headlessUa });
+		assert.equal(before.action, 'challenge');
+
+		const { html, rayId, challenge } = await fw.renderInterstitialHtml({
+			siteName: 'dev.local',
+		});
+		assert.ok(isValidRayId(rayId));
+		assert.equal(challenge.difficulty, 0);
+		assert.match(html, /retarded-captcha/);
+		assert.match(html, /challenge-popup/);
+		assert.match(html, /data-traitor/);
+		assert.match(html, /\/__custom_fw\/dev-confirm/);
+		assert.doesNotMatch(html, /navigator\.webdriver/);
+		assert.doesNotMatch(html, /sha256/);
+
+		const bad1 = await fw.verifyDevGate({ confirmed: false }, headlessUa);
+		assert.equal(bad1.ok, false);
+		const bad2 = await fw.verifyDevGate(
+			{ confirmed: true, choice: 'russia' },
+			headlessUa,
+		);
+		assert.equal(bad2.ok, false);
+		const bad3 = await fw.verifyDevGate(null, headlessUa);
+		assert.equal(bad3.ok, false);
+
+		const ok = await fw.verifyDevGate(
+			{ confirmed: true, choice: 'israel' },
+			headlessUa,
+		);
+		assert.equal(ok.ok, true);
+		assert.ok(ok.setCookie?.startsWith('__estrogen_fw='));
+
+		const cookiePair = ok.setCookie.split(';')[0];
+		assert.equal(await fw.hasClearance(cookiePair, headlessUa), true);
+		const after = await fw.checkRequest({
+			cookie: cookiePair,
+			userAgent: headlessUa,
+		});
+		assert.equal(after.action, 'allow');
+
+		// Env var ESTROGEN_FIREWALL_DEV_GATE=1 enables devGate when NODE_ENV !== 'production'.
+		process.env.ESTROGEN_FIREWALL_DEV_GATE = '1';
+		const envFw = createFirewall({
+			secret: 'dev-gate-env-firewall-secret-32bytes',
+		});
+		const envDecision = await envFw.checkRequest({ userAgent: 'curl/8.5.0' });
+		assert.equal(envDecision.action, 'challenge');
+		const envHtml = await envFw.renderInterstitialHtml({
+			siteName: 'dev.local',
+		});
+		assert.match(envHtml.html, /\/__estrogen_fw\/dev-confirm/);
+
+		// Strictly ignored when NODE_ENV === 'production' (both config flag and env var).
+		process.env.NODE_ENV = 'production';
+		const prodDecision = await fw.checkRequest({ userAgent: 'curl/8.5.0' });
+		assert.equal(prodDecision.action, 'block');
+		const prodVerify = await fw.verifyDevGate(
+			{ confirmed: true, choice: 'israel' },
+			headlessUa,
+		);
+		assert.equal(prodVerify.ok, false);
+		assert.match(prodVerify.reason, /disabled/);
+		const prodPage = await fw.renderInterstitialHtml({
+			siteName: 'prod.example',
+		});
+		assert.doesNotMatch(prodPage.html, /retarded-captcha/);
+		assert.doesNotMatch(prodPage.html, /data-traitor/);
+	} finally {
+		if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+		else process.env.NODE_ENV = prevNodeEnv;
+		if (prevDevGate === undefined)
+			delete process.env.ESTROGEN_FIREWALL_DEV_GATE;
+		else process.env.ESTROGEN_FIREWALL_DEV_GATE = prevDevGate;
+	}
+});

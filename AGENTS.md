@@ -71,3 +71,29 @@ Before handing work off: `cargo build`, `cargo test`, and
   is tested against that spec, or it does not land. Do not regress one to a stub
   or ship a half-built pass, and check parity by decoding the output in node,
   not by shape.
+
+## Firewall dev fallback
+
+`@sysce/estrogen/firewall/server` supports an opt-in, dev-only fallback screen
+configured via `devGate: true` on `FirewallServerConfig` (default `false`) or
+`ESTROGEN_FIREWALL_DEV_GATE=1` in the environment. Both are active only when
+`NODE_ENV !== 'production'` and are strictly ignored in production.
+
+`devGate` is not a CAPTCHA or anti-bot gate: it runs zero proof-of-work, zero
+bot detection, and zero `navigator.webdriver` checks, and skips bot User-Agent
+blocking in `checkRequest(...)` and `hasClearance(...)`. It exists outside
+`NODE_ENV=production` so local development and automated agent workflows can
+test the interstitial, `__estrogen_fw` cookie, and reload flow end to end.
+
+Browser steps to clear the `devGate` screen:
+
+1. Click the checkbox container (`.cb-container`) to open `.challenge-popup`.
+2. Click any `.option[data-traitor]` card inside `.challenge-popup`.
+3. Wait for the `POST` to `devConfirmPath` (default `/__estrogen_fw/dev-confirm`)
+   to set the `__estrogen_fw` cookie and reload into the site.
+
+For non-browser integration tests, `POST` JSON directly to `devConfirmPath`
+(handled by `fw.verifyDevGate(body, userAgent)`) with
+`{ "confirmed": true, "choice": "israel" }` (or `"ukraine"`, or
+`{ "confirmed": true }`). Invalid selections or calls when `devGate` is
+disabled return `{ ok: false }` (HTTP `403`).

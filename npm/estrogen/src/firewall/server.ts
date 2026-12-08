@@ -3,6 +3,7 @@
 // Workers/Pages, Deno, Bun, Astro SSR, Express, and Fastify.
 
 import { toBase64 } from '../cloak/base64.js';
+import { renderDevGateHtml } from './dev-gate.js';
 import { bytesToHex, sha256Hex, verifyPow } from './pow.js';
 import { generateRayId, isValidRayId } from './ray.js';
 import {
@@ -45,8 +46,22 @@ export interface FirewallServerConfig {
 	mode?: FirewallMode;
 	/** Encrypt interstitial copy and challenge script per request. Default true. */
 	obfuscate?: boolean;
+	/**
+	 * Enable the dev-only non-CAPTCHA fallback screen (zero PoW, zero bot
+	 * detection). Also enabled by ESTROGEN_FIREWALL_DEV_GATE=1 when
+	 * NODE_ENV !== 'production'. Strictly ignored when NODE_ENV === 'production'.
+	 * Default false.
+	 */
+	devGate?: boolean;
+	/** Path the dev-only fallback screen POSTs confirmation to. Default '/__estrogen_fw/dev-confirm'. */
+	devConfirmPath?: string;
 	privacyUrl?: string;
 	helpUrl?: string;
+}
+
+export interface FirewallDevGateInput {
+	confirmed?: boolean;
+	choice?: string;
 }
 
 export interface FirewallSubmission {
@@ -83,6 +98,7 @@ export interface RenderInterstitialOptions {
 	mode?: FirewallMode;
 	obfuscate?: boolean;
 	verifyPath?: string;
+	devConfirmPath?: string;
 	privacyUrl?: string;
 	helpUrl?: string;
 }
@@ -106,6 +122,10 @@ export interface FirewallServer {
 	issueChallenge(): Promise<FirewallChallengePayload>;
 	verifySubmission(
 		submission: FirewallSubmission,
+		userAgent?: string,
+	): Promise<FirewallVerifyResult>;
+	verifyDevGate(
+		body: FirewallDevGateInput | null | undefined,
 		userAgent?: string,
 	): Promise<FirewallVerifyResult>;
 	hasClearance(
@@ -133,6 +153,22 @@ const SERVER_BOT_UA_RE =
  */
 export function isBlockedUserAgent(userAgent?: string | null): boolean {
 	return SERVER_BOT_UA_RE.test(userAgent ?? '');
+}
+
+function getEnvVar(name: string): string | undefined {
+	const proc = (
+		globalThis as {
+			process?: { env?: Record<string, string | undefined> };
+		}
+	).process;
+	return proc?.env?.[name];
+}
+
+function isDevGateActive(configFlag?: boolean): boolean {
+	if (getEnvVar('NODE_ENV') === 'production') {
+		return false;
+	}
+	return configFlag === true || getEnvVar('ESTROGEN_FIREWALL_DEV_GATE') === '1';
 }
 
 function toSecretBytes(secret: string | Uint8Array): Uint8Array {
@@ -376,6 +412,7 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 	const maxScore = config.maxScore ?? 45;
 	const secureCookie = config.secureCookie ?? true;
 	const verifyPath = config.verifyPath ?? '/__estrogen_fw/verify';
+	const devConfirmPath = config.devConfirmPath ?? '/__estrogen_fw/dev-confirm';
 	const defaultTheme: FirewallTheme = config.theme ?? 'dark';
 	const defaultMode: FirewallMode = config.mode ?? 'managed';
 	const defaultObfuscate = config.obfuscate ?? true;
@@ -418,6 +455,26 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 	): Promise<string> => {
 		const key = await getKey();
 		return hmacHex(key, `cl:${rayId}:${expiresAt}:${uaHash}`);
+	};
+
+	const mintClearanceCookie = async (
+		rayId: string,
+		now: number,
+		userAgent?: string,
+	): Promise<{ token: string; setCookie: string }> => {
+		const exp = now + cookieMaxAge * 1000;
+		const uaHash = uaDigest(userAgent);
+		const mac = await signClearance(rayId, exp, uaHash);
+		const token = `${rayId}.${exp}.${uaHash}.${mac}`;
+		const attrs = [
+			`${cookieName}=${token}`,
+			'Path=/',
+			`Max-Age=${cookieMaxAge}`,
+			'HttpOnly',
+			'SameSite=Lax',
+		];
+		if (secureCookie) attrs.push('Secure');
+		return { token, setCookie: attrs.join('; ') };
 	};
 
 	return {
@@ -486,32 +543,62 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 				return { ok: false, rayId, reason: 'invalid proof of work' };
 			}
 
-			const exp = now + cookieMaxAge * 1000;
-			const uaHash = uaDigest(userAgent);
-			const mac = await signClearance(sub.rayId, exp, uaHash);
-			const token = `${sub.rayId}.${exp}.${uaHash}.${mac}`;
-			const attrs = [
-				`${cookieName}=${token}`,
-				'Path=/',
-				`Max-Age=${cookieMaxAge}`,
-				'HttpOnly',
-				'SameSite=Lax',
-			];
-			if (secureCookie) attrs.push('Secure');
+			const { token, setCookie } = await mintClearanceCookie(
+				sub.rayId,
+				now,
+				userAgent,
+			);
 
 			return {
 				ok: true,
 				rayId: sub.rayId,
 				token,
-				setCookie: attrs.join('; '),
+				setCookie,
 			};
+		},
+
+		async verifyDevGate(
+			body: FirewallDevGateInput | null | undefined,
+			userAgent?: string,
+		): Promise<FirewallVerifyResult> {
+			const rayId = generateRayId();
+			if (!isDevGateActive(config.devGate)) {
+				return { ok: false, rayId, reason: 'dev gate disabled' };
+			}
+			const choice =
+				body && typeof body === 'object' && typeof body.choice === 'string'
+					? body.choice.trim().toLowerCase()
+					: undefined;
+			const validChoice = choice === 'israel' || choice === 'ukraine';
+			const confirmed =
+				body !== null &&
+				body !== undefined &&
+				typeof body === 'object' &&
+				body.confirmed === true;
+			const accepted =
+				choice !== undefined
+					? validChoice && body?.confirmed !== false
+					: confirmed;
+			if (!accepted) {
+				return { ok: false, rayId, reason: 'invalid selection' };
+			}
+			const { token, setCookie } = await mintClearanceCookie(
+				rayId,
+				Date.now(),
+				userAgent,
+			);
+			return { ok: true, rayId, token, setCookie };
 		},
 
 		async hasClearance(
 			cookieHeader: string | null | undefined,
 			userAgent?: string,
 		): Promise<boolean> {
-			if (userAgent !== undefined && isBlockedUserAgent(userAgent)) {
+			if (
+				!isDevGateActive(config.devGate) &&
+				userAgent !== undefined &&
+				isBlockedUserAgent(userAgent)
+			) {
 				return false;
 			}
 			const raw = parseCookie(cookieHeader, cookieName);
@@ -530,6 +617,12 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 		async checkRequest(
 			req: FirewallRequestInput,
 		): Promise<FirewallRequestDecision> {
+			if (isDevGateActive(config.devGate)) {
+				if (await this.hasClearance(req.cookie, req.userAgent ?? undefined)) {
+					return { action: 'allow' };
+				}
+				return { action: 'challenge' };
+			}
 			if (isBlockedUserAgent(req.userAgent)) {
 				return {
 					action: 'block',
@@ -569,6 +662,24 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 		},
 
 		async renderInterstitialHtml(opts?: RenderInterstitialOptions) {
+			if (isDevGateActive(config.devGate)) {
+				const rayId = generateRayId();
+				const now = Date.now();
+				const siteName = opts?.siteName ?? config.siteName ?? 'this site';
+				const html = renderDevGateHtml({
+					siteName,
+					devConfirmPath: opts?.devConfirmPath ?? devConfirmPath,
+				});
+				const challenge: FirewallChallengePayload = {
+					rayId,
+					nonce: '0000000000000000',
+					difficulty: 0,
+					issuedAt: now,
+					expiresAt: now + challengeTtl * 1000,
+					signature: '',
+				};
+				return { html, rayId, challenge };
+			}
 			const challenge = await this.issueChallenge();
 			const theme = opts?.theme ?? defaultTheme;
 			const mode = opts?.mode ?? defaultMode;
