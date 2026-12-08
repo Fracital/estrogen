@@ -2,10 +2,10 @@
 // Uses Web Crypto HMAC-SHA256 so it runs identically on Node 18+, Cloudflare
 // Workers/Pages, Deno, Bun, Astro SSR, Express, and Fastify.
 
+import { toBase64 } from '../cloak/base64.js';
 import { bytesToHex, sha256Hex, verifyPow } from './pow.js';
 import { generateRayId, isValidRayId } from './ray.js';
 import {
-	escapeHtml,
 	FIREWALL_PAGE_CSS,
 	FIREWALL_WIDGET_CSS,
 	renderInterstitialMarkup,
@@ -33,12 +33,18 @@ export interface FirewallServerConfig {
 	verifyPath?: string;
 	/** Default interstitial site name (hostname). */
 	siteName?: string;
+	/** Default site favicon/logo URL shown beside the hostname. Defaults to '/favicon.ico'. */
+	siteIconUrl?: string | false;
 	/** Default interstitial brand name. Default 'Estrogen'. */
 	brandName?: string;
+	/** Default custom SVG markup for the widget branding corner. */
+	brandLogoSvg?: string;
 	/** Default theme. Default 'dark'. */
 	theme?: FirewallTheme;
 	/** Default challenge mode. Default 'managed'. */
 	mode?: FirewallMode;
+	/** Encrypt interstitial copy and challenge script per request. Default true. */
+	obfuscate?: boolean;
 	privacyUrl?: string;
 	helpUrl?: string;
 }
@@ -68,15 +74,32 @@ export interface FirewallVerifyResult {
 
 export interface RenderInterstitialOptions {
 	siteName?: string;
-	siteIconUrl?: string;
+	siteIconUrl?: string | false;
 	heading?: string;
 	message?: string;
 	brandName?: string;
+	brandLogoSvg?: string;
 	theme?: FirewallTheme;
 	mode?: FirewallMode;
+	obfuscate?: boolean;
 	verifyPath?: string;
 	privacyUrl?: string;
 	helpUrl?: string;
+}
+
+export interface FirewallRequestInput {
+	cookie?: string | null;
+	userAgent?: string | null;
+	accept?: string | null;
+	acceptLanguage?: string | null;
+	secFetchMode?: string | null;
+	secFetchDest?: string | null;
+}
+
+export interface FirewallRequestDecision {
+	action: 'allow' | 'challenge' | 'block';
+	rayId?: string;
+	reason?: string;
 }
 
 export interface FirewallServer {
@@ -89,15 +112,28 @@ export interface FirewallServer {
 		cookieHeader: string | null | undefined,
 		userAgent?: string,
 	): Promise<boolean>;
+	checkRequest(req: FirewallRequestInput): Promise<FirewallRequestDecision>;
 	renderInterstitialHtml(opts?: RenderInterstitialOptions): Promise<{
 		html: string;
 		rayId: string;
 		challenge: FirewallChallengePayload;
 	}>;
+	renderBlockedHtml(rayId?: string): { html: string; rayId: string };
 }
 
 const encoder = new TextEncoder();
 const MAX_USED_NONCES = 8192;
+
+const SERVER_BOT_UA_RE =
+	/^(?:\s*)$|curl\/|wget\/|python-requests|python-urllib|httpx\/|aiohttp\/|go-http-client|libwww-perl|scrapy|httpclient|axios\/|node-fetch|undici|java\/|okhttp|headlesschrome|phantomjs|slimerjs|playwright|puppeteer|selenium|sqlmap|nikto|nmap|masscan|zgrab|censys|shodan/i;
+
+/**
+ * Returns true when a User-Agent belongs to a CLI HTTP client, headless
+ * browser, or known scraper (curl, wget, python-requests, Go-http-client, etc.).
+ */
+export function isBlockedUserAgent(userAgent?: string | null): boolean {
+	return SERVER_BOT_UA_RE.test(userAgent ?? '');
+}
 
 function toSecretBytes(secret: string | Uint8Array): Uint8Array {
 	const bytes = typeof secret === 'string' ? encoder.encode(secret) : secret;
@@ -275,7 +311,56 @@ if(cb){
   });
 }
 if(CFG.mode==='managed')run();
-})();`;
+})();`.replace(/\n\s*/g, '');
+}
+
+function encryptInterstitialPayload(plaintext: string): {
+	ct: string;
+	k: number[];
+} {
+	const seed = new Uint32Array(4);
+	globalThis.crypto.getRandomValues(seed);
+	const raw = encoder.encode(plaintext);
+	const out = new Uint8Array(raw.length);
+	let s0 = seed[0] >>> 0;
+	let s1 = seed[1] >>> 0;
+	let s2 = seed[2] >>> 0;
+	let s3 = seed[3] >>> 0;
+	for (let i = 0; i < raw.length; i++) {
+		const t = (s0 ^ (s0 << 11)) >>> 0;
+		s0 = s1;
+		s1 = s2;
+		s2 = s3;
+		s3 = (s3 ^ (s3 >>> 19) ^ t ^ (t >>> 8)) >>> 0;
+		out[i] = raw[i] ^ (s3 & 0xff);
+	}
+	return { ct: toBase64(out), k: [seed[0], seed[1], seed[2], seed[3]] };
+}
+
+function buildObfuscatedLoader(
+	css: string,
+	body: string,
+	script: string,
+): string {
+	const { ct, k } = encryptInterstitialPayload(
+		JSON.stringify({ c: css, b: body, s: script }),
+	);
+	return (
+		`(function(_d,_k){` +
+		`var _r=atob(_d),_n=_r.length,_u=new Uint8Array(_n),` +
+		`_0=_k[0]>>>0,_1=_k[1]>>>0,_2=_k[2]>>>0,_3=_k[3]>>>0,_t;` +
+		`for(var _i=0;_i<_n;_i++){` +
+		`_t=(_0^(_0<<11))>>>0;_0=_1;_1=_2;_2=_3;_3=(_3^(_3>>>19)^_t^(_t>>>8))>>>0;` +
+		`_u[_i]=_r.charCodeAt(_i)^(_3&255);` +
+		`}` +
+		`var _p=JSON.parse(new TextDecoder().decode(_u));` +
+		`var _st=document.createElement('style');_st.textContent=_p.c;` +
+		`(document.head||document.documentElement).appendChild(_st);` +
+		`document.body.innerHTML=_p.b;` +
+		`if(document.currentScript&&document.currentScript.parentNode){document.currentScript.parentNode.removeChild(document.currentScript);}` +
+		`(0,Function)(_p.s)();` +
+		`})(${JSON.stringify(ct)},${JSON.stringify(k)});`
+	);
 }
 
 /**
@@ -293,6 +378,7 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 	const verifyPath = config.verifyPath ?? '/__estrogen_fw/verify';
 	const defaultTheme: FirewallTheme = config.theme ?? 'dark';
 	const defaultMode: FirewallMode = config.mode ?? 'managed';
+	const defaultObfuscate = config.obfuscate ?? true;
 
 	let keyPromise: Promise<CryptoKey> | undefined;
 	const getKey = (): Promise<CryptoKey> => {
@@ -355,6 +441,9 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 			userAgent?: string,
 		): Promise<FirewallVerifyResult> {
 			const rayId = isValidRayId(sub?.rayId) ? sub.rayId : '0000000000000000';
+			if (userAgent !== undefined && isBlockedUserAgent(userAgent)) {
+				return { ok: false, rayId, reason: 'blocked user agent' };
+			}
 			if (!sub || !isValidRayId(sub.rayId) || !isValidRayId(sub.nonce)) {
 				return { ok: false, rayId, reason: 'malformed challenge identifiers' };
 			}
@@ -422,6 +511,9 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 			cookieHeader: string | null | undefined,
 			userAgent?: string,
 		): Promise<boolean> {
+			if (userAgent !== undefined && isBlockedUserAgent(userAgent)) {
+				return false;
+			}
 			const raw = parseCookie(cookieHeader, cookieName);
 			if (!raw) return false;
 			const parts = raw.split('.');
@@ -435,18 +527,64 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 			return constantTimeEqual(mac, expected);
 		},
 
+		async checkRequest(
+			req: FirewallRequestInput,
+		): Promise<FirewallRequestDecision> {
+			if (isBlockedUserAgent(req.userAgent)) {
+				return {
+					action: 'block',
+					rayId: generateRayId(),
+					reason: 'blocked user agent',
+				};
+			}
+			if (await this.hasClearance(req.cookie, req.userAgent ?? undefined)) {
+				return { action: 'allow' };
+			}
+			// Raw HTTP clients spoofing a browser UA often send Accept: */* without
+			// Accept-Language or Sec-Fetch-* headers.
+			if (
+				req.accept === '*/*' &&
+				!req.acceptLanguage &&
+				!req.secFetchMode &&
+				!req.secFetchDest
+			) {
+				return {
+					action: 'block',
+					rayId: generateRayId(),
+					reason: 'missing browser headers',
+				};
+			}
+			return { action: 'challenge' };
+		},
+
+		renderBlockedHtml(rayId?: string): { html: string; rayId: string } {
+			const id = isValidRayId(rayId) ? rayId : generateRayId();
+			const html =
+				`<!doctype html><html lang="en-US"><head><title>Access denied</title>` +
+				`<meta charset="utf-8" /><meta name="robots" content="noindex,nofollow" />` +
+				`<style>*{box-sizing:border-box;margin:0;padding:0}body{background:#000;color:#d9d9d9;font-family:system-ui,-apple-system,sans-serif;display:flex;flex-direction:column;min-height:100vh;justify-content:space-between}.m{margin:8rem auto;padding:0 1.5rem;max-width:60rem;width:100%}h1{color:#fff;font-size:2rem;font-weight:500;margin-bottom:.75rem}p{color:#b8b8b8}footer{max-width:60rem;width:100%;margin:0 auto;padding:1.25rem 1.5rem 2rem;border-top:1px solid #d9d9d9;text-align:center;font-size:.78rem}</style>` +
+				`</head><body><main class="m"><h1>Access denied</h1><p>Automated requests are not permitted.</p></main>` +
+				`<footer>Ray ID: ${id}</footer></body></html>`;
+			return { html, rayId: id };
+		},
+
 		async renderInterstitialHtml(opts?: RenderInterstitialOptions) {
 			const challenge = await this.issueChallenge();
 			const theme = opts?.theme ?? defaultTheme;
 			const mode = opts?.mode ?? defaultMode;
+			const obfuscate = opts?.obfuscate ?? defaultObfuscate;
 			const siteName = opts?.siteName ?? config.siteName ?? 'this site';
 			const brandName = opts?.brandName ?? config.brandName ?? 'Estrogen';
 			const body = renderInterstitialMarkup({
 				siteName,
-				siteIconUrl: opts?.siteIconUrl,
+				siteIconUrl:
+					opts?.siteIconUrl !== undefined
+						? opts.siteIconUrl
+						: config.siteIconUrl,
 				heading: opts?.heading,
 				message: opts?.message,
 				brandName,
+				brandLogoSvg: opts?.brandLogoSvg ?? config.brandLogoSvg,
 				theme,
 				rayId: challenge.rayId,
 				status: mode === 'managed' ? 'verifying' : 'idle',
@@ -458,6 +596,29 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 				opts?.verifyPath ?? verifyPath,
 				mode,
 			);
+			const fullCss = `${FIREWALL_WIDGET_CSS}\n${FIREWALL_PAGE_CSS}`;
+			if (!obfuscate) {
+				const html =
+					`<!doctype html><html lang="en-US"><head>` +
+					`<title>Just a moment...</title>` +
+					`<meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />` +
+					`<meta http-equiv="X-UA-Compatible" content="IE=Edge" />` +
+					`<meta name="robots" content="noindex,nofollow" />` +
+					`<meta name="viewport" content="width=device-width,initial-scale=1" />` +
+					`<meta http-equiv="refresh" content="360" />` +
+					`<style>${fullCss}</style>` +
+					`</head><body>${body}<script>${script}</script></body></html>`;
+				return { html, rayId: challenge.rayId, challenge };
+			}
+			const shellBg = theme === 'light' ? '#ffffff' : '#000000';
+			const shellFg = theme === 'light' ? '#313131' : '#d9d9d9';
+			const shellCss =
+				`*{box-sizing:border-box;margin:0;padding:0}` +
+				`html{line-height:1.15;-webkit-text-size-adjust:100%;background:${shellBg};color:${shellFg};font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif}` +
+				`body{display:flex;flex-direction:column;height:100vh;min-height:100vh}` +
+				`.main-content{margin:8rem auto;padding-left:1.5rem;max-width:60rem}` +
+				`#challenge-error-text{background-image:url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgZmlsbD0ibm9uZSI+PHBhdGggZmlsbD0iI0IyMEYwMyIgZD0iTTE2IDNhMTMgMTMgMCAxIDAgMTMgMTNBMTMuMDE1IDEzLjAxNSAwIDAgMCAxNiAzbTAgMjRhMTEgMTEgMCAxIDEgMTEtMTEgMTEuMDEgMTEuMDEgMCAwIDEtMTEgMTEiLz48cGF0aCBmaWxsPSIjQjIwRjAzIiBkPSJNMTcuMDM4IDE4LjYxNUgxNC44N0wxNC41NjMgOS41aDIuNzgzem0tMS4wODQgMS40MjdxLjY2IDAgMS4wNTcuMzg4LjQwNy4zODkuNDA3Ljk5NCAwIC41OTYtLjQwNy45ODQtLjM5Ny4zOS0xLjA1Ny4zODktLjY1IDAtMS4wNTYtLjM4OS0uMzk4LS4zODktLjM5OC0uOTg0IDAtLjU5Ny4zOTgtLjk4NS40MDYtLjM5NyAxLjA1Ni0uMzk3Ii8+PC9zdmc+");background-repeat:no-repeat;background-size:contain;padding-left:34px;display:inline-block;line-height:32px}`;
+			const loader = buildObfuscatedLoader(fullCss, body, script);
 			const html =
 				`<!doctype html><html lang="en-US"><head>` +
 				`<title>Just a moment...</title>` +
@@ -466,8 +627,12 @@ export function createFirewall(config: FirewallServerConfig): FirewallServer {
 				`<meta name="robots" content="noindex,nofollow" />` +
 				`<meta name="viewport" content="width=device-width,initial-scale=1" />` +
 				`<meta http-equiv="refresh" content="360" />` +
-				`<style>${FIREWALL_WIDGET_CSS}\n${FIREWALL_PAGE_CSS}</style>` +
-				`</head><body>${body}<script>${script}</script></body></html>`;
+				`<style>${shellCss}</style>` +
+				`</head><body>` +
+				`<div class="main-wrapper" role="main"><div class="main-content">` +
+				`<noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript>` +
+				`</div></div>` +
+				`<script>${loader}</script></body></html>`;
 			return { html, rayId: challenge.rayId, challenge };
 		},
 	};

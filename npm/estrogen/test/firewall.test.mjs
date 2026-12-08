@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import {
 	detectBot,
 	evaluateSignals,
+	FIREWALL_PAGE_CSS,
+	FIREWALL_WIDGET_CSS,
 	generateRayId,
 	isValidRayId,
 	renderInterstitialMarkup,
@@ -13,7 +16,10 @@ import {
 	solvePow,
 	verifyPow,
 } from '@sysce/estrogen/firewall';
-import { createFirewall } from '@sysce/estrogen/firewall/server';
+import {
+	createFirewall,
+	isBlockedUserAgent,
+} from '@sysce/estrogen/firewall/server';
 
 const require = createRequire(import.meta.url);
 
@@ -205,7 +211,7 @@ test('server firewall issues signed challenges, verifies PoW, rejects replays, a
 	assert.match(replay.reason, /replay/);
 });
 
-test('interstitial HTML renders Ray ID, 300x65 verification widget, and escapes site metadata', async () => {
+test('interstitial HTML obfuscates challenge copy/script by default and uses site favicon', async () => {
 	const fw = createFirewall({
 		secret: 'another-secret-firewall-signing-key-32b',
 		difficulty: 10,
@@ -214,21 +220,79 @@ test('interstitial HTML renders Ray ID, 300x65 verification widget, and escapes 
 		siteName: 'fracit.al<script>alert(1)</script>',
 		brandName: 'Estrogen',
 		theme: 'dark',
-		mode: 'managed',
+		mode: 'interactive',
 	});
 
 	assert.ok(isValidRayId(rayId));
 	assert.match(html, /<title>Just a moment\.\.\.<\/title>/);
-	assert.match(html, /Performing security verification/);
+	assert.match(html, /Enable JavaScript and cookies to continue/);
+	// Shipped HTML must not leak plaintext challenge copy or bot-detection keywords.
+	assert.doesNotMatch(html, /Performing security verification/);
+	assert.doesNotMatch(html, /Verify you are human/);
+	assert.doesNotMatch(html, /navigator\.webdriver/);
+	assert.doesNotMatch(html, /HeadlessChrome/);
+	assert.doesNotMatch(html, /fracit\.al/);
+
+	// Executing the obfuscated inline loader decodes the full 1:1 interstitial.
+	const scriptMatch = html.match(/<script>([\s\S]*)<\/script>/);
+	assert.ok(scriptMatch, 'expected inline obfuscated loader script');
+	const appendedStyles = [];
+	const mockDoc = {
+		head: {
+			appendChild(el) {
+				appendedStyles.push(el.textContent);
+			},
+		},
+		body: { innerHTML: '' },
+		currentScript: null,
+		createElement() {
+			return { textContent: '' };
+		},
+		addEventListener() {},
+		querySelector() {
+			return null;
+		},
+	};
+	runInNewContext(scriptMatch[1], {
+		document: mockDoc,
+		window: {},
+		navigator: { userAgent: 'Mozilla/5.0', languages: ['en-US'] },
+		screen: { width: 1440, height: 900, colorDepth: 24 },
+		atob,
+		TextDecoder,
+		TextEncoder,
+		Uint8Array,
+		Uint32Array,
+		DataView,
+		JSON,
+		Date,
+		Math,
+		setTimeout,
+	});
+
+	assert.equal(appendedStyles.length, 1);
+	assert.match(mockDoc.body.innerHTML, /Performing security verification/);
+	assert.match(mockDoc.body.innerHTML, /Verify you are human/);
 	assert.match(
-		html,
+		mockDoc.body.innerHTML,
 		new RegExp(`Ray ID: <span class="efw-ray">${rayId}<\\/span>`),
 	);
-	assert.match(html, /efw-spinner-i/);
-	assert.match(html, /efw-checkbox/);
-	assert.match(html, /Verify you are human/);
-	assert.doesNotMatch(html, /fracit\.al<script>/);
-	assert.ok(html.includes('fracit.al&lt;script&gt;alert(1)&lt;/script&gt;'));
+	assert.match(mockDoc.body.innerHTML, /src="\/favicon\.ico"/);
+	assert.doesNotMatch(mockDoc.body.innerHTML, /fracit\.al<script>/);
+	assert.ok(
+		mockDoc.body.innerHTML.includes(
+			'fracit.al&lt;script&gt;alert(1)&lt;/script&gt;',
+		),
+	);
+
+	// Plain mode (obfuscate: false) and custom siteIconUrl still work.
+	const plain = await fw.renderInterstitialHtml({
+		siteName: 'systemya.example',
+		siteIconUrl: '/img/logo.png',
+		obfuscate: false,
+	});
+	assert.match(plain.html, /src="\/img\/logo\.png"/);
+	assert.match(plain.html, /Performing security verification/);
 
 	const widget = renderWidgetMarkup({ status: 'idle', theme: 'light' });
 	assert.match(widget, /data-status="idle"/);
@@ -239,4 +303,72 @@ test('interstitial HTML renders Ray ID, 300x65 verification widget, and escapes 
 		rayId,
 	});
 	assert.match(fragment, /systemya\.example/);
+	assert.match(fragment, /src="\/favicon\.ico"/);
+
+	// Shipped CSS and obfuscated HTML are single-line minified.
+	assert.equal(FIREWALL_WIDGET_CSS.includes('\n'), false);
+	assert.equal(FIREWALL_PAGE_CSS.includes('\n'), false);
+	assert.equal(html.includes('\n'), false);
+});
+
+test('server firewall blocks curl, scrapers, and headerless spoofed clients', async () => {
+	const fw = createFirewall({
+		secret: 'curl-blocking-firewall-secret-key-32b',
+		difficulty: 8,
+	});
+
+	for (const ua of [
+		'',
+		'curl/8.5.0',
+		'Wget/1.21.4',
+		'python-requests/2.32.3',
+		'Go-http-client/2.0',
+		'Mozilla/5.0 HeadlessChrome/131.0.0.0',
+	]) {
+		assert.equal(isBlockedUserAgent(ua), true, `expected blocked UA: ${ua}`);
+		const decision = await fw.checkRequest({ userAgent: ua });
+		assert.equal(decision.action, 'block');
+		assert.ok(isValidRayId(decision.rayId));
+	}
+
+	// Spoofed browser UA with curl-like Accept: */* and no browser headers is blocked.
+	const spoofed = await fw.checkRequest({
+		userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0.0.0',
+		accept: '*/*',
+	});
+	assert.equal(spoofed.action, 'block');
+	assert.match(spoofed.reason, /missing browser headers/);
+
+	// Normal browser navigation gets challenged (and allowed once cleared).
+	const browserUa =
+		'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36';
+	const nav = await fw.checkRequest({
+		userAgent: browserUa,
+		accept: 'text/html,application/xhtml+xml',
+		acceptLanguage: 'en-US,en;q=0.9',
+		secFetchMode: 'navigate',
+		secFetchDest: 'document',
+	});
+	assert.equal(nav.action, 'challenge');
+
+	// Even with a valid PoW, curl cannot pass verifySubmission.
+	const ch = await fw.issueChallenge();
+	const sol = await solvePow(ch.rayId, ch.nonce, ch.difficulty);
+	const curlSubmit = await fw.verifySubmission(
+		{
+			...ch,
+			counter: sol.counter,
+			verdict: 'human',
+			score: 0,
+			trusted: true,
+		},
+		'curl/8.5.0',
+	);
+	assert.equal(curlSubmit.ok, false);
+	assert.match(curlSubmit.reason, /blocked user agent/);
+
+	const blocked = fw.renderBlockedHtml();
+	assert.ok(isValidRayId(blocked.rayId));
+	assert.match(blocked.html, /Access denied/);
+	assert.equal(blocked.html.includes('\n'), false);
 });
