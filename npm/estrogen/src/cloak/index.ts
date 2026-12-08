@@ -41,3 +41,9 @@ export {
 	setupSpanCloak,
 } from './span.js';
 export type { SpanNavigate } from './span.js';
+export { setupCloakFlash } from './flash.js';
+export type {
+	CloakFlashHandle,
+	CloakFlashHotkey,
+	CloakFlashOptions,
+} from './flash.js';

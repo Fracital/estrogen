@@ -127,4 +127,5 @@ jobs:
         working-directory: npm/estrogen
         run: >-
           node --test test/cloak.test.mjs test/cloak-span.test.mjs
-          test/vendor.test.mjs test/function-source-warning.test.mjs
+          test/firewall.test.mjs test/vendor.test.mjs
+          test/function-source-warning.test.mjs

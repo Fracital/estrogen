@@ -20,6 +20,7 @@ import {
 	setCloakKeyProvider,
 	setCloakRoot,
 	setCloakStringMapProvider,
+	setupCloakFlash,
 	textElementProps,
 	toBase64,
 } from '@sysce/estrogen/cloak';
@@ -987,5 +988,94 @@ test('HolyDomText uses adoptedStyleSheets when supported and all React cloak wra
 		else Object.defineProperty(globalThis, 'document', originalDoc);
 		if (!originalSheet) delete globalThis.CSSStyleSheet;
 		else Object.defineProperty(globalThis, 'CSSStyleSheet', originalSheet);
+	}
+});
+
+test('setupCloakFlash flashes on load and Ctrl+E and dismisses after page ready + delay', async () => {
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const originalWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+	const listeners = new Map();
+	const win = {
+		addEventListener(name, fn) {
+			const list = listeners.get(name) ?? [];
+			list.push(fn);
+			listeners.set(name, list);
+		},
+		removeEventListener(name, fn) {
+			const list = listeners.get(name) ?? [];
+			listeners.set(
+				name,
+				list.filter((item) => item !== fn),
+			);
+		},
+	};
+	const doc = { readyState: 'loading' };
+
+	try {
+		Object.defineProperty(globalThis, 'document', {
+			value: doc,
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+		Object.defineProperty(globalThis, 'window', {
+			value: win,
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+
+		let shows = 0;
+		let hides = 0;
+		const el = { hidden: true, style: { display: 'none' } };
+		const handle = setupCloakFlash({
+			element: el,
+			dismissDelayMs: 40,
+			onShow: () => shows++,
+			onHide: () => hides++,
+		});
+
+		// Cloak is immediately visible while the site loads underneath.
+		assert.equal(handle.isVisible(), true);
+		assert.equal(el.hidden, false);
+		assert.equal(shows, 1);
+		assert.equal(hides, 0);
+
+		// Fire window load -> cloak stays up for dismissDelayMs, then hides.
+		doc.readyState = 'complete';
+		for (const fn of listeners.get('load') ?? []) fn();
+		assert.equal(handle.isVisible(), true);
+		await new Promise((r) => setTimeout(r, 70));
+		assert.equal(handle.isVisible(), false);
+		assert.equal(el.hidden, true);
+		assert.equal(hides, 1);
+
+		// Pressing Ctrl+E flashes the cloak again and dismisses after dismissDelayMs.
+		let prevented = false;
+		for (const fn of listeners.get('keydown') ?? []) {
+			fn({
+				key: 'e',
+				ctrlKey: true,
+				metaKey: false,
+				shiftKey: false,
+				altKey: false,
+				preventDefault() {
+					prevented = true;
+				},
+			});
+		}
+		assert.equal(prevented, true);
+		assert.equal(handle.isVisible(), true);
+		assert.equal(shows, 2);
+		await new Promise((r) => setTimeout(r, 70));
+		assert.equal(handle.isVisible(), false);
+		assert.equal(hides, 2);
+
+		handle.destroy();
+	} finally {
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+		if (!originalWin) delete globalThis.window;
+		else Object.defineProperty(globalThis, 'window', originalWin);
 	}
 });

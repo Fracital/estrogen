@@ -186,6 +186,26 @@
 				"default": "./dist/cjs/cloak/astro.js"
 			}
 		},
+		"./firewall": {
+			"import": {
+				"types": "./dist/esm/firewall/index.d.ts",
+				"default": "./dist/esm/firewall/index.js"
+			},
+			"require": {
+				"types": "./dist/cjs/firewall/index.d.ts",
+				"default": "./dist/cjs/firewall/index.js"
+			}
+		},
+		"./firewall/server": {
+			"import": {
+				"types": "./dist/esm/firewall/server.d.ts",
+				"default": "./dist/esm/firewall/server.js"
+			},
+			"require": {
+				"types": "./dist/cjs/firewall/server.d.ts",
+				"default": "./dist/cjs/firewall/server.js"
+			}
+		},
 		"./package.json": "./package.json"
 	},
 	"files": [
@@ -201,6 +221,7 @@
 		"build": "npm run clean && npm run build:esm && npm run build:cjs && node scripts/fixup.mjs",
 		"typecheck": "tsc -p tsconfig.json",
 		"test:cloak": "npm run build && node --test test/cloak.test.mjs test/cloak-span.test.mjs",
+		"test:firewall": "npm run build && node --test test/firewall.test.mjs",
 		"test:function-source": "npm run build && node --test test/function-source-warning.test.mjs",
 		"test:vendor": "npm run build && node --test test/vendor.test.mjs",
 		"test:resolve": "npm run build && node --test test/resolve-binary.test.mjs test/launcher-loop.test.mjs",
