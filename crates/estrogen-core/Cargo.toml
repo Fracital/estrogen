@@ -45,3 +45,5 @@ oxvg_optimiser.workspace = true
 oxvg_ast.workspace = true
 lightningcss.workspace = true
 minify-html-onepass.workspace = true
+brotli.workspace = true
+zstd.workspace = true

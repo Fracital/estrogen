@@ -46,6 +46,8 @@ regex = "1"
 # unpacked so a canary inside a served .gz is found.
 aho-corasick = "1"
 flate2 = "1"
+brotli = { version = "7", default-features = false, features = ["std"] }
+zstd = "0.13"
 hmac = "0.12"
 globset = "0.4"
 # SVG asset optimization (pass/svg.rs). oxvg is the Rust port of SVGO; its

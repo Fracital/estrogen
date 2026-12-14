@@ -193,6 +193,16 @@ pub struct Common {
     #[arg(long = "no-minify-css")]
     pub no_minify_css: bool,
 
+    /// Emit Brotli (`.br`) and gzip (`.gz`) precompressed sidecar files next to
+    /// compressible served assets.
+    #[arg(long = "precompress")]
+    pub precompress: bool,
+
+    /// Stage the build into a sibling temporary directory and atomically swap it
+    /// into this output directory, leaving the input directory untouched.
+    #[arg(long = "out-dir", value_name = "DIR")]
+    pub out_dir: Option<PathBuf>,
+
     /// Compile inline `<script>` bodies to the bytecode VM too. By default they
     /// take the literal pool, since each inline VM chunk carries its own runtime
     #[arg(long = "inline-vm")]
@@ -336,6 +346,13 @@ impl Cli {
         }
         if common.no_minify_css {
             options.minify_css = false;
+            options.css.minify = false;
+        }
+        if common.precompress {
+            options.precompress = true;
+        }
+        if let Some(out_dir) = &common.out_dir {
+            options.out_dir = Some(out_dir.clone());
         }
         if common.inline_vm {
             options.inline_vm = true;
@@ -706,5 +723,27 @@ mod tests {
         assert!(!off.require_vm);
         assert!(!off.vm_harden);
         assert_eq!(off.max_function_source, None);
+    }
+
+    #[test]
+    fn precompress_and_out_dir_flags_overlay_into_options() {
+        let cli = parse(&[
+            "estrogen",
+            "build",
+            "--precompress",
+            "--out-dir",
+            "/srv/prebaked",
+            "--manifest",
+            "/srv/manifest.json",
+            "dist",
+        ]);
+        let opts = cli.build_options().unwrap();
+        assert!(opts.precompress);
+        assert_eq!(opts.out_dir, Some(PathBuf::from("/srv/prebaked")));
+        assert_eq!(opts.manifest, Some(PathBuf::from("/srv/manifest.json")));
+
+        let default = parse(&["estrogen", "dist"]).build_options().unwrap();
+        assert!(!default.precompress);
+        assert_eq!(default.out_dir, None);
     }
 }

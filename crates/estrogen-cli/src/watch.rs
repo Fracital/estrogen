@@ -18,7 +18,7 @@ use notify_debouncer_mini::notify::RecursiveMode;
 
 /// How long a burst of writes is coalesced before a run. A bundler writes many
 /// files per rebuild, so a quiet period keeps estrogen to one pass per rebuild.
-pub const DEBOUNCE: Duration = Duration::from_millis(250);
+pub const DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// How often the loop wakes to check the stop flag while no events arrive.
 const POLL: Duration = Duration::from_millis(100);

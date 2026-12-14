@@ -99,6 +99,41 @@ impl Obfuscator {
     /// is written, so a file that cannot be handled fails the run with the
     /// tree untouched.
     pub fn obfuscate_dir(&self, dir: &Path) -> Result<Report> {
+        if let Some(out_dir) = &self.options.out_dir {
+            if !self.options.check {
+                let stamp =
+                    vendor::mint_stamp(self.options.seed.as_deref(), &self.canary_values())?;
+                let built_at = crate::site::now_unix_secs();
+                let (release_dir, build_id) =
+                    crate::site::create_release_dir(out_dir, &stamp, built_at)?;
+                let outcome = (|| -> Result<Report> {
+                    crate::site::copy_dir_recursive(dir, &release_dir)?;
+                    self.obfuscate_dir_in_place(&release_dir)
+                })();
+                return match outcome {
+                    Ok(report) => {
+                        if let Err(err) = crate::site::flip_current_symlink(out_dir, &build_id) {
+                            let _ = fs::remove_dir_all(&release_dir);
+                            return Err(err);
+                        }
+                        let _ = crate::site::gc_old_releases(
+                            out_dir,
+                            &build_id,
+                            crate::site::KEEP_RELEASES,
+                        );
+                        Ok(report)
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&release_dir);
+                        Err(err)
+                    }
+                };
+            }
+        }
+        self.obfuscate_dir_in_place(dir)
+    }
+
+    fn obfuscate_dir_in_place(&self, dir: &Path) -> Result<Report> {
         self.validate_private_map_dir(dir)?;
         let files = self.files_without_injector_output(dir);
         let shared = self.shared_runtime_target();
@@ -109,6 +144,9 @@ impl Obfuscator {
         self.write_shared_runtime(dir, shared.as_deref())?;
         self.prune_served_maps(dir)?;
         crate::injector::inject_into_dist(dir, &self.options.injector, self.options.check)?;
+        if self.options.precompress && !self.options.check {
+            crate::site::precompress_dir(dir, self.options.jobs, None)?;
+        }
         Ok(report)
     }
 
@@ -282,10 +320,66 @@ impl Obfuscator {
     /// The per-build stamp is minted once and reused across every input, so a
     /// reference rewritten to a stamped name matches the file that lands there.
     pub fn build(&self, dist: &Path) -> Result<Report> {
-        self.validate_private_map_dir(dist)?;
-        let mut report = Report::new(vec![dist.to_path_buf()]);
         let stamp = vendor::mint_stamp(self.options.seed.as_deref(), &self.canary_values())?;
-        let mut manifest = vendor::VendorManifest::new(&stamp);
+        let built_at = crate::site::now_unix_secs();
+        if let Some(out_dir) = &self.options.out_dir {
+            if !self.options.check {
+                let (release_dir, build_id) =
+                    crate::site::create_release_dir(out_dir, &stamp, built_at)?;
+                let outcome =
+                    (|| -> Result<(Report, Option<(PathBuf, crate::site::BuildManifest)>)> {
+                        crate::site::copy_dir_recursive(dist, &release_dir)?;
+                        self.build_in_place(
+                            &release_dir,
+                            &release_dir,
+                            &stamp,
+                            built_at,
+                            &build_id,
+                            Some(out_dir),
+                        )
+                    })();
+                return match outcome {
+                    Ok((report, deferred_manifest)) => {
+                        if let Err(err) = crate::site::flip_current_symlink(out_dir, &build_id) {
+                            let _ = fs::remove_dir_all(&release_dir);
+                            return Err(err);
+                        }
+                        let _ = crate::site::gc_old_releases(
+                            out_dir,
+                            &build_id,
+                            crate::site::KEEP_RELEASES,
+                        );
+                        // Write manifest LAST as the single atomic commit barrier
+                        // for holyWisp's file watcher.
+                        if let Some((target, built)) = deferred_manifest {
+                            built.write_atomic(&target)?;
+                        }
+                        Ok(report)
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_dir_all(&release_dir);
+                        Err(err)
+                    }
+                };
+            }
+        }
+        let build_id = format!("{stamp}-{built_at}");
+        let (report, _) = self.build_in_place(dist, dist, &stamp, built_at, &build_id, None)?;
+        Ok(report)
+    }
+
+    fn build_in_place(
+        &self,
+        dist: &Path,
+        display_root: &Path,
+        stamp: &str,
+        built_at: u64,
+        build_id: &str,
+        staged_out_dir: Option<&Path>,
+    ) -> Result<(Report, Option<(PathBuf, crate::site::BuildManifest)>)> {
+        self.validate_private_map_dir(dist)?;
+        let mut report = Report::new(vec![display_root.to_path_buf()]);
+        let mut vendor_manifest = vendor::VendorManifest::new(stamp);
 
         let mut vendored: HashSet<PathBuf> = HashSet::new();
         for input in &self.options.vendor {
@@ -294,12 +388,12 @@ impl Obfuscator {
             // reference usually lives in one file (a loader) while others carry
             // none.
             let mut totals = vec![0usize; input.rewrite.len()];
-            for vf in vendor::resolve(input, dist, &stamp)? {
-                let (fr, counts) = self.vendor_one(&vf, input, &stamp, dist)?;
+            for vf in vendor::resolve(input, dist, stamp)? {
+                let (fr, counts) = self.vendor_one(&vf, input, stamp, dist)?;
                 for (total, c) in totals.iter_mut().zip(counts) {
                     *total += c;
                 }
-                manifest.add(dist, &vf);
+                vendor_manifest.add(dist, &vf);
                 vendored.insert(vf.dest);
                 report.push(fr);
             }
@@ -319,16 +413,66 @@ impl Obfuscator {
         }
         self.write_shared_runtime(dist, shared.as_deref())?;
         self.prune_served_maps(dist)?;
+        crate::injector::inject_into_dist(dist, &self.options.injector, self.options.check)?;
 
-        // Write the manifest last, after the walk, so it is never itself walked
-        // or obfuscated. In check mode nothing is written.
+        // Determine if the manifest lands inside `dist` so precompression and
+        // asset hashing exclude the manifest file itself.
+        let manifest_rel = self.options.manifest.as_ref().and_then(|p| {
+            if staged_out_dir.is_some() {
+                None
+            } else if p.is_relative() {
+                Some(p.to_string_lossy().replace('\\', "/"))
+            } else {
+                p.strip_prefix(dist)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+            }
+        });
+
+        if self.options.precompress && !self.options.check {
+            crate::site::precompress_dir(dist, self.options.jobs, manifest_rel.as_deref())?;
+        }
+
+        // Assemble the unified build manifest last, after all passes and
+        // precompression, so it records final hashes, ETags, and sidecar sizes.
+        let mut deferred = None;
         if !self.options.check {
             if let Some(path) = &self.options.manifest {
-                manifest.write(dist, path)?;
+                let injector_dir = self.options.injector.enabled.then(|| {
+                    crate::injector::names(&self.options.injector)
+                        .dir
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                });
+                let built = crate::site::BuildManifest::inspect(crate::site::InspectParams {
+                    dist,
+                    display_root,
+                    stamp,
+                    built_at,
+                    build_id,
+                    vendor_files: vendor_manifest.files,
+                    site_cfg: &self.options.site,
+                    exclude_rel: manifest_rel.as_deref(),
+                    injector_dir: injector_dir.as_deref(),
+                })?;
+                if let Some(out_dir) = staged_out_dir {
+                    let target = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        out_dir.join(path)
+                    };
+                    deferred = Some((target, built));
+                } else {
+                    let target = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        dist.join(path)
+                    };
+                    built.write_atomic(&target)?;
+                }
             }
         }
-        crate::injector::inject_into_dist(dist, &self.options.injector, self.options.check)?;
-        Ok(report)
+        Ok((report, deferred))
     }
 
     /// Bring one vendored file in: copy it to its destination, apply the input's
@@ -1026,12 +1170,20 @@ impl Obfuscator {
                 SkipReason::NothingToHide,
             )));
         }
-        // The text that ships: the minified stylesheet when it parsed and
-        // shrank, else the original (a parse error or an already-minimal file).
-        let minified = crate::pass::css::minify_css_asset(&source);
-        let shrank = minified.as_ref().is_some_and(|m| m.len() < source.len());
-        let base = if shrank {
-            minified.as_deref().unwrap_or(&source)
+        // The text that ships: the optimized stylesheet when it parsed and
+        // either shrank or underwent a configured structural transform (nesting
+        // lowering, vendor prefixing, or dead-rule stripping), else the original.
+        let optimized = crate::pass::css::optimize_css_asset(&source, &self.options.css);
+        let structural = crate::pass::css::has_structural_transforms(&self.options.css);
+        let css_changed = optimized.as_ref().is_some_and(|m| {
+            if structural {
+                m != &source
+            } else {
+                m.len() < source.len()
+            }
+        });
+        let base = if css_changed {
+            optimized.as_deref().unwrap_or(&source)
         } else {
             &source
         };
@@ -1049,9 +1201,9 @@ impl Obfuscator {
         let shipped = renamed.as_deref().unwrap_or(base);
         // Fail closed: no canary may survive in what ships.
         self.scan_canaries(path, shipped.as_bytes())?;
-        // Write it only when it changed: shrank or renamed. An already-minimal
+        // Write it only when it changed: optimized or renamed. An already-optimal
         // stylesheet with nothing to rename is a deliberate no-op, not a miss.
-        if shrank || renamed.is_some() {
+        if css_changed || renamed.is_some() {
             let protection = if renamed.is_some() {
                 Protection::Proxy
             } else {

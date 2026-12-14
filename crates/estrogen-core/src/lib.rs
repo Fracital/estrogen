@@ -68,6 +68,7 @@ pub mod options;
 pub mod pass;
 mod proxy;
 pub mod report;
+pub mod site;
 mod sourcemap;
 mod vendor;
 pub mod vm;
@@ -80,8 +81,9 @@ pub use error::{Error, Result};
 pub use format::FORMAT_VERSION;
 pub use obfuscator::Obfuscator;
 pub use options::{
-    Canary, CanaryList, InjectorConfig, NameMap, Options, ProxyConfig, ProxyScope, Rewrite,
-    VendorInput, VendorMode,
+    Canary, CanaryList, CssBrowsers, CssConfig, InjectorConfig, NameMap, Options, ProxyConfig,
+    ProxyScope, Rewrite, SiteConfig, SiteFramework, VendorInput, VendorMode,
 };
 pub use report::{FileReport, FileStatus, Report};
+pub use site::BuildManifest;
 pub use walk::{Eligibility, FileKind, SkipReason};

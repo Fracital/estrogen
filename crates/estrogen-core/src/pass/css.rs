@@ -1,42 +1,126 @@
-//! CSS asset minification.
+//! CSS asset optimization via LightningCSS.
 //!
-//! This shrinks the `.css` files a bundler writes: it drops comments and
-//! insignificant whitespace, shortens colors and values, and reprints the
-//! stylesheet in its minimal form. It is the stylesheet counterpart of the SVG
-//! and HTML asset steps ([`crate::pass::svg`], [`crate::pass::html`]), and it
-//! replaces a site's separate CSS minify step.
-//!
-//! The minifier is [lightningcss](https://lightningcss.dev), which parses the
-//! stylesheet, minifies it, and reprints it. estrogen already links lightningcss
-//! through `oxvg`, so this adds no new compiled crate.
+//! This processes `.css` files in the same zero-Node Rust pass as JS, HTML and
+//! SVG: minification, CSS nesting lowering, vendor prefixing/pruning for the
+//! configured browser targets, and dead-rule / unused-symbol stripping.
 //!
 //! CSS is not an obfuscation target: it carries no secret the way a chunk does,
-//! so estrogen does not rewrite it, it only shrinks it. The obfuscator drives this
-//! as an asset step, outside the eligibility gate that governs JS, HTML and SVG.
+//! so estrogen optimizes it rather than encrypting it. The obfuscator drives
+//! this as an asset step outside the JS/HTML/SVG eligibility gate.
 //!
-//! It is safe. The result comes from a parsed stylesheet reprinted by
-//! lightningcss, so it is valid CSS by construction. On any parse or print error
-//! [`minify_css_asset`] returns `None` and the original file is kept, so a
-//! malformed stylesheet is left exactly as the bundler wrote it. A result that
-//! reprints to nothing is also kept, so an input is never replaced by an empty
-//! file.
+//! It fails closed: on any parse, minify or print error [`optimize_css_asset`]
+//! returns `None` and the original file is kept. A result that reprints to
+//! nothing is also kept so an input is never replaced by an empty file.
+
+use std::collections::HashSet;
 
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
+use lightningcss::targets::{Browsers, Features, Targets};
 
-/// Minify one stylesheet, or `None` to keep the original.
+use crate::options::{CssBrowsers, CssConfig};
+
+/// Encode a `major[.minor[.patch]]` version string into LightningCSS's packed
+/// `u32` representation (`(major << 16) | (minor << 8) | patch`).
+fn parse_browser_version(spec: &str) -> Option<u32> {
+    let mut parts = spec.trim().split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    let patch: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() || major > 255 || minor > 255 || patch > 255 {
+        return None;
+    }
+    Some((major << 16) | (minor << 8) | patch)
+}
+
+/// Default modern browser baseline used when `[css] prefix = true` and no
+/// explicit `[css.browsers]` table is provided. Includes `ios_saf` alongside
+/// `safari` so iOS Safari receives `-webkit-backdrop-filter` and
+/// `-webkit-user-select` prefixes out of the box.
+fn default_browsers() -> Browsers {
+    Browsers {
+        chrome: Some(105 << 16),
+        edge: Some(105 << 16),
+        firefox: Some(105 << 16),
+        ios_saf: Some((15 << 16) | (4 << 8)),
+        safari: Some((15 << 16) | (4 << 8)),
+        ..Browsers::default()
+    }
+}
+
+/// Convert [`CssBrowsers`] into LightningCSS's [`Browsers`] struct.
+fn to_browsers(spec: &CssBrowsers) -> Browsers {
+    Browsers {
+        android: spec.android.as_deref().and_then(parse_browser_version),
+        chrome: spec.chrome.as_deref().and_then(parse_browser_version),
+        edge: spec.edge.as_deref().and_then(parse_browser_version),
+        firefox: spec.firefox.as_deref().and_then(parse_browser_version),
+        ie: spec.ie.as_deref().and_then(parse_browser_version),
+        ios_saf: spec.ios_saf.as_deref().and_then(parse_browser_version),
+        opera: spec.opera.as_deref().and_then(parse_browser_version),
+        safari: spec.safari.as_deref().and_then(parse_browser_version),
+        samsung: spec.samsung.as_deref().and_then(parse_browser_version),
+    }
+}
+
+/// Build LightningCSS [`Targets`] from [`CssConfig`].
+fn build_targets(config: &CssConfig) -> Targets {
+    let browsers = if config.prefix {
+        Some(match &config.browsers {
+            Some(spec) => to_browsers(spec),
+            None => default_browsers(),
+        })
+    } else {
+        None
+    };
+    let include = if config.nesting {
+        Features::Nesting
+    } else {
+        Features::empty()
+    };
+    Targets {
+        browsers,
+        include,
+        exclude: Features::empty(),
+    }
+}
+
+/// Whether `config` enables any structural CSS transform beyond size-only
+/// minification (nesting lowering, vendor prefixing, or unused-symbol stripping).
+pub(crate) fn has_structural_transforms(config: &CssConfig) -> bool {
+    config.nesting || config.prefix || (config.dead_rules && !config.unused_symbols.is_empty())
+}
+
+/// Optimize one stylesheet with [`CssConfig`], or `None` to keep the original.
 ///
-/// Returns `Some(out)` with the minified CSS when the stylesheet parsed, minified
-/// and reprinted, and the result still has content. The result is not guaranteed
-/// smaller: the caller writes it only when it is, but scans it for canaries
-/// whenever it parsed, so a sensitive literal is caught even in a stylesheet that
-/// was already minimal. Returns `None` on any parse, minify or print error, or
-/// when the result reprints to nothing, in which case the original is kept.
-pub(crate) fn minify_css_asset(source: &str) -> Option<String> {
+/// Returns `Some(out)` when the stylesheet parsed, optimized and reprinted with
+/// non-empty output. Returns `None` on any parse, minify or print error, or when
+/// the result reprints to nothing.
+pub(crate) fn optimize_css_asset(source: &str, config: &CssConfig) -> Option<String> {
     let mut sheet = StyleSheet::parse(source, ParserOptions::default()).ok()?;
-    sheet.minify(MinifyOptions::default()).ok()?;
+    let targets = build_targets(config);
+    let unused_symbols: HashSet<String> = if config.dead_rules {
+        config.unused_symbols.iter().cloned().collect()
+    } else {
+        HashSet::new()
+    };
+    if config.dead_rules || config.minify || config.nesting || config.prefix {
+        sheet
+            .minify(MinifyOptions {
+                targets,
+                unused_symbols,
+            })
+            .ok()?;
+    }
     let out = sheet
         .to_css(PrinterOptions {
-            minify: true,
+            minify: config.minify,
+            targets,
             ..Default::default()
         })
         .ok()?
@@ -48,6 +132,12 @@ pub(crate) fn minify_css_asset(source: &str) -> Option<String> {
         return None;
     }
     Some(out)
+}
+
+/// Minify one stylesheet with default [`CssConfig`], or `None` to keep the original.
+#[cfg(test)]
+pub(crate) fn minify_css_asset(source: &str) -> Option<String> {
+    optimize_css_asset(source, &CssConfig::default())
 }
 
 #[cfg(test)]
@@ -74,10 +164,8 @@ mod tests {
         let out = minify_css_asset(FAT).expect("fat css should minify");
         assert!(out.len() < FAT.len(), "output must be smaller: {out}");
         assert!(!out.contains("/* theme */"), "comment survived: {out}");
-        // The selectors and a declaration are still there, so it is still CSS.
         assert!(out.contains(".button"), "selector lost: {out}");
         assert!(out.contains("padding"), "declaration lost: {out}");
-        // #ffffff shortens to #fff.
         assert!(!out.contains("#ffffff"), "color not shortened: {out}");
     }
 
@@ -89,19 +177,55 @@ mod tests {
     }
 
     #[test]
+    fn css_nesting_is_lowered_when_enabled() {
+        let nested = ".card { color: red; & .title { font-weight: 700; } }";
+        let out = optimize_css_asset(nested, &CssConfig::default()).expect("nested css compiles");
+        assert!(
+            out.contains(".card .title"),
+            "expected flattened nested selector, got: {out}"
+        );
+        assert!(!out.contains('&'), "nesting syntax survived: {out}");
+    }
+
+    #[test]
+    fn vendor_prefixes_are_added_for_configured_targets() {
+        let css = ".glass { user-select: none; backdrop-filter: blur(8px); }";
+        let cfg = CssConfig {
+            browsers: Some(CssBrowsers {
+                safari: Some("14.0".into()),
+                ..CssBrowsers::default()
+            }),
+            ..CssConfig::default()
+        };
+        let out = optimize_css_asset(css, &cfg).expect("prefixed css compiles");
+        assert!(
+            out.contains("-webkit-user-select:none")
+                || out.contains("-webkit-backdrop-filter:blur(8px)"),
+            "expected webkit vendor prefix for Safari 14, got: {out}"
+        );
+    }
+
+    #[test]
+    fn unused_symbols_are_stripped_when_dead_rules_enabled() {
+        let css = ".keep { color: red; } .dead { color: blue; } @keyframes unused { from { opacity: 0; } to { opacity: 1; } }";
+        let cfg = CssConfig {
+            unused_symbols: vec!["dead".into(), "unused".into()],
+            ..CssConfig::default()
+        };
+        let out = optimize_css_asset(css, &cfg).expect("dead rules stripped");
+        assert!(out.contains(".keep"), "kept rule dropped: {out}");
+        assert!(!out.contains(".dead"), "unused class survived: {out}");
+        assert!(!out.contains("unused"), "unused keyframes survived: {out}");
+    }
+
+    #[test]
     fn a_malformed_stylesheet_fails_closed() {
-        // An unterminated attribute selector: lightningcss reports a parse error
-        // (estrogen parses strictly and does not recover), so the original is kept.
-        // A CSS parser recovers an unclosed block at end of input, which is valid
-        // per spec, so this uses a genuine selector error instead.
         let bad = "a[ { color: red }";
         assert_eq!(minify_css_asset(bad), None);
     }
 
     #[test]
     fn an_empty_rule_does_not_become_an_empty_file() {
-        // `body{}` has no declarations; minification drops the empty rule. The
-        // result would be empty, so the original is kept rather than written blank.
         assert_eq!(minify_css_asset("body{}"), None);
     }
 }

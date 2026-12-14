@@ -92,6 +92,11 @@ fn run(cli: &Cli) -> Result<u8, Failed> {
         }
     }
     let options = cli.build_options().map_err(|e| e.to_string())?;
+    if options.out_dir.is_some() && dirs.len() > 1 {
+        return Err("--out-dir accepts a single input directory"
+            .to_string()
+            .into());
+    }
     let check = options.check;
     let require_vm = options.require_vm;
     let max_function_source = options.max_function_source;

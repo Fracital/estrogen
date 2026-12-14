@@ -428,6 +428,99 @@ where
     })
 }
 
+/// Minimum browser versions for LightningCSS prefixing and syntax lowering.
+/// Each field accepts a `"major"`, `"major.minor"`, or `"major.minor.patch"`
+/// string (for example `"105"` or `"15.4"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CssBrowsers {
+    /// Minimum Android browser version.
+    pub android: Option<String>,
+    /// Minimum Chrome version.
+    pub chrome: Option<String>,
+    /// Minimum Edge version.
+    pub edge: Option<String>,
+    /// Minimum Firefox version.
+    pub firefox: Option<String>,
+    /// Minimum Internet Explorer version.
+    pub ie: Option<String>,
+    /// Minimum iOS Safari version.
+    pub ios_saf: Option<String>,
+    /// Minimum Opera version.
+    pub opera: Option<String>,
+    /// Minimum Safari version.
+    pub safari: Option<String>,
+    /// Minimum Samsung Internet version.
+    pub samsung: Option<String>,
+}
+
+/// The `[css]` table: LightningCSS optimization settings for `.css` assets.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct CssConfig {
+    /// Enable LightningCSS optimization for `.css` files. On by default.
+    /// Mirrors `[options].minify_css` and `--no-minify-css`.
+    pub minify: bool,
+    /// Lower CSS nesting (`a { & b { ... } }`) to flat selectors. On by default.
+    pub nesting: bool,
+    /// Add and prune vendor prefixes according to `browsers`. On by default.
+    pub prefix: bool,
+    /// Strip empty rules, redundant declarations, and any `unused_symbols`.
+    /// On by default.
+    pub dead_rules: bool,
+    /// Minimum browser targets for prefixing and lowering. When omitted and
+    /// `prefix` is true, defaults to a modern baseline (Chrome 105, Firefox 105,
+    /// Safari 15.4, Edge 105).
+    pub browsers: Option<CssBrowsers>,
+    /// CSS identifiers (class names, IDs, `@keyframes` names, or `--custom`
+    /// properties) known to be unused and safe to strip from stylesheets.
+    pub unused_symbols: Vec<String>,
+}
+
+impl Default for CssConfig {
+    fn default() -> Self {
+        CssConfig {
+            minify: true,
+            nesting: true,
+            prefix: true,
+            dead_rules: true,
+            browsers: None,
+            unused_symbols: Vec::new(),
+        }
+    }
+}
+
+/// Detected or configured framework layout for a built site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SiteFramework {
+    /// Astro static or hybrid build (`_astro/` hashed assets and pre-rendered HTML routes).
+    Astro,
+    /// Vite single-page application (`index.html` + `assets/` hashed bundles).
+    ViteSpa,
+    /// Plain static HTML/asset directory.
+    Static,
+}
+
+/// Optional `[site]` overrides for framework detection and manifest emission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SiteConfig {
+    /// Override auto-detected framework type (`"astro"`, `"vite-spa"`, or `"static"`).
+    pub framework: Option<SiteFramework>,
+    /// Additional immutable hashed asset prefixes (for example `["static/"]`).
+    pub immutable_prefixes: Vec<String>,
+    /// Additional glob patterns matching immutable hashed assets (for example
+    /// `["vendor/**/*.????????.*"]`). Service workers and HTML files are never
+    /// marked immutable.
+    pub immutable_globs: Vec<String>,
+    /// Override the detected SPA fallback file (relative to the output root).
+    /// Set to `"none"` or `""` to disable SPA fallback for hybrid/SSR apps.
+    pub spa_fallback: Option<String>,
+    /// Override the detected 404 page (relative to the output root).
+    pub not_found: Option<String>,
+}
+
 /// The `[options]` table of an estrogen config.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -440,6 +533,8 @@ struct ConfigOptions {
     optimize_svg: Option<bool>,
     minify_html: Option<bool>,
     minify_css: Option<bool>,
+    precompress: bool,
+    out_dir: Option<PathBuf>,
     inline_vm: bool,
     vm_harden: bool,
     header: Option<bool>,
@@ -555,6 +650,8 @@ struct ConfigFile {
     canary: Vec<Canary>,
     options: ConfigOptions,
     proxy: ProxyConfig,
+    css: CssConfig,
+    site: SiteConfig,
     vendor: Vec<VendorInput>,
     injector: InjectorConfig,
 }
@@ -630,6 +727,17 @@ pub struct Options {
     /// obfuscation target, so this only shrinks it; it fails closed on a parse
     /// error (the original is kept). The CLI exposes `--no-minify-css`.
     pub minify_css: bool,
+    /// Detailed LightningCSS optimization settings from the `[css]` table.
+    pub css: CssConfig,
+    /// Optional site layout overrides from the `[site]` table for manifest generation.
+    pub site: SiteConfig,
+    /// Emit Brotli (`.br`) and gzip (`.gz`) sidecar files next to compressible
+    /// served assets after processing. Off by default; exposed via `--precompress`.
+    pub precompress: bool,
+    /// Stage the build into a sibling temporary directory and atomically swap it
+    /// into this output path, leaving the input directory untouched. Exposed via
+    /// `--out-dir`.
+    pub out_dir: Option<PathBuf>,
     /// Compile inline `<script>` bodies in HTML and SVG to the bytecode VM, the
     /// way external chunks are. Off by default: inline scripts take the literal
     /// pool, because each inline VM chunk carries its own runtime (about 9 KB
@@ -725,6 +833,10 @@ impl Default for Options {
             optimize_svg: true,
             minify_html: true,
             minify_css: true,
+            css: CssConfig::default(),
+            site: SiteConfig::default(),
+            precompress: false,
+            out_dir: None,
             inline_vm: false,
             vm_harden: false,
             require_vm: false,
@@ -781,7 +893,11 @@ impl Options {
             minify: file.options.minify.unwrap_or(true),
             optimize_svg: file.options.optimize_svg.unwrap_or(true),
             minify_html: file.options.minify_html.unwrap_or(true),
-            minify_css: file.options.minify_css.unwrap_or(true),
+            minify_css: file.options.minify_css.unwrap_or(file.css.minify),
+            css: file.css,
+            site: file.site,
+            precompress: file.options.precompress,
+            out_dir: file.options.out_dir,
             inline_vm: file.options.inline_vm,
             vm_harden: file.options.vm_harden,
             require_vm: file.options.require_vm,
@@ -1263,6 +1379,48 @@ count = 2
         assert!(!inputs[0].module);
         assert!(inputs[1].module);
         assert!(!inputs[1].rewrite[0].required);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn css_site_precompress_and_out_dir_parse_from_toml() {
+        let path = tmp_file(
+            "prebake.toml",
+            r#"
+[options]
+precompress = true
+out_dir = "dist-baked"
+
+[css]
+minify = true
+nesting = true
+prefix = true
+dead_rules = true
+unused_symbols = ["legacy-banner", "fadeOld"]
+
+[css.browsers]
+chrome = "100"
+safari = "15.4"
+
+[site]
+framework = "vite-spa"
+immutable_prefixes = ["static/"]
+spa_fallback = "200.html"
+not_found = "404.html"
+"#,
+        );
+        let o = Options::from_config(&path).unwrap();
+        assert!(o.precompress);
+        assert_eq!(o.out_dir, Some(PathBuf::from("dist-baked")));
+        assert!(o.minify_css && o.css.minify && o.css.nesting && o.css.prefix && o.css.dead_rules);
+        assert_eq!(o.css.unused_symbols, vec!["legacy-banner", "fadeOld"]);
+        let b = o.css.browsers.as_ref().unwrap();
+        assert_eq!(b.chrome.as_deref(), Some("100"));
+        assert_eq!(b.safari.as_deref(), Some("15.4"));
+        assert_eq!(o.site.framework, Some(SiteFramework::ViteSpa));
+        assert_eq!(o.site.immutable_prefixes, vec!["static/"]);
+        assert_eq!(o.site.spa_fallback.as_deref(), Some("200.html"));
+        assert_eq!(o.site.not_found.as_deref(), Some("404.html"));
         fs::remove_file(&path).ok();
     }
 }

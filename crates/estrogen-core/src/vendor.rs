@@ -18,7 +18,6 @@
 //! secret.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use globset::Glob;
@@ -26,7 +25,9 @@ use serde::Serialize;
 use walkdir::WalkDir;
 
 use crate::error::{Error, Result};
-use crate::options::{Rewrite, VendorInput, DEFAULT_VENDOR_MANIFEST};
+#[cfg(test)]
+use crate::options::DEFAULT_VENDOR_MANIFEST;
+use crate::options::{Rewrite, VendorInput};
 
 /// Characters that make a `from` a glob rather than a plain path.
 const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
@@ -378,6 +379,7 @@ impl VendorManifest {
 
     /// Serialize to pretty JSON with a trailing newline. The `files` map is
     /// sorted, so the output is byte-for-byte stable for a given build.
+    #[cfg(test)]
     pub fn to_json(&self) -> Result<String> {
         let mut json = serde_json::to_string_pretty(self).map_err(|e| Error::Config {
             path: PathBuf::from(DEFAULT_VENDOR_MANIFEST),
@@ -385,19 +387,6 @@ impl VendorManifest {
         })?;
         json.push('\n');
         Ok(json)
-    }
-
-    /// Write the manifest to `path`, resolved under `dist` when relative.
-    pub fn write(&self, dist: &Path, path: &Path) -> Result<()> {
-        let target = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            dist.join(path)
-        };
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-        }
-        fs::write(&target, self.to_json()?).map_err(|e| Error::io(&target, e))
     }
 }
 
