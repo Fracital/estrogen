@@ -22,13 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x64 runs on the self-hosted divide pool (labels divide, ci),
-          # to keep every-push Linux CI off hosted minutes. The other targets
-          # stay on hosted runners: the divide box is x86_64 Linux only. Linux
-          # arm64 uses the hosted ubuntu arm runner, free for public repos; if
-          # this repo goes private, swap it for cross or qemu.
+          # Hosted Ubuntu runners for Linux x64 and arm64 so pushes and nightly
+          # releases do not stall when the self-hosted divide runner is offline.
           - target: x86_64-unknown-linux-gnu
-            os: [divide, ci]
+            os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
           # macos-13 was retired in December 2025; macos-15-intel is the
@@ -73,7 +70,7 @@ jobs:
 
   node:
     name: format, npm typecheck and node tests
-    runs-on: [divide, ci]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4.2.2
 
