@@ -789,6 +789,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "estrogen-ffi"
+version = "0.5.9"
+dependencies = [
+ "estrogen-core",
+ "serde_json",
+]
+
+[[package]]
 name = "estrogen-wasm"
 version = "0.5.9"
 dependencies = [

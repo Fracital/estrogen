@@ -86,6 +86,31 @@ pub fn obfuscate(
     serde_json::to_string(&payload).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Pre-lower a JavaScript script or ES module for `StompRealm` / `StompVM`.
+///
+/// Lowers ESM `import`/`export` declarations to `__stomp_import__` and
+/// `__stomp_exports__` via OXC AST and rewrites unresolved global references
+/// to `__stomp_env__.<name>` so Worker/compartment realms avoid `with (Proxy)`
+/// and run at full V8 Maglev/TurboFan speed.
+///
+/// Returns a JSON string `{"code":...,"sha256":...,"imports":[...],
+/// "exports":[...],"free_globals":[...],"module_lowered":...}`.
+#[wasm_bindgen]
+pub fn prelower_for_realm(
+    source: &str,
+    module: Option<bool>,
+    lower_globals: Option<bool>,
+) -> Result<String, JsValue> {
+    let options = estrogen_core::RealmLowerOptions {
+        module: module.unwrap_or(false),
+        lower_globals: lower_globals.unwrap_or(true),
+        ..estrogen_core::RealmLowerOptions::default()
+    };
+    let out = estrogen_core::prelower_for_realm(source, &options)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 /// estrogen's version, so the demo can print the engine it is running.
 #[wasm_bindgen]
 pub fn version() -> String {

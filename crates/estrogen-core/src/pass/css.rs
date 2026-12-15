@@ -98,6 +98,13 @@ pub(crate) fn has_structural_transforms(config: &CssConfig) -> bool {
 
 /// Optimize one stylesheet with [`CssConfig`], or `None` to keep the original.
 ///
+/// Public wrapper around [`optimize_css_asset`] for FFI and direct library callers.
+pub fn optimize_css(source: &str, config: &CssConfig) -> Option<String> {
+    optimize_css_asset(source, config)
+}
+
+/// Optimize one stylesheet with [`CssConfig`], or `None` to keep the original.
+///
 /// Returns `Some(out)` when the stylesheet parsed, optimized and reprinted with
 /// non-empty output. Returns `None` on any parse, minify or print error, or when
 /// the result reprints to nothing.

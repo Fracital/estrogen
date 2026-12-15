@@ -27,6 +27,20 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Build the canonical unpermuted layout where each opcode in [`OP_NAMES`]
+    /// maps to its fixed table index (`0, 1, 2, ...`). Used by [`crate::ir`]
+    /// for Phase 4 native offline AOT bytecode.
+    pub fn canonical() -> Layout {
+        let mut byte_of = std::collections::HashMap::with_capacity(OP_NAMES.len());
+        for (idx, name) in OP_NAMES.iter().enumerate() {
+            byte_of.insert(*name, idx as u8);
+        }
+        Layout {
+            byte_of,
+            seed_hash: 0,
+        }
+    }
+
     /// Build the layout for `seed`. The seed is hashed, so any string works;
     /// estrogen passes a per-file string derived from its seed or key material.
     pub fn build(seed: &str) -> Layout {

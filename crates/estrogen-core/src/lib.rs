@@ -61,12 +61,14 @@ pub mod edit;
 pub mod error;
 pub mod format;
 pub mod injector;
+pub mod ir;
 mod keys;
 pub mod minify;
 pub mod obfuscator;
 pub mod options;
 pub mod pass;
 mod proxy;
+pub mod realm;
 pub mod report;
 pub mod site;
 mod sourcemap;
@@ -79,11 +81,13 @@ mod watermark;
 pub use api::{obfuscate_js, Obfuscated};
 pub use error::{Error, Result};
 pub use format::FORMAT_VERSION;
+pub use ir::{compile_to_ir, StompIrModule};
 pub use obfuscator::Obfuscator;
 pub use options::{
     Canary, CanaryList, CssBrowsers, CssConfig, InjectorConfig, NameMap, Options, ProxyConfig,
     ProxyScope, Rewrite, SiteConfig, SiteFramework, VendorInput, VendorMode,
 };
+pub use realm::{prelower_for_realm, LoweredScript, RealmLowerOptions};
 pub use report::{FileReport, FileStatus, Report};
 pub use site::BuildManifest;
 pub use walk::{Eligibility, FileKind, SkipReason};

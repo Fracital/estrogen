@@ -176,10 +176,30 @@ pub fn compile_program(
     sources: HashMap<u32, String>,
     harden: bool,
 ) -> R<VmProgram> {
+    compile_program_with_layout(
+        program,
+        Layout::build(seed),
+        known_module,
+        module_names,
+        sources,
+        harden,
+    )
+}
+
+/// Compile a parsed module into a VM program using an explicit [`Layout`]
+/// (permuted via [`Layout::build`] or canonical via [`Layout::canonical`]).
+pub fn compile_program_with_layout(
+    program: &Program<'_>,
+    layout: Layout,
+    known_module: bool,
+    module_names: HashMap<String, String>,
+    sources: HashMap<u32, String>,
+    harden: bool,
+) -> R<VmProgram> {
     let mut c = Compiler {
         harden,
         harden_counter: 0,
-        layout: Layout::build(seed),
+        layout,
         consts: ConstPool::default(),
         functions: Vec::new(),
         scopes: Vec::new(),

@@ -99,6 +99,38 @@ impl VmOutcome {
     }
 }
 
+/// Compile `source` into an unencrypted canonical VM program JSON (fixed
+/// opcode indices via [`layout::Layout::canonical`], zero operand masking).
+/// Returns `None` if the chunk uses constructs outside the VM subset.
+pub(crate) fn compile_canonical_json(source: &str, module: bool) -> Option<serde_json::Value> {
+    let allocator = Allocator::default();
+    let source_type = if module {
+        SourceType::mjs()
+    } else {
+        SourceType::cjs()
+    };
+    let ret = Parser::new(&allocator, source, source_type).parse();
+    if ret
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        return None;
+    }
+    let found = stringified::scan(&ret.program, source, true);
+    let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
+    let program = compiler::compile_program_with_layout(
+        &ret.program,
+        layout::Layout::canonical(),
+        module,
+        module_names,
+        found.sources,
+        false,
+    )
+    .ok()?;
+    Some(program.into_json())
+}
+
 /// The VM runtime execution core, vendored from abulxt's shield runtime. This is
 /// the maintainable, Prettier-clean source; [`runtime_iife`] mangles and minifies
 /// it before it ships, so the shipped runtime carries no readable names.
