@@ -623,7 +623,9 @@ impl<'a> Visit<'a> for AotCollector<'_> {
                     let s = alt.span();
                     self.slice(s.start, s.end).to_string()
                 } else {
-                    String::new()
+                    // Use an empty statement `;` rather than `""` so braceless
+                    // parent statements like `if (a) if (false) x();` stay valid JS.
+                    ";".to_string()
                 };
                 self.edits.push(Edit::replace(
                     span.start as usize,
@@ -643,7 +645,7 @@ impl<'a> Visit<'a> for AotCollector<'_> {
                 let span = stmt.span;
                 if self.try_claim(span.start as usize, span.end as usize) {
                     self.edits
-                        .push(Edit::replace(span.start as usize, span.end as usize, ""));
+                        .push(Edit::replace(span.start as usize, span.end as usize, ";"));
                     self.stats.eliminated_dead_branches += 1;
                     return;
                 }
@@ -662,7 +664,7 @@ impl<'a> Visit<'a> for AotCollector<'_> {
                             let s = init.span();
                             format!("{};", self.slice(s.start, s.end))
                         } else {
-                            String::new()
+                            ";".to_string()
                         };
                         self.edits.push(Edit::replace(
                             span.start as usize,
@@ -1094,5 +1096,65 @@ export const Card = <T,>(props: { item: T; kind?: Kind }) => {
         assert!(StompIrModule::validate_cached_data(&bin, tsx));
         let decoded = StompIrModule::from_binary(&bin).unwrap();
         assert_eq!(decoded.exports, vec!["Card"]);
+    }
+
+    #[test]
+    fn braceless_dead_branches_remain_valid_js() {
+        let src = "function f(a) { if (a) if (false) return 1; while (false) {} for (; false; ) {} return 2; }";
+        let ir = compile_to_ir(src, false).unwrap();
+        assert!(ir.aot_stats.eliminated_dead_branches >= 3);
+        let alloc = Allocator::default();
+        let reparsed = Parser::new(&alloc, &ir.lowered_code, SourceType::cjs()).parse();
+        assert!(
+            !reparsed
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error),
+            "AOT output for braceless dead branches must reparse: {} ({:?})",
+            ir.lowered_code,
+            reparsed.diagnostics
+        );
+    }
+
+    #[test]
+    fn estg_v1_binary_fuzz_and_corruption_never_panics() {
+        let src = "export const v = 1 + 2;";
+        let ir = compile_to_ir(src, true).unwrap();
+        let valid = ir.to_binary().unwrap();
+        assert!(StompIrModule::validate_cached_data(&valid, src));
+
+        // Truncated prefixes of every length up to header size.
+        for len in 0..=IR_AOT_HEADER_LEN {
+            let slice = &valid[..len.min(valid.len())];
+            assert!(!StompIrModule::validate_cached_data(slice, src));
+            assert!(StompIrModule::from_binary(slice).is_err());
+        }
+
+        // Bad magic, unsupported version, corrupt payload length, flipped SHA-256 bit.
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert!(!StompIrModule::validate_cached_data(&bad_magic, src));
+        assert!(StompIrModule::from_binary(&bad_magic).is_err());
+
+        let mut bad_ver = valid.clone();
+        bad_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        assert!(!StompIrModule::validate_cached_data(&bad_ver, src));
+        assert!(StompIrModule::from_binary(&bad_ver).is_err());
+
+        let mut bad_len = valid.clone();
+        bad_len[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!StompIrModule::validate_cached_data(&bad_len, src));
+        assert!(StompIrModule::from_binary(&bad_len).is_err());
+
+        let mut bad_sha = valid.clone();
+        bad_sha[30] ^= 0x01;
+        assert!(!StompIrModule::validate_cached_data(&bad_sha, src));
+
+        // Corrupt JSON body with valid header lengths fails cleanly without panic.
+        let mut bad_json = valid.clone();
+        if let Some(last) = bad_json.last_mut() {
+            *last = 0xff;
+        }
+        assert!(StompIrModule::from_binary(&bad_json).is_err());
     }
 }

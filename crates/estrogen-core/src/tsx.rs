@@ -284,4 +284,48 @@ export class Engine {
         assert!(out.code.contains("sealed"));
         assert!(out.code.contains("Mode"));
     }
+
+    #[test]
+    fn transforms_namespaces_const_enums_static_blocks_and_async_generators() {
+        let src = r#"
+export namespace Utils {
+    export const enum Flags { Read = 1, Write = 2 }
+    export const mask: number = Flags.Read | Flags.Write;
+}
+export class Cache<T> {
+    static ready = false;
+    static {
+        Cache.ready = true;
+    }
+    async *entries(items: T[]): AsyncGenerator<T> {
+        for (const item of items) {
+            yield await Promise.resolve(item);
+        }
+    }
+}
+"#;
+        let out = transform_tsx(
+            src,
+            &TsxOptions {
+                filename: "Utils.ts".into(),
+                ..TsxOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(out.code.contains("Utils"));
+        assert!(out.code.contains("static {"));
+        assert!(out.code.contains("async *entries"));
+        assert!(!out.code.contains("AsyncGenerator"));
+        // Output must reparse as valid ES module JS with zero TypeScript remaining.
+        let alloc = Allocator::default();
+        let reparsed = Parser::new(&alloc, &out.code, SourceType::mjs()).parse();
+        assert!(
+            !reparsed
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error),
+            "transformed TS output must reparse as JS: {:?}",
+            reparsed.diagnostics
+        );
+    }
 }

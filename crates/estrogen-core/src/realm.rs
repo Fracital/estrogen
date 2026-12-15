@@ -25,6 +25,7 @@ use oxc_ast::ast::{
     ModuleExportName, Statement,
 };
 use oxc_ast::AstKind;
+use oxc_ast_visit::{walk, Visit};
 use oxc_diagnostics::Severity;
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -128,7 +129,7 @@ pub fn prelower_for_realm(source: &str, options: &RealmLowerOptions) -> Result<L
     let mut exports: Vec<String> = Vec::new();
     let mut export_footer: Vec<String> = Vec::new();
     let mut import_seq = 0usize;
-    let mut has_async_imports = false;
+    let mut has_async_imports = options.module && has_top_level_await(&parsed.program);
     let mut replaced_ranges: Vec<(usize, usize)> = Vec::new();
 
     if options.module {
@@ -459,6 +460,37 @@ fn collect_binding_names(pat: &BindingPattern<'_>, out: &mut Vec<String>) {
     }
 }
 
+/// Returns true when `program` contains a top-level `await` (or `for await`)
+/// outside nested function boundaries, so module lowering emits `async function`.
+fn has_top_level_await(program: &oxc_ast::ast::Program<'_>) -> bool {
+    struct AwaitFinder {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for AwaitFinder {
+        fn visit_await_expression(&mut self, _: &oxc_ast::ast::AwaitExpression<'a>) {
+            self.found = true;
+        }
+        fn visit_for_of_statement(&mut self, stmt: &oxc_ast::ast::ForOfStatement<'a>) {
+            if stmt.r#await {
+                self.found = true;
+            }
+            walk::walk_for_of_statement(self, stmt);
+        }
+        fn visit_function(&mut self, _: &oxc_ast::ast::Function<'a>, _: oxc_semantic::ScopeFlags) {
+            // Do not descend into nested functions.
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            // Do not descend into nested arrows.
+        }
+    }
+    let mut finder = AwaitFinder { found: false };
+    finder.visit_program(program);
+    finder.found
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -516,5 +548,60 @@ mod tests {
     fn syntax_error_fails_closed() {
         let err = prelower_for_realm("function (", &RealmLowerOptions::default());
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn handles_top_level_await_class_static_blocks_and_async_generators() {
+        let tla = "const res = await fetch('/tla'); export const ok = res.ok;";
+        let out = prelower_for_realm(
+            tla,
+            &RealmLowerOptions {
+                module: true,
+                ..RealmLowerOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            out.code
+                .starts_with("(async function(__stomp_env__, __stomp_import__)"),
+            "top-level await without imports must still emit async wrapper: {}",
+            out.code
+        );
+
+        let exotic = r#"
+export class Store {
+    static items = [];
+    static {
+        Store.items.push(location.origin);
+    }
+}
+export async function* stream(urls) {
+    for (const u of urls) {
+        yield await fetch(u);
+    }
+}
+"#;
+        let out2 = prelower_for_realm(
+            exotic,
+            &RealmLowerOptions {
+                module: true,
+                ..RealmLowerOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out2.exports, vec!["Store", "stream"]);
+        assert!(out2.code.contains("__stomp_env__.location.origin"));
+        assert!(out2.code.contains("__stomp_env__.fetch(u)"));
+        // Verify the lowered module reparses cleanly as standard JS.
+        let alloc = Allocator::default();
+        let reparsed = Parser::new(&alloc, &out2.code, SourceType::cjs()).parse();
+        assert!(
+            !reparsed
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error),
+            "lowered output must reparse cleanly: {:?}",
+            reparsed.diagnostics
+        );
     }
 }

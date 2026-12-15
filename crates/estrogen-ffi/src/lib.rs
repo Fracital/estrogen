@@ -321,4 +321,42 @@ export const Badge = <T,>(p: { v: T }) => <><span>{String(p.v)}</span></>;
         assert_eq!(tsx_ir.exports, vec!["Badge"]);
         unsafe { estrogen_free_buffer(tsx_ir_buf) };
     }
+
+    #[test]
+    fn ffi_handles_null_pointers_invalid_utf8_and_syntax_errors_safely() {
+        // Null pointer with non-zero length returns status != 0.
+        let null_err = unsafe { estrogen_prelower_js(ptr::null(), 5, 0, 1) };
+        assert_ne!(null_err.status, 0);
+        unsafe { estrogen_free_buffer(null_err) };
+
+        // Invalid UTF-8 returns status != 0.
+        let bad_utf8 = [0xffu8, 0xfe, 0xfd];
+        let utf8_err = unsafe { estrogen_compile_ir(bad_utf8.as_ptr(), bad_utf8.len(), 0) };
+        assert_ne!(utf8_err.status, 0);
+        unsafe { estrogen_free_buffer(utf8_err) };
+
+        // Syntax error returns status != 0 with diagnostic text.
+        let bad_js = b"function (";
+        let syn_err = unsafe { estrogen_prelower_js(bad_js.as_ptr(), bad_js.len(), 0, 1) };
+        assert_ne!(syn_err.status, 0);
+        assert!(syn_err.len > 0);
+        unsafe { estrogen_free_buffer(syn_err) };
+
+        // Malformed CSS fails closed (returns original bytes, status 0).
+        let bad_css = b"a[ { color: red }";
+        let css_buf = unsafe { estrogen_optimize_css(bad_css.as_ptr(), bad_css.len()) };
+        assert_eq!(css_buf.status, 0);
+        let out = unsafe { slice::from_raw_parts(css_buf.data, css_buf.len) };
+        assert_eq!(out, bad_css);
+        unsafe { estrogen_free_buffer(css_buf) };
+
+        // Freeing an empty/null buffer is a safe no-op.
+        unsafe {
+            estrogen_free_buffer(EstrogenBuffer {
+                data: ptr::null_mut(),
+                len: 0,
+                status: 0,
+            })
+        };
+    }
 }

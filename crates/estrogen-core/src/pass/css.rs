@@ -235,4 +235,14 @@ mod tests {
     fn an_empty_rule_does_not_become_an_empty_file() {
         assert_eq!(minify_css_asset("body{}"), None);
     }
+
+    #[test]
+    fn default_browsers_prefixes_ios_safari_and_handles_modern_at_rules() {
+        let css = "@layer base { .glass { backdrop-filter: blur(12px); user-select: none; } } @container (min-width: 400px) { .card:has(img) { display: grid; } }";
+        let out = optimize_css(css, &CssConfig::default()).expect("modern css optimizes");
+        assert!(out.contains("@layer base"));
+        assert!(out.contains("@container"));
+        assert!(out.contains("-webkit-backdrop-filter:blur(12px)"));
+        assert!(out.contains("-webkit-user-select:none"));
+    }
 }
