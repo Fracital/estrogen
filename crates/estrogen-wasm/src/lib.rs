@@ -111,6 +111,27 @@ pub fn prelower_for_realm(
     serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Compile a JavaScript script or ES module through estrogen's AOT optimizer
+/// (constant folding, algebraic simplification, dead-branch elimination, and
+/// bytecode peephole folding) into an `ESTG` v1 `cachedData` binary blob.
+#[wasm_bindgen]
+pub fn compile_to_ir(source: &str, module: Option<bool>) -> Result<Vec<u8>, JsValue> {
+    let ir = estrogen_core::compile_to_ir(source, module.unwrap_or(false))
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    ir.to_binary()
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Compile a JavaScript script or ES module through estrogen's AOT optimizer
+/// and return the JSON representation of `StompIrModule` (including
+/// `source_sha256`, `source_byte_len`, `aot_stats`, and `hot_loop_hints`).
+#[wasm_bindgen]
+pub fn compile_to_ir_json(source: &str, module: Option<bool>) -> Result<String, JsValue> {
+    let ir = estrogen_core::compile_to_ir(source, module.unwrap_or(false))
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&ir).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 /// estrogen's version, so the demo can print the engine it is running.
 #[wasm_bindgen]
 pub fn version() -> String {

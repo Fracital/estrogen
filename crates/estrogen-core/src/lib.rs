@@ -81,7 +81,7 @@ mod watermark;
 pub use api::{obfuscate_js, Obfuscated};
 pub use error::{Error, Result};
 pub use format::FORMAT_VERSION;
-pub use ir::{compile_to_ir, StompIrModule};
+pub use ir::{compile_to_ir, AotStats, HotLoopHint, StompIrModule};
 pub use obfuscator::Obfuscator;
 pub use options::{
     Canary, CanaryList, CssBrowsers, CssConfig, InjectorConfig, NameMap, Options, ProxyConfig,

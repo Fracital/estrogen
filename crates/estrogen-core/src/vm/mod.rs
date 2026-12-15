@@ -99,10 +99,26 @@ impl VmOutcome {
     }
 }
 
+/// One detected loop backedge in canonical VM bytecode, emitted into `ESTG` v1
+/// metadata for Tier 2 JIT loop-header prioritization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BytecodeLoopHint {
+    pub function_index: usize,
+    pub header_pc: usize,
+    pub backedge_pc: usize,
+    pub loop_depth: u32,
+}
+
 /// Compile `source` into an unencrypted canonical VM program JSON (fixed
-/// opcode indices via [`layout::Layout::canonical`], zero operand masking).
-/// Returns `None` if the chunk uses constructs outside the VM subset.
-pub(crate) fn compile_canonical_json(source: &str, module: bool) -> Option<serde_json::Value> {
+/// opcode indices via [`layout::Layout::canonical`], zero operand masking),
+/// applying in-place peephole bytecode folding and collecting backward-jump
+/// loop hints before serialization.
+///
+/// Returns `(program_json, peephole_rewrites, loop_hints)`.
+pub(crate) fn compile_canonical_optimized(
+    source: &str,
+    module: bool,
+) -> (Option<serde_json::Value>, usize, Vec<BytecodeLoopHint>) {
     let allocator = Allocator::default();
     let source_type = if module {
         SourceType::mjs()
@@ -115,20 +131,201 @@ pub(crate) fn compile_canonical_json(source: &str, module: bool) -> Option<serde
         .iter()
         .any(|d| d.severity == Severity::Error)
     {
-        return None;
+        return (None, 0, Vec::new());
     }
     let found = stringified::scan(&ret.program, source, true);
-    let module_names = compiler::module_binding_names(&ret.program, source).ok()?;
-    let program = compiler::compile_program_with_layout(
+    let Ok(module_names) = compiler::module_binding_names(&ret.program, source) else {
+        return (None, 0, Vec::new());
+    };
+    let Ok(mut program) = compiler::compile_program_with_layout(
         &ret.program,
         layout::Layout::canonical(),
         module,
         module_names,
         found.sources,
         false,
-    )
-    .ok()?;
-    Some(program.into_json())
+    ) else {
+        return (None, 0, Vec::new());
+    };
+
+    let peephole_rewrites = peephole_optimize_program(&mut program);
+    let loop_hints = collect_bytecode_loop_hints(&program);
+    (Some(program.into_json()), peephole_rewrites, loop_hints)
+}
+
+/// Collect all jump target PCs in `code` so peephole folding never collapses
+/// across a branch target boundary.
+fn collect_jump_targets(code: &[i64], layout: &layout::Layout) -> HashSet<usize> {
+    let mut targets = HashSet::new();
+    let jmp_ops = [
+        layout.byte_of("JMP") as i64,
+        layout.byte_of("JMP_IF_FALSE") as i64,
+        layout.byte_of("JMP_IF_TRUE") as i64,
+        layout.byte_of("JMP_IF_FALSY_KEEP") as i64,
+        layout.byte_of("JMP_IF_TRUTHY_KEEP") as i64,
+        layout.byte_of("JMP_IF_NOT_NULLISH_KEEP") as i64,
+        layout.byte_of("OPT_SHORT") as i64,
+        layout.byte_of("OPT_SHORT_CALL") as i64,
+    ];
+    let mut arity_by_byte = [0usize; 256];
+    for name in opcodes::OP_NAMES {
+        arity_by_byte[layout.byte_of(name) as usize] = opcodes::arity(name);
+    }
+    let mut pc = 0usize;
+    while pc < code.len() {
+        let op = code[pc];
+        let arity = arity_by_byte[(op as usize) & 0xff];
+        if arity == 1 && pc + 1 < code.len() && jmp_ops.contains(&op) {
+            if let Ok(target) = usize::try_from(code[pc + 1]) {
+                targets.insert(target);
+            }
+        }
+        pc += 1 + arity;
+    }
+    targets
+}
+
+/// Length-preserving peephole optimizations over canonical VM bytecode.
+/// Rewrites redundant instruction sequences in place (padding freed slots with
+/// `NOP`) so jump targets, exception handlers, and error site PCs remain exact.
+fn peephole_optimize_program(program: &mut program::Program) -> usize {
+    let nop = program.layout.byte_of("NOP") as i64;
+    let pop = program.layout.byte_of("POP") as i64;
+    let not = program.layout.byte_of("NOT") as i64;
+    let push_const = program.layout.byte_of("PUSH_CONST") as i64;
+    let push_true = program.layout.byte_of("PUSH_TRUE") as i64;
+    let push_false = program.layout.byte_of("PUSH_FALSE") as i64;
+    let push_undef = program.layout.byte_of("PUSH_UNDEF") as i64;
+    let push_null = program.layout.byte_of("PUSH_NULL") as i64;
+    let jmp = program.layout.byte_of("JMP") as i64;
+    let jmp_if_false = program.layout.byte_of("JMP_IF_FALSE") as i64;
+    let jmp_if_true = program.layout.byte_of("JMP_IF_TRUE") as i64;
+
+    let mut arity_by_byte = [0usize; 256];
+    for name in opcodes::OP_NAMES {
+        arity_by_byte[program.layout.byte_of(name) as usize] = opcodes::arity(name);
+    }
+
+    let mut rewrites = 0usize;
+    for func in &mut program.functions {
+        let targets = collect_jump_targets(&func.code, &program.layout);
+        let mut pc = 0usize;
+        while pc < func.code.len() {
+            let op = func.code[pc];
+            let arity = arity_by_byte[(op as usize) & 0xff];
+            let next_pc = pc + 1 + arity;
+
+            // 1. `JMP next_pc` -> `NOP; NOP` (redundant fallthrough jump).
+            if op == jmp && pc + 1 < func.code.len() && func.code[pc + 1] == next_pc as i64 {
+                func.code[pc] = nop;
+                func.code[pc + 1] = nop;
+                rewrites += 1;
+                pc = next_pc;
+                continue;
+            }
+
+            // 2. `NOT; JMP_IF_FALSE target` -> `NOP; JMP_IF_TRUE target` (and vice versa).
+            if op == not && next_pc + 1 < func.code.len() && !targets.contains(&next_pc) {
+                let next_op = func.code[next_pc];
+                if next_op == jmp_if_false {
+                    func.code[pc] = nop;
+                    func.code[next_pc] = jmp_if_true;
+                    rewrites += 1;
+                    pc = next_pc + 2;
+                    continue;
+                } else if next_op == jmp_if_true {
+                    func.code[pc] = nop;
+                    func.code[next_pc] = jmp_if_false;
+                    rewrites += 1;
+                    pc = next_pc + 2;
+                    continue;
+                }
+            }
+
+            // 3. `PUSH_TRUE; NOT` -> `PUSH_FALSE; NOP` (and `PUSH_FALSE; NOT` -> `PUSH_TRUE; NOP`).
+            if (op == push_true || op == push_false)
+                && next_pc < func.code.len()
+                && !targets.contains(&next_pc)
+                && func.code[next_pc] == not
+            {
+                func.code[pc] = if op == push_true {
+                    push_false
+                } else {
+                    push_true
+                };
+                func.code[next_pc] = nop;
+                rewrites += 1;
+                pc = next_pc + 1;
+                continue;
+            }
+
+            // 4. Pure constant push immediately discarded by `POP` -> `NOP`s.
+            if (op == push_const
+                || op == push_true
+                || op == push_false
+                || op == push_undef
+                || op == push_null)
+                && next_pc < func.code.len()
+                && !targets.contains(&next_pc)
+                && func.code[next_pc] == pop
+            {
+                for slot in &mut func.code[pc..=next_pc] {
+                    *slot = nop;
+                }
+                rewrites += 1;
+                pc = next_pc + 1;
+                continue;
+            }
+
+            pc = next_pc;
+        }
+    }
+    rewrites
+}
+
+/// Detect backward jumps (`target_pc < instr_pc`) in each function's bytecode
+/// to produce loop-header hints and nesting depth for Tier 2 JIT.
+fn collect_bytecode_loop_hints(program: &program::Program) -> Vec<BytecodeLoopHint> {
+    let jmp_ops = [
+        program.layout.byte_of("JMP") as i64,
+        program.layout.byte_of("JMP_IF_FALSE") as i64,
+        program.layout.byte_of("JMP_IF_TRUE") as i64,
+    ];
+    let mut arity_by_byte = [0usize; 256];
+    for name in opcodes::OP_NAMES {
+        arity_by_byte[program.layout.byte_of(name) as usize] = opcodes::arity(name);
+    }
+
+    let mut out = Vec::new();
+    for (function_index, func) in program.functions.iter().enumerate() {
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        let mut pc = 0usize;
+        while pc < func.code.len() {
+            let op = func.code[pc];
+            let arity = arity_by_byte[(op as usize) & 0xff];
+            if arity == 1 && pc + 1 < func.code.len() && jmp_ops.contains(&op) {
+                if let Ok(target) = usize::try_from(func.code[pc + 1]) {
+                    if target < pc {
+                        edges.push((target, pc));
+                    }
+                }
+            }
+            pc += 1 + arity;
+        }
+        for &(header_pc, backedge_pc) in &edges {
+            let depth = edges
+                .iter()
+                .filter(|&&(h, b)| h <= header_pc && b >= backedge_pc)
+                .count() as u32;
+            out.push(BytecodeLoopHint {
+                function_index,
+                header_pc,
+                backedge_pc,
+                loop_depth: depth.max(1),
+            });
+        }
+    }
+    out
 }
 
 /// The VM runtime execution core, vendored from abulxt's shield runtime. This is
