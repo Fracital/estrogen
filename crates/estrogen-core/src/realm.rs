@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::edit::{Edit, EditSet};
 use crate::error::{Error, Result};
+use crate::tsx::{transform_tsx, TsxOptions};
 
 /// Options controlling [`prelower_for_realm`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -50,6 +51,9 @@ pub struct RealmLowerOptions {
     pub exports_ident: String,
     /// Rewrite unresolved global references to `<env_ident>.<name>`. Defaults to `true`.
     pub lower_globals: bool,
+    /// Optional TSX/JSX/TypeScript transform options. When set, [`prelower_for_realm`]
+    /// transforms TypeScript/JSX via OXC before lowering ESM and free globals.
+    pub tsx: Option<TsxOptions>,
 }
 
 impl Default for RealmLowerOptions {
@@ -60,6 +64,7 @@ impl Default for RealmLowerOptions {
             import_ident: "__stomp_import__".to_string(),
             exports_ident: "__stomp_exports__".to_string(),
             lower_globals: true,
+            tsx: None,
         }
     }
 }
@@ -84,6 +89,11 @@ pub struct LoweredScript {
 /// Pre-lower a JavaScript script or ES module for `StompRealm` / `StompVM`.
 pub fn prelower_for_realm(source: &str, options: &RealmLowerOptions) -> Result<LoweredScript> {
     let sha256 = sha256_hex(source.as_bytes());
+    let transformed_storage: Option<String> = match &options.tsx {
+        Some(tsx_opts) => Some(transform_tsx(source, tsx_opts)?.code),
+        None => None,
+    };
+    let source = transformed_storage.as_deref().unwrap_or(source);
     let allocator = Allocator::default();
     let source_type = if options.module {
         SourceType::mjs()

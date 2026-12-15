@@ -72,6 +72,7 @@ pub mod realm;
 pub mod report;
 pub mod site;
 mod sourcemap;
+pub mod tsx;
 mod vendor;
 pub mod vm;
 pub mod walk;
@@ -81,7 +82,7 @@ mod watermark;
 pub use api::{obfuscate_js, Obfuscated};
 pub use error::{Error, Result};
 pub use format::FORMAT_VERSION;
-pub use ir::{compile_to_ir, AotStats, HotLoopHint, StompIrModule};
+pub use ir::{compile_to_ir, compile_tsx_to_ir, AotStats, HotLoopHint, StompIrModule};
 pub use obfuscator::Obfuscator;
 pub use options::{
     Canary, CanaryList, CssBrowsers, CssConfig, InjectorConfig, NameMap, Options, ProxyConfig,
@@ -90,4 +91,5 @@ pub use options::{
 pub use realm::{prelower_for_realm, LoweredScript, RealmLowerOptions};
 pub use report::{FileReport, FileStatus, Report};
 pub use site::BuildManifest;
+pub use tsx::{transform_tsx, JsxRuntimeMode, TsxOptions, TsxOutput};
 pub use walk::{Eligibility, FileKind, SkipReason};

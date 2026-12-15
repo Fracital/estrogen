@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use crate::edit::{Edit, EditSet};
 use crate::error::{Error, Result};
 use crate::realm::{prelower_for_realm, RealmLowerOptions};
+use crate::tsx::{transform_tsx, TsxOptions};
 use crate::vm::opcodes::OP_NAMES;
 
 /// 4-byte magic prefix for [`StompIrModule::to_binary`].
@@ -212,6 +213,20 @@ impl StompIrModule {
             message: format!("could not decode ESTG IR payload: {e}"),
         })
     }
+}
+
+/// Compile TypeScript / JSX / TSX / React 18/19 source into an AOT-optimized
+/// `ESTG` v1 [`StompIrModule`], preserving `source_sha256` and `source_byte_len`
+/// from the raw TSX input so [`StompIrModule::validate_cached_data`] works in O(1).
+pub fn compile_tsx_to_ir(source: &str, tsx_opts: &TsxOptions) -> Result<StompIrModule> {
+    let source_sha256 = sha256_hex(source.as_bytes());
+    let source_byte_len = source.len() as u64;
+    let js = transform_tsx(source, tsx_opts)?.code;
+    let mut ir = compile_to_ir(&js, true)?;
+    ir.sha256 = source_sha256.clone();
+    ir.source_sha256 = source_sha256;
+    ir.source_byte_len = source_byte_len;
+    Ok(ir)
 }
 
 /// Compile `source` through AOT AST optimization, realm pre-lowering, canonical
@@ -1039,5 +1054,45 @@ check(1);
         let decoded = StompIrModule::from_binary(&bin).unwrap();
         assert_eq!(decoded.imports, ir.imports);
         assert_eq!(decoded.exports, ir.exports);
+    }
+
+    #[test]
+    fn compiles_exotic_react_19_tsx_through_aot_to_estg_v1() {
+        let tsx = r#"'use server';
+import type { FC } from 'react';
+import { Suspense, use, lazy } from 'react';
+import { createPortal } from 'react-dom';
+enum Kind { Primary = 'p', Ghost = 'g' }
+const Remote = lazy(() => import('./Remote'));
+export const Card = <T,>(props: { item: T; kind?: Kind }) => {
+    const k = (2 + 2) * 5;
+    const resolved = use(Promise.resolve(props.item));
+    if (false) {
+        return null;
+    }
+    return (
+        <>
+            <Suspense fallback={<div />}>
+                <Remote<T> {...props} count={k} value={resolved} />
+            </Suspense>
+            <svg viewBox="0 0 16 16"><path d="M0 0h16v16H0z" /></svg>
+            {createPortal(<span>{Kind.Primary}</span>, document.body)}
+        </>
+    );
+};
+"#;
+        let ir = compile_tsx_to_ir(tsx, &TsxOptions::default()).unwrap();
+        assert!(ir.module);
+        assert_eq!(ir.exports, vec!["Card"]);
+        assert!(ir.imports.contains(&"react/jsx-runtime".to_string()));
+        assert!(ir.imports.contains(&"react".to_string()));
+        assert!(ir.imports.contains(&"react-dom".to_string()));
+        assert!(ir.aot_stats.folded_constants >= 1);
+        assert!(ir.aot_stats.eliminated_dead_branches >= 1);
+        assert!(ir.lowered_code.contains("const k = 20;"));
+        let bin = ir.to_binary().unwrap();
+        assert!(StompIrModule::validate_cached_data(&bin, tsx));
+        let decoded = StompIrModule::from_binary(&bin).unwrap();
+        assert_eq!(decoded.exports, vec!["Card"]);
     }
 }

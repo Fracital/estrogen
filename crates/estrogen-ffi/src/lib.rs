@@ -11,7 +11,10 @@
 use std::ptr;
 use std::slice;
 
-use estrogen_core::{compile_to_ir, prelower_for_realm, CssConfig, RealmLowerOptions};
+use estrogen_core::{
+    compile_to_ir, compile_tsx_to_ir, prelower_for_realm, transform_tsx, CssConfig, JsxRuntimeMode,
+    RealmLowerOptions, TsxOptions,
+};
 
 /// Heap-allocated output buffer matching `EstrogenBuffer` in `estrogen_aot.h`.
 #[repr(C)]
@@ -147,6 +150,90 @@ pub unsafe extern "C" fn estrogen_optimize_css(
     }
 }
 
+const TSX_FLAG_DEV: u32 = 1 << 0;
+const TSX_FLAG_REFRESH: u32 = 1 << 1;
+const TSX_FLAG_CLASSIC_JSX: u32 = 1 << 2;
+
+fn tsx_options_from_ffi(filename: &str, flags: u32) -> TsxOptions {
+    TsxOptions {
+        filename: if filename.is_empty() {
+            "index.tsx".to_string()
+        } else {
+            filename.to_string()
+        },
+        jsx_runtime: if (flags & TSX_FLAG_CLASSIC_JSX) != 0 {
+            JsxRuntimeMode::Classic
+        } else {
+            JsxRuntimeMode::Automatic
+        },
+        development: (flags & TSX_FLAG_DEV) != 0,
+        refresh: (flags & TSX_FLAG_REFRESH) != 0,
+        ..TsxOptions::default()
+    }
+}
+
+/// Transform TypeScript / JSX / TSX / React 18/19 source into clean JavaScript
+/// JSON (`TsxOutput`).
+///
+/// # Safety
+/// `src_ptr` and `filename_ptr` must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn estrogen_transform_tsx(
+    src_ptr: *const u8,
+    src_len: usize,
+    filename_ptr: *const u8,
+    filename_len: usize,
+    flags: u32,
+) -> EstrogenBuffer {
+    let src = match unsafe { read_utf8(src_ptr, src_len) } {
+        Ok(s) => s,
+        Err(buf) => return buf,
+    };
+    let filename = match unsafe { read_utf8(filename_ptr, filename_len) } {
+        Ok(s) => s,
+        Err(buf) => return buf,
+    };
+    let opts = tsx_options_from_ffi(filename, flags);
+    match transform_tsx(src, &opts) {
+        Ok(out) => match serde_json::to_vec(&out) {
+            Ok(json) => ok_buffer(json),
+            Err(e) => err_buffer(4, e.to_string()),
+        },
+        Err(e) => err_buffer(3, e.to_string()),
+    }
+}
+
+/// Transform TypeScript / JSX / TSX / React 18/19 source and compile directly
+/// into an AOT-optimized `ESTG` v1 binary IR blob.
+///
+/// # Safety
+/// `src_ptr` and `filename_ptr` must be valid for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn estrogen_compile_tsx_ir(
+    src_ptr: *const u8,
+    src_len: usize,
+    filename_ptr: *const u8,
+    filename_len: usize,
+    flags: u32,
+) -> EstrogenBuffer {
+    let src = match unsafe { read_utf8(src_ptr, src_len) } {
+        Ok(s) => s,
+        Err(buf) => return buf,
+    };
+    let filename = match unsafe { read_utf8(filename_ptr, filename_len) } {
+        Ok(s) => s,
+        Err(buf) => return buf,
+    };
+    let opts = tsx_options_from_ffi(filename, flags);
+    match compile_tsx_to_ir(src, &opts) {
+        Ok(ir) => match ir.to_binary() {
+            Ok(bin) => ok_buffer(bin),
+            Err(e) => err_buffer(4, e.to_string()),
+        },
+        Err(e) => err_buffer(3, e.to_string()),
+    }
+}
+
 /// Free an [`EstrogenBuffer`] allocated by this library.
 ///
 /// # Safety
@@ -195,5 +282,43 @@ mod tests {
         assert!(css_out.contains(".card .t"));
         assert!(css_out.contains("-webkit-user-select:none"));
         unsafe { estrogen_free_buffer(css_buf) };
+
+        let tsx = br#"'use client';
+export const Badge = <T,>(p: { v: T }) => <><span>{String(p.v)}</span></>;
+"#;
+        let fname = b"Badge.tsx";
+        let tsx_buf = unsafe {
+            estrogen_transform_tsx(
+                tsx.as_ptr(),
+                tsx.len(),
+                fname.as_ptr(),
+                fname.len(),
+                TSX_FLAG_DEV | TSX_FLAG_REFRESH,
+            )
+        };
+        assert_eq!(tsx_buf.status, 0);
+        let tsx_json: serde_json::Value =
+            serde_json::from_slice(unsafe { slice::from_raw_parts(tsx_buf.data, tsx_buf.len) })
+                .unwrap();
+        assert_eq!(tsx_json["directives"], serde_json::json!(["use client"]));
+        assert!(tsx_json["code"]
+            .as_str()
+            .unwrap()
+            .contains("react/jsx-dev-runtime"));
+        assert!(tsx_json["code"].as_str().unwrap().contains("$RefreshReg$"));
+        unsafe { estrogen_free_buffer(tsx_buf) };
+
+        let tsx_ir_buf = unsafe {
+            estrogen_compile_tsx_ir(tsx.as_ptr(), tsx.len(), fname.as_ptr(), fname.len(), 0)
+        };
+        assert_eq!(tsx_ir_buf.status, 0);
+        let tsx_ir_bytes = unsafe { slice::from_raw_parts(tsx_ir_buf.data, tsx_ir_buf.len) };
+        assert!(StompIrModule::validate_cached_data(
+            tsx_ir_bytes,
+            std::str::from_utf8(tsx).unwrap()
+        ));
+        let tsx_ir = StompIrModule::from_binary(tsx_ir_bytes).unwrap();
+        assert_eq!(tsx_ir.exports, vec!["Badge"]);
+        unsafe { estrogen_free_buffer(tsx_ir_buf) };
     }
 }

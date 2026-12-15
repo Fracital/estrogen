@@ -21,6 +21,7 @@ oxc_ast_visit = "=0.159.0"
 oxc_diagnostics = "=0.159.0"
 oxc_semantic = "=0.159.0"
 oxc_mangler = "=0.159.0"
+oxc_transformer = "=0.159.0"
 # Minified printing for the vendored VM runtime only (vm/mod.rs). The runtime is
 # estrogen's own embedded asset, not user app code, so it is mangled and reprinted
 # at embed time instead of edited in place.

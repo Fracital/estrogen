@@ -132,6 +132,47 @@ pub fn compile_to_ir_json(source: &str, module: Option<bool>) -> Result<String, 
     serde_json::to_string(&ir).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
+/// Transform TypeScript / JSX / TSX / React 18/19 source into clean JavaScript
+/// via OXC (`oxc_transformer`) and return JSON `TsxOutput`.
+#[wasm_bindgen]
+pub fn transform_tsx(
+    source: &str,
+    filename: Option<String>,
+    development: Option<bool>,
+    refresh: Option<bool>,
+) -> Result<String, JsValue> {
+    let opts = estrogen_core::TsxOptions {
+        filename: filename.unwrap_or_else(|| "index.tsx".to_string()),
+        development: development.unwrap_or(false),
+        refresh: refresh.unwrap_or(false),
+        ..estrogen_core::TsxOptions::default()
+    };
+    let out = estrogen_core::transform_tsx(source, &opts)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Compile TypeScript / JSX / TSX / React 18/19 source directly into an
+/// AOT-optimized `ESTG` v1 `cachedData` binary blob (`Uint8Array`).
+#[wasm_bindgen]
+pub fn compile_tsx_to_ir(
+    source: &str,
+    filename: Option<String>,
+    development: Option<bool>,
+    refresh: Option<bool>,
+) -> Result<Vec<u8>, JsValue> {
+    let opts = estrogen_core::TsxOptions {
+        filename: filename.unwrap_or_else(|| "index.tsx".to_string()),
+        development: development.unwrap_or(false),
+        refresh: refresh.unwrap_or(false),
+        ..estrogen_core::TsxOptions::default()
+    };
+    let ir = estrogen_core::compile_tsx_to_ir(source, &opts)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    ir.to_binary()
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
 /// estrogen's version, so the demo can print the engine it is running.
 #[wasm_bindgen]
 pub fn version() -> String {

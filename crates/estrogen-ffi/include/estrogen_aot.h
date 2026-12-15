@@ -62,6 +62,39 @@ EstrogenBuffer estrogen_optimize_css(
     size_t src_len
 );
 
+/* Flags for estrogen_transform_tsx and estrogen_compile_tsx_ir */
+#define ESTROGEN_TSX_FLAG_DEV         (1 << 0)
+#define ESTROGEN_TSX_FLAG_REFRESH     (1 << 1)
+#define ESTROGEN_TSX_FLAG_CLASSIC_JSX (1 << 2)
+
+/**
+ * Transform TypeScript / JSX / TSX / React 18/19 source into clean JavaScript.
+ *
+ * - `filename_ptr`/`filename_len`: optional virtual filename (defaults to `"index.tsx"`).
+ * - `flags`: bitmask of `ESTROGEN_TSX_FLAG_*`.
+ *
+ * On success, `data` contains UTF-8 JSON `{"code":...,"sha256":...,"directives":[...],"is_jsx":...,"is_typescript":...}`.
+ */
+EstrogenBuffer estrogen_transform_tsx(
+    const uint8_t *src_ptr,
+    size_t src_len,
+    const uint8_t *filename_ptr,
+    size_t filename_len,
+    uint32_t flags
+);
+
+/**
+ * Transform TypeScript / JSX / TSX / React 18/19 source and compile directly
+ * into an AOT-optimized canonical `ESTG` v1 binary IR blob.
+ */
+EstrogenBuffer estrogen_compile_tsx_ir(
+    const uint8_t *src_ptr,
+    size_t src_len,
+    const uint8_t *filename_ptr,
+    size_t filename_len,
+    uint32_t flags
+);
+
 /**
  * Free a buffer returned by any `estrogen_*` FFI function. Safe to call on an
  * empty buffer (`data == NULL`).
