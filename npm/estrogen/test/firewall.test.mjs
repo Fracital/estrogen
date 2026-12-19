@@ -462,3 +462,87 @@ test('devGate fallback skips PoW/bot blocking in non-production and is ignored i
 		else process.env.ESTROGEN_FIREWALL_DEV_GATE = prevDevGate;
 	}
 });
+
+test('Holt filter detection and unblocked-link client resolves in ESM/CJS and calls edge endpoints', async () => {
+	const esmFilter = await import('../dist/esm/filter.js');
+	const cjsFilter = require('../dist/cjs/filter.js');
+	assert.equal(typeof esmFilter.detectFilter, 'function');
+	assert.equal(typeof esmFilter.findUnblockedLinks, 'function');
+	assert.equal(typeof cjsFilter.findUnblockedLinks, 'function');
+	assert.equal(esmFilter.DEFAULT_HOLT_API_BASE, 'https://fracit.al');
+
+	const calls = [];
+	const mockFetch = async (url, init) => {
+		calls.push({ url, init });
+		if (url.endsWith('/_holt/api/filter/extensions/catalog')) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					extensions: [
+						{ id: 'haldlgldplgnggkjaafhelgiaglafanh', vendor: 'goguardian' },
+					],
+				}),
+			};
+		}
+		if (url.endsWith('/_holt/api/filter/detect')) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					vendors: ['goguardian'],
+					teacherDetected: false,
+					decoyRecommended: false,
+					botScore: 0,
+					riskLevel: 'low',
+					recommendedAction: 'allow',
+				}),
+			};
+		}
+		if (url.endsWith('/_holt/api/filter/unblocked')) {
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({
+					bestUrl: 'https://clean.example',
+					unblocked: ['https://clean.example'],
+					blocked: ['https://blocked.example'],
+					vendors: ['goguardian'],
+				}),
+			};
+		}
+		return { ok: false, status: 404, json: async () => ({}) };
+	};
+
+	const catalog = await esmFilter.fetchHoltExtensionCatalog({
+		fetch: mockFetch,
+	});
+	assert.equal(catalog.extensions.length, 1);
+
+	const det = await esmFilter.detectFilter({
+		extensions: ['haldlgldplgnggkjaafhelgiaglafanh'],
+		botFlags: 0,
+		referer: 'https://estro.help/',
+		userAgent: 'Mozilla/5.0',
+		fetch: mockFetch,
+	});
+	assert.deepEqual(det.vendors, ['goguardian']);
+	assert.equal(det.recommendedAction, 'allow');
+
+	const ranked = await esmFilter.findUnblockedLinks({
+		urls: ['https://blocked.example', 'https://clean.example'],
+		extensions: ['haldlgldplgnggkjaafhelgiaglafanh'],
+		vendors: ['goguardian'],
+		maxResults: 5,
+		fetch: mockFetch,
+	});
+	assert.equal(ranked.bestUrl, 'https://clean.example');
+	assert.deepEqual(ranked.unblocked, ['https://clean.example']);
+	assert.equal(calls.length, 3);
+	const unblockedBody = JSON.parse(calls[2].init.body);
+	assert.deepEqual(unblockedBody.urls, [
+		'https://blocked.example',
+		'https://clean.example',
+	]);
+	assert.equal(unblockedBody.maxResults, 5);
+});

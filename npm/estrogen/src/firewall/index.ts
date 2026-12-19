@@ -47,3 +47,19 @@ export type {
 	MountFirewallInterstitialOptions,
 	MountFirewallOptions,
 } from './ui.js';
+export {
+	DEFAULT_HOLT_API_BASE,
+	detectFilter,
+	fetchHoltExtensionCatalog,
+	findUnblockedLinks,
+	loadHoltClient,
+} from './holt.js';
+export type {
+	HoltBrowserDetection,
+	HoltClientGlobal,
+	HoltDetectOptions,
+	HoltDetectResult,
+	HoltRequestOptions,
+	HoltUnblockedOptions,
+	HoltUnblockedResult,
+} from './holt.js';

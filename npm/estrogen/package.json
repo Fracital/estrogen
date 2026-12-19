@@ -206,6 +206,16 @@
 				"default": "./dist/cjs/firewall/server.js"
 			}
 		},
+		"./filter": {
+			"import": {
+				"types": "./dist/esm/filter.d.ts",
+				"default": "./dist/esm/filter.js"
+			},
+			"require": {
+				"types": "./dist/cjs/filter.d.ts",
+				"default": "./dist/cjs/filter.js"
+			}
+		},
 		"./package.json": "./package.json"
 	},
 	"files": [
