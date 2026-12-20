@@ -48,6 +48,9 @@ export class HolyTextElement extends ElementBase {
 	private ellipsisSpan?: HTMLSpanElement;
 	private adoptedEllipsis = false;
 	private textNode?: Text;
+	private capturedText?: string;
+	private lastScrubbed?: string;
+	private scrubbing = false;
 	private lastRender?: {
 		kind: 'keep' | 'reveal';
 		value: string;
@@ -59,7 +62,10 @@ export class HolyTextElement extends ElementBase {
 		// Framework hydration can replace a text child without changing an
 		// attribute. Observe only the light DOM, never the closed shadow root.
 		if (typeof MutationObserver !== 'undefined') {
-			this.observer ??= new MutationObserver(() => this.reveal());
+			this.observer ??= new MutationObserver(() => {
+				if (this.scrubbing) return;
+				this.reveal();
+			});
 			this.observer.observe(this, {
 				childList: true,
 				characterData: true,
@@ -77,12 +83,17 @@ export class HolyTextElement extends ElementBase {
 	}
 
 	private get sourceText(): string {
-		return (
-			this.getAttribute('text') ??
-			this.getAttribute('data-text') ??
-			this.textContent ??
-			''
-		);
+		const attr = this.getAttribute('text') ?? this.getAttribute('data-text');
+		if (attr !== null) return attr;
+		const light = this.textContent ?? '';
+		if (
+			this.lastScrubbed !== undefined &&
+			light === this.lastScrubbed &&
+			this.capturedText !== undefined
+		) {
+			return this.capturedText;
+		}
+		return light;
 	}
 
 	private reveal(): void {
@@ -165,6 +176,21 @@ export class HolyTextElement extends ElementBase {
 			}
 		}
 		this.lastRender = { kind: 'reveal', value, ellipsis: isEllipsis };
+		// Replace plaintext in the light DOM with dashes so document.body.textContent
+		// does not leak unregistered or hydrated text after it moves to the closed root.
+		const masked = makeDashPlaceholder(value);
+		const currentLight = this.textContent ?? '';
+		if (currentLight !== masked && currentLight !== '') {
+			this.capturedText = text;
+			this.scrubbing = true;
+			try {
+				this.textContent = masked;
+				this.lastScrubbed = masked;
+				this.observer?.takeRecords();
+			} finally {
+				this.scrubbing = false;
+			}
+		}
 	}
 }
 

@@ -23,6 +23,7 @@ import {
 	makeDashPlaceholder,
 	resolveHoly,
 } from './render.js';
+import { canAttachShadow, getOrCreateClosedShadow } from './shadow.js';
 
 const ELLIPSIS_HOST_STYLE: CSSProperties = Object.freeze({
 	display: 'inline-block',
@@ -73,12 +74,13 @@ export interface HolyProseProps
 	as?: ElementType;
 	encrypted?: string;
 	children?: string;
-	mode?: 'light' | 'shadow';
+	mode?: 'light' | 'shadow' | 'closed';
 }
 
 /**
- * Long selectable text, revealed into the light DOM or an open shadow root.
- * Unlike HolyText, selection and copying take priority over a closed root.
+ * Long selectable text, revealed into the light DOM, an open shadow root, or a
+ * closed shadow root (`mode="closed"`).
+ * Unlike HolyText, default mode keeps light DOM for selection and copying.
  */
 export const HolyProse = memo(function HolyProse({
 	as: Component = 'span',
@@ -108,7 +110,14 @@ export const HolyProse = memo(function HolyProse({
 			}
 			return;
 		}
-		if (mode === 'shadow') {
+		if (mode === 'closed') {
+			if (!shadow.current) {
+				shadow.current = getOrCreateClosedShadow(host);
+			}
+			if (shadow.current && shadow.current.textContent !== result.plaintext) {
+				shadow.current.textContent = result.plaintext;
+			}
+		} else if (mode === 'shadow') {
 			if (!shadow.current) shadow.current = host.attachShadow({ mode: 'open' });
 			if (shadow.current.textContent !== result.plaintext) {
 				shadow.current.textContent = result.plaintext;
@@ -275,7 +284,7 @@ export const HolyDomText = memo(function HolyDomText({
 	className = '',
 	style,
 	...props
-}: HolyDomTextProps) {
+}: HolyDomTextProps): ReactNode {
 	const content = text ?? children ?? '';
 	const cipher = cipherFor(content, ciphertext ?? encrypted);
 	const host = useRef<HTMLElement | null>(null);
@@ -286,8 +295,9 @@ export const HolyDomText = memo(function HolyDomText({
 		adopted: boolean;
 	} | null>(null);
 	const lastText = useRef<string | undefined>(undefined);
+	const mustWrap = typeof Component === 'string' && !canAttachShadow(Component);
 	useEffect(() => {
-		if (!host.current) return;
+		if (mustWrap || !host.current) return;
 		const resolved = resolveHoly(content, cipher, { revealForBots });
 		if (resolved.kind === 'keep') {
 			if (shadow.current) {
@@ -309,8 +319,10 @@ export const HolyDomText = memo(function HolyDomText({
 			}
 			return;
 		}
-		if (!shadow.current)
-			shadow.current = host.current.attachShadow({ mode: 'closed' });
+		if (!shadow.current) {
+			shadow.current = getOrCreateClosedShadow(host.current);
+		}
+		if (!shadow.current) return;
 		if (!ellipsis) {
 			if (ellipsisNodes.current) {
 				if (
@@ -351,7 +363,20 @@ export const HolyDomText = memo(function HolyDomText({
 			ellipsisNodes.current = { style: styleEl, span: spanEl, adopted: false };
 		}
 		lastText.current = resolved.plaintext;
-	}, [content, cipher, ellipsis, revealForBots]);
+	}, [mustWrap, content, cipher, ellipsis, revealForBots]);
+	if (mustWrap) {
+		return createElement(
+			Component,
+			{ ...props, className, style },
+			createElement(HolyDomText, {
+				as: 'span',
+				text: content,
+				ciphertext: cipher,
+				ellipsis,
+				revealForBots,
+			}),
+		);
+	}
 	const hostStyle = ellipsis
 		? style
 			? { ...ELLIPSIS_HOST_STYLE, ...style }

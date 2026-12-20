@@ -8,11 +8,16 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { transform } from '@astrojs/compiler';
 import {
+	auditLightDomLeaks,
+	canAttachShadow,
+	cloakSubtree,
 	defineCloakElements,
 	fromBase64,
 	getObfuscatedCiphertext,
+	getOrCreateClosedShadow,
 	holyDecrypt,
 	holyDecryptJson,
+	installShadowCloak,
 	linkElementProps,
 	loadDecryptionKey,
 	makeDashPlaceholder,
@@ -21,6 +26,7 @@ import {
 	setCloakRoot,
 	setCloakStringMapProvider,
 	setupCloakFlash,
+	SHADOW_HOST_TAGS,
 	textElementProps,
 	toBase64,
 } from '@sysce/estrogen/cloak';
@@ -1078,4 +1084,422 @@ test('setupCloakFlash flashes on load and Ctrl+E and dismisses after page ready 
 		if (!originalWin) delete globalThis.window;
 		else Object.defineProperty(globalThis, 'window', originalWin);
 	}
+});
+
+test('canAttachShadow and SHADOW_HOST_TAGS match the DOM spec', () => {
+	assert.equal(SHADOW_HOST_TAGS.has('span'), true);
+	assert.equal(SHADOW_HOST_TAGS.has('div'), true);
+	assert.equal(canAttachShadow('SPAN'), true);
+	assert.equal(canAttachShadow('h1'), true);
+	assert.equal(canAttachShadow('holy-text'), true);
+	assert.equal(canAttachShadow('custom-card'), true);
+	assert.equal(canAttachShadow('li'), false);
+	assert.equal(canAttachShadow('a'), false);
+	assert.equal(canAttachShadow('button'), false);
+	assert.equal(canAttachShadow('option'), false);
+	assert.equal(canAttachShadow('input'), false);
+	assert.equal(canAttachShadow('label'), false);
+	assert.equal(canAttachShadow('strong'), false);
+});
+
+test('HolyDomText wraps non-shadowable tags and reuses cached closed shadow roots', async () => {
+	const { HolyDomText } = await import('@sysce/estrogen/cloak/react');
+	const liHtml = renderToStaticMarkup(
+		createElement(HolyDomText, {
+			as: 'li',
+			className: 'nav-item',
+			text: 'Scramjet',
+			ciphertext: 'cipher',
+		}),
+	);
+	assert.match(liHtml, /^<li class="nav-item"><span /);
+	assert.match(liHtml, /data-ectext="cipher"/);
+	assert.doesNotMatch(liHtml, /Scramjet/);
+	assert.match(liHtml, /--------/);
+
+	const btnHtml = renderToStaticMarkup(
+		createElement(HolyDomText, {
+			as: 'button',
+			className: 'engine-btn',
+			text: 'Scramjet v3',
+			ciphertext: 'cipher2',
+		}),
+	);
+	assert.match(btnHtml, /^<button class="engine-btn"><span /);
+	assert.doesNotMatch(btnHtml, /Scramjet/);
+
+	let attachCalls = 0;
+	const fakeShadow = { textContent: '' };
+	const fakeHost = {
+		attachShadow({ mode }) {
+			assert.equal(mode, 'closed');
+			attachCalls++;
+			if (attachCalls > 1) throw new Error('already has shadow root');
+			return fakeShadow;
+		},
+	};
+	const first = getOrCreateClosedShadow(fakeHost);
+	const second = getOrCreateClosedShadow(fakeHost);
+	assert.equal(first, fakeShadow);
+	assert.equal(second, fakeShadow);
+	assert.equal(attachCalls, 1);
+
+	const throwingHost = {
+		attachShadow() {
+			throw new Error('NotSupportedError');
+		},
+	};
+	assert.equal(getOrCreateClosedShadow(throwingHost), null);
+});
+
+test('HolyProse mode="closed" writes plaintext into a closed shadow root', async () => {
+	const { HolyProse } = await import('@sysce/estrogen/cloak/react');
+	const session = createEncryptionSession();
+	const cipher = encryptText('Scramjet prose secret', session);
+	const shadow = { textContent: '' };
+	const hostNode = {
+		textContent: makeDashPlaceholder('Scramjet prose secret'),
+		attachShadow({ mode }) {
+			assert.equal(mode, 'closed');
+			return shadow;
+		},
+	};
+	try {
+		setCloakKeyProvider(() => session.combinedKeyBase64);
+		const harness = createReactHookHarness();
+		const el = harness.render(() =>
+			HolyProse.type({
+				as: 'p',
+				text: 'Scramjet prose secret',
+				ciphertext: cipher,
+				mode: 'closed',
+			}),
+		);
+		el.props.ref.current = hostNode;
+		harness.flushEffects();
+		assert.equal(shadow.textContent, 'Scramjet prose secret');
+		assert.equal(hostNode.textContent, '-------- ----- ------');
+	} finally {
+		setCloakKeyProvider(undefined);
+	}
+});
+
+test('HolyTextElement scrubs light-DOM plaintext after reveal and re-scrubs on hydration update', async () => {
+	const originalHTMLElement = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'HTMLElement',
+	);
+	const originalCustomElements = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'customElements',
+	);
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const originalMO = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'MutationObserver',
+	);
+	const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+	let observerCb;
+	class FakeMutationObserver {
+		constructor(cb) {
+			observerCb = cb;
+		}
+		observe() {}
+		disconnect() {}
+		takeRecords() {
+			return [];
+		}
+	}
+
+	class FakeHTMLElement {
+		constructor() {
+			this.attrs = new Map();
+			this.textContent = '';
+			this.isConnected = true;
+			this.shadow = null;
+		}
+		getAttribute(name) {
+			return this.attrs.get(name) ?? null;
+		}
+		hasAttribute(name) {
+			return this.attrs.has(name);
+		}
+		attachShadow({ mode }) {
+			assert.equal(mode, 'closed');
+			this.shadow = {
+				textNode: null,
+				adoptedStyleSheets: [],
+				get text() {
+					return this.textNode ? this.textNode.data : '';
+				},
+				replaceChildren(node) {
+					this.textNode = node;
+				},
+			};
+			return this.shadow;
+		}
+	}
+
+	try {
+		Object.defineProperty(globalThis, 'HTMLElement', {
+			value: FakeHTMLElement,
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(globalThis, 'customElements', {
+			value: {
+				get: () => undefined,
+				define: () => {},
+			},
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(globalThis, 'document', {
+			value: {
+				getElementById: () => null,
+				createTextNode(data) {
+					return { data };
+				},
+			},
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(globalThis, 'MutationObserver', {
+			value: FakeMutationObserver,
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(globalThis, 'navigator', {
+			value: { webdriver: false },
+			configurable: true,
+			writable: true,
+		});
+
+		const { HolyTextElement } = await import(
+			`../dist/esm/cloak/elements.js?scrub=${Date.now()}`
+		);
+		const el = new HolyTextElement();
+		el.textContent = 'Scramjet';
+		el.connectedCallback();
+		assert.equal(el.shadow.text, 'Scramjet');
+		assert.equal(
+			el.textContent,
+			'--------',
+			'light DOM must be scrubbed to dashes after reveal',
+		);
+
+		el.textContent = 'Hydrated';
+		observerCb();
+		assert.equal(el.shadow.text, 'Hydrated');
+		assert.equal(el.textContent, '--------');
+	} finally {
+		if (!originalHTMLElement) delete globalThis.HTMLElement;
+		else Object.defineProperty(globalThis, 'HTMLElement', originalHTMLElement);
+		if (!originalCustomElements) delete globalThis.customElements;
+		else
+			Object.defineProperty(
+				globalThis,
+				'customElements',
+				originalCustomElements,
+			);
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+		if (!originalMO) delete globalThis.MutationObserver;
+		else Object.defineProperty(globalThis, 'MutationObserver', originalMO);
+		if (!originalNav) delete globalThis.navigator;
+		else Object.defineProperty(globalThis, 'navigator', originalNav);
+	}
+});
+
+test('cloakSubtree, installShadowCloak, and auditLightDomLeaks scrub leaks safely', () => {
+	const originalDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+	const originalMO = Object.getOwnPropertyDescriptor(
+		globalThis,
+		'MutationObserver',
+	);
+
+	class FakeText {
+		constructor(data, parent = null) {
+			this.nodeType = 3;
+			this.data = data;
+			this.parentNode = parent;
+			this.parentElement = parent;
+			this.childNodes = [];
+		}
+	}
+
+	class FakeElement {
+		constructor(tagName, attrs = {}) {
+			this.nodeType = 1;
+			this.tagName = tagName.toUpperCase();
+			this.attrs = new Map(Object.entries(attrs));
+			this.childNodes = [];
+			this.parentNode = null;
+			this.parentElement = null;
+			this.shadow = null;
+			this.contentEditable = 'inherit';
+		}
+		hasAttribute(name) {
+			return this.attrs.has(name);
+		}
+		setAttribute(name, value) {
+			this.attrs.set(name, value);
+		}
+		getAttribute(name) {
+			return this.attrs.get(name) ?? null;
+		}
+		appendChild(child) {
+			child.parentNode = this;
+			child.parentElement = this;
+			this.childNodes.push(child);
+			return child;
+		}
+		replaceChild(newChild, oldChild) {
+			const idx = this.childNodes.indexOf(oldChild);
+			if (idx >= 0) {
+				newChild.parentNode = this;
+				newChild.parentElement = this;
+				this.childNodes[idx] = newChild;
+			}
+			return oldChild;
+		}
+		get textContent() {
+			return this.childNodes
+				.map((c) => (c.nodeType === 3 ? c.data : c.textContent))
+				.join('');
+		}
+		set textContent(value) {
+			this.childNodes = [];
+			if (value) this.appendChild(new FakeText(value, this));
+		}
+		attachShadow({ mode }) {
+			assert.equal(mode, 'closed');
+			this.shadow = {
+				textNode: null,
+				get text() {
+					return this.textNode ? this.textNode.data : '';
+				},
+				replaceChildren(node) {
+					this.textNode = node;
+				},
+			};
+			return this.shadow;
+		}
+	}
+
+	let observerCb;
+	class FakeMO {
+		constructor(cb) {
+			observerCb = cb;
+		}
+		observe() {}
+		disconnect() {}
+		takeRecords() {
+			return [];
+		}
+	}
+
+	const body = new FakeElement('body');
+	const span = new FakeElement('span');
+	const spanText = new FakeText('Scramjet');
+	span.appendChild(spanText);
+	body.appendChild(span);
+
+	const button = new FakeElement('button');
+	button.appendChild(new FakeText('Scramjet v3'));
+	body.appendChild(button);
+
+	const script = new FakeElement('script');
+	script.appendChild(new FakeText('const engine = "scramjet";'));
+	body.appendChild(script);
+
+	const style = new FakeElement('style');
+	style.appendChild(new FakeText('/* scramjet */'));
+	body.appendChild(style);
+
+	const option = new FakeElement('option');
+	option.appendChild(new FakeText('Scramjet option'));
+	body.appendChild(option);
+
+	const optOut = new FakeElement('div', { 'data-estrogen-no-cloak': '' });
+	optOut.appendChild(new FakeText('Scramjet optout'));
+	body.appendChild(optOut);
+
+	try {
+		Object.defineProperty(globalThis, 'document', {
+			value: {
+				body,
+				createElement: (tag) => new FakeElement(tag),
+				createTextNode: (data) => new FakeText(data),
+			},
+			configurable: true,
+			writable: true,
+		});
+		Object.defineProperty(globalThis, 'MutationObserver', {
+			value: FakeMO,
+			configurable: true,
+			writable: true,
+		});
+
+		const before = auditLightDomLeaks(body, ['scramjet']);
+		assert.equal(before.length, 6);
+		assert.equal(before.filter((l) => l.kind === 'script').length, 1);
+		assert.equal(before.filter((l) => l.kind === 'style').length, 1);
+
+		const handle = installShadowCloak({ root: body, patterns: ['scramjet'] });
+		assert.equal(span.shadow.text, 'Scramjet');
+		assert.equal(span.childNodes[0], spanText, 'same Text node stays in place');
+		assert.equal(spanText.data, '');
+
+		assert.equal(button.childNodes[0].tagName, 'SPAN');
+		assert.equal(
+			button.childNodes[0].hasAttribute('data-estrogen-cloaked'),
+			true,
+		);
+		assert.equal(button.childNodes[0].shadow.text, 'Scramjet v3');
+		assert.equal(button.textContent, '');
+
+		assert.equal(script.textContent, 'const engine = "scramjet";');
+		assert.equal(style.textContent, '/* scramjet */');
+		assert.equal(option.textContent, 'Scramjet option');
+		assert.equal(optOut.textContent, 'Scramjet optout');
+
+		// Simulate characterData mutation on the in-place text node.
+		spanText.data = 'Scramjet updated';
+		observerCb([{ type: 'characterData', target: spanText }]);
+		assert.equal(span.shadow.text, 'Scramjet updated');
+		assert.equal(spanText.data, '');
+
+		assert.equal(cloakSubtree(body, { patterns: ['scramjet'] }), 0);
+		handle.disconnect();
+	} finally {
+		if (!originalDoc) delete globalThis.document;
+		else Object.defineProperty(globalThis, 'document', originalDoc);
+		if (!originalMO) delete globalThis.MutationObserver;
+		else Object.defineProperty(globalThis, 'MutationObserver', originalMO);
+	}
+});
+
+test('cloakStringsMarkup removes its own script element when document is present', () => {
+	const session = createEncryptionSession();
+	const map = buildEncryptedStringMap(session, ['Scramjet']);
+	const markup = cloakStringsMarkup(map);
+	let removed = false;
+	const context = {
+		window: {},
+		document: {
+			currentScript: {
+				remove() {
+					removed = true;
+				},
+			},
+		},
+	};
+	runInNewContext(markup.slice(8, -9), context);
+	assert.equal(
+		context.window.__ESTROGEN_CLOAK_STRINGS__.Scramjet,
+		map.Scramjet,
+	);
+	assert.equal(removed, true);
 });

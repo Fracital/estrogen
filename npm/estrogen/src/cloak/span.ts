@@ -2,6 +2,7 @@
 // as encrypted text and link hosts. Keep that DOM contract for site migrations
 // without changing the default <holy-text> and <holy-link> components.
 import { holyDecrypt, isLikelyBot } from './decrypt.js';
+import { makeDashPlaceholder } from './render.js';
 
 export type SpanNavigate = (href: string) => void | Promise<void>;
 
@@ -41,6 +42,10 @@ export function revealSpanText(root: ParentNode = document): void {
 			if (textValues.get(host) !== plaintext) {
 				shadow.replaceChildren(document.createTextNode(plaintext));
 				textValues.set(host, plaintext);
+			}
+			if (typeof host.textContent === 'string' && host.textContent !== '') {
+				const masked = makeDashPlaceholder(plaintext);
+				if (host.textContent !== masked) host.textContent = masked;
 			}
 			host.removeAttribute('data-ectext');
 		} catch {

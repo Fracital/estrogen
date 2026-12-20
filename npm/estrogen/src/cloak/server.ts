@@ -81,7 +81,7 @@ export function cloakStringsMarkup(map: Record<string, string>): string {
 		.replace(/&/g, '\\u0026')
 		.replace(/\u2028/g, '\\u2028')
 		.replace(/\u2029/g, '\\u2029');
-	return `<script>window.__ESTROGEN_CLOAK_STRINGS__=${json}</script>`;
+	return `<script>window.__ESTROGEN_CLOAK_STRINGS__=${json};typeof document!=='undefined'&&document.currentScript&&document.currentScript.remove()</script>`;
 }
 
 /** A <holy-text> element: dash placeholder in the light DOM, real text as ciphertext. */

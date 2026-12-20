@@ -47,3 +47,16 @@ export type {
 	CloakFlashHotkey,
 	CloakFlashOptions,
 } from './flash.js';
+export {
+	auditLightDomLeaks,
+	canAttachShadow,
+	cloakSubtree,
+	getOrCreateClosedShadow,
+	installShadowCloak,
+	SHADOW_HOST_TAGS,
+} from './shadow.js';
+export type {
+	LightDomLeak,
+	ShadowCloakHandle,
+	ShadowCloakOptions,
+} from './shadow.js';
