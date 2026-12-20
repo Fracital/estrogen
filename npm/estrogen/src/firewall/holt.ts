@@ -16,6 +16,37 @@ export interface HoltBrowserDetection {
 	env?: Record<string, unknown>;
 }
 
+export interface HoltGateResponse {
+	decision?: 'allow' | 'challenge' | 'cover' | string;
+	action?: 'allow' | 'challenge' | 'cover' | string;
+	status?: 'allow' | 'challenge' | 'cover' | string;
+	decoy?: boolean;
+	held?: boolean;
+	pinned?: number;
+	token?: string;
+	pass?: string;
+	passToken?: string;
+	nonce?: string;
+	salt?: string;
+	rounds?: number;
+}
+
+export interface HoltScoreResult {
+	score: number;
+	riskLevel: string;
+	recommendedAction: 'allow' | 'challenge' | 'cover' | string;
+	teacherDetected: boolean;
+	held: boolean;
+	pinned: number;
+	botFlags: number;
+}
+
+export interface HoltSiteVerifyResult {
+	success: boolean;
+	purpose?: string;
+	error?: string;
+}
+
 export interface HoltClientGlobal {
 	version: string;
 	detect(opts?: { timeoutMs?: number }): Promise<HoltBrowserDetection>;
@@ -28,7 +59,7 @@ export interface HoltClientGlobal {
 		timeoutMs?: number;
 	}): Promise<HoltUnblockedResult>;
 	botFlags(gpu?: string): number;
-	runGate?(opts?: { apiBase?: string; timeoutMs?: number }): Promise<unknown>;
+	runGate?(opts?: { apiBase?: string; timeoutMs?: number }): Promise<HoltGateResponse>;
 	mintWispTicket?(opts?: {
 		apiBase?: string;
 		ttlSec?: number;
@@ -203,7 +234,7 @@ export async function detectFilter(
 }
 
 /**
- * Rank candidate URLs against Holt's live 15-vendor filter engine
+ * Rank candidate URLs against Holt's live 43-vendor filter engine
  * (`POST /_holt/api/filter/unblocked`), automatically probing installed filter
  * extensions in browser environments so users receive verified unblocked links.
  */
@@ -244,4 +275,53 @@ export async function findUnblockedLinks(
 		data.detection = browserDet;
 	}
 	return data;
+}
+
+/**
+ * Score a client against Holt's risk engine (`POST /_holt/api/t/score`).
+ */
+export async function scoreClient(
+	opts: HoltRequestOptions & {
+		extensions?: string[];
+		botFlags?: number;
+		referer?: string;
+		userAgent?: string;
+	} = {},
+): Promise<HoltScoreResult> {
+	const base = normalizeBase(opts.apiBase);
+	const fetchFn = getFetch(opts.fetch);
+	const res = await fetchFn(`${base}/_holt/api/t/score`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({
+			extensions: opts.extensions ?? [],
+			botFlags: opts.botFlags ?? 0,
+			referer: opts.referer ?? '',
+			userAgent: opts.userAgent ?? '',
+		}),
+	});
+	if (!res.ok) {
+		throw new Error(`holt: score request failed with HTTP ${res.status}`);
+	}
+	return (await res.json()) as HoltScoreResult;
+}
+
+/**
+ * Verify a pass token minted by `/_holt/api/t/f` via `POST /_holt/api/t/siteverify`.
+ */
+export async function verifyPassToken(
+	passToken: string,
+	opts: HoltRequestOptions = {},
+): Promise<HoltSiteVerifyResult> {
+	const base = normalizeBase(opts.apiBase);
+	const fetchFn = getFetch(opts.fetch);
+	const res = await fetchFn(`${base}/_holt/api/t/siteverify`, {
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify({ passToken }),
+	});
+	if (!res.ok) {
+		throw new Error(`holt: siteverify request failed with HTTP ${res.status}`);
+	}
+	return (await res.json()) as HoltSiteVerifyResult;
 }
