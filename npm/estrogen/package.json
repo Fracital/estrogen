@@ -216,6 +216,26 @@
 				"default": "./dist/cjs/filter.js"
 			}
 		},
+		"./email": {
+			"import": {
+				"types": "./dist/esm/email/index.d.ts",
+				"default": "./dist/esm/email/index.js"
+			},
+			"require": {
+				"types": "./dist/cjs/email/index.d.ts",
+				"default": "./dist/cjs/email/index.js"
+			}
+		},
+		"./email/server": {
+			"import": {
+				"types": "./dist/esm/email/server.d.ts",
+				"default": "./dist/esm/email/server.js"
+			},
+			"require": {
+				"types": "./dist/cjs/email/server.d.ts",
+				"default": "./dist/cjs/email/server.js"
+			}
+		},
 		"./package.json": "./package.json"
 	},
 	"files": [
@@ -232,6 +252,7 @@
 		"typecheck": "tsc -p tsconfig.json",
 		"test:cloak": "npm run build && node --test test/cloak.test.mjs test/cloak-span.test.mjs",
 		"test:firewall": "npm run build && node --test test/firewall.test.mjs",
+		"test:email": "npm run build && node --test test/email.test.mjs",
 		"test:function-source": "npm run build && node --test test/function-source-warning.test.mjs",
 		"test:vendor": "npm run build && node --test test/vendor.test.mjs",
 		"test:resolve": "npm run build && node --test test/resolve-binary.test.mjs test/launcher-loop.test.mjs",

@@ -59,7 +59,10 @@ export interface HoltClientGlobal {
 		timeoutMs?: number;
 	}): Promise<HoltUnblockedResult>;
 	botFlags(gpu?: string): number;
-	runGate?(opts?: { apiBase?: string; timeoutMs?: number }): Promise<HoltGateResponse>;
+	runGate?(opts?: {
+		apiBase?: string;
+		timeoutMs?: number;
+	}): Promise<HoltGateResponse>;
 	mintWispTicket?(opts?: {
 		apiBase?: string;
 		ttlSec?: number;
