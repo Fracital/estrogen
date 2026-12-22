@@ -139,7 +139,6 @@ export const FIREWALL_PAGE_CSS =
 export function renderWidgetMarkup(opts?: FirewallWidgetMarkupOptions): string {
 	const status = opts?.status ?? 'verifying';
 	const theme = opts?.theme ?? 'dark';
-	const brandName = escapeHtml(opts?.brandName ?? 'Estrogen');
 	const verifyLabel = escapeHtml(opts?.verifyLabel ?? 'Verify you are human');
 	const verifyingLabel = escapeHtml(opts?.verifyingLabel ?? 'Verifying...');
 	const successLabel = escapeHtml(opts?.successLabel ?? 'Success!');

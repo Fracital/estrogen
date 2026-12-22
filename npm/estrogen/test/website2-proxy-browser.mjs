@@ -44,7 +44,7 @@ try {
 			for (const frame of page.frames()) {
 				if (frame === page.mainFrame()) continue;
 				try {
-					const title = await frame.title();
+					await frame.title();
 					const text = await frame.locator('body').innerText({ timeout: 250 });
 					finalUrl = frame.url();
 					snippet = text.slice(0, 200);

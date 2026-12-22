@@ -331,6 +331,7 @@ try {
 			const stats = await page.evaluate(() => {
 				const d = Object.getOwnPropertyDescriptor(window, 'Stats');
 				return {
+					// estrogen-disable-next-line no-undef
 					name: Stats.name,
 					type: typeof Stats,
 					writable: d.writable,
@@ -351,7 +352,9 @@ try {
 				await page.keyboard.press(key);
 			await page.waitForTimeout(350);
 			const tetrisRuntime = await page.evaluate(() => ({
+				// estrogen-disable-next-line no-undef
 				active: playing === true,
+				// estrogen-disable-next-line no-undef
 				piece: !!current,
 				stats: typeof stats.update,
 				canvas: !!document.getElementById('canvas')?.getContext('2d'),

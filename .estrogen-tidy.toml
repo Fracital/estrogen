@@ -1,0 +1,8 @@
+[tidy.prose]
+ignore_files = ["AGENTS.md", "scripts/ci-step.mjs"]
+attribution_ignore_files = [
+  "AGENTS.md",
+  "CLAUDE.md",
+  "scripts/check-prose.mjs",
+  "scripts/ci-step.mjs",
+]

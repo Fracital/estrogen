@@ -12,9 +12,11 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { check, fmt, lint, tidy } from '@sysce/estrogen';
 
-const binPath = resolve(
-	fileURLToPath(new URL('../../../target/debug/estrogen', import.meta.url)),
-);
+const binPath =
+	process.env.ESTROGEN_BIN ||
+	resolve(
+		fileURLToPath(new URL('../../../target/debug/estrogen', import.meta.url)),
+	);
 
 test(
 	'estrogen tidy, fmt, lint, and check run via Node API',
