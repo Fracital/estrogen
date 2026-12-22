@@ -1,23 +1,18 @@
 {
-  "steps": [
-    "format",
-    "lint",
-    "prose",
-    "build",
-    "test"
-  ],
-  "targets": [
-    "linux-x64",
-    "windows-x64"
-  ],
-  "defaultBranch": "main",
-  "autoShip": false,
-  "sandbox": true,
-  "commands": {
-    "format": "node scripts/ci-step.mjs format --check",
-    "lint": "node scripts/ci-step.mjs lint",
-    "prose": "node scripts/ci-step.mjs prose",
-    "build": "node scripts/ci-step.mjs build",
-    "test": "node scripts/ci-step.mjs test"
-  }
+	"steps": ["format", "lint", "prose", "build", "test"],
+	"targets": ["linux-x64", "windows-x64"],
+	"defaultBranch": "main",
+	"autoShip": false,
+	"sandbox": true,
+	"runner": {
+		"prefer": "devbox",
+		"fallback": "devbox"
+	},
+	"commands": {
+		"format": "node scripts/ci-step.mjs format --check",
+		"lint": "node scripts/ci-step.mjs lint",
+		"prose": "node scripts/ci-step.mjs prose",
+		"build": "node scripts/ci-step.mjs build",
+		"test": "node scripts/ci-step.mjs test"
+	}
 }
