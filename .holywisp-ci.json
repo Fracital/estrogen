@@ -1,0 +1,16 @@
+{
+  "steps": [
+    "format",
+    "lint",
+    "prose",
+    "build",
+    "test"
+  ],
+  "targets": [
+    "linux-x64",
+    "windows-x64"
+  ],
+  "defaultBranch": "main",
+  "autoShip": false,
+  "sandbox": true
+}
