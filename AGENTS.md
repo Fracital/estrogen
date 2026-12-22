@@ -61,6 +61,19 @@ Before handing work off: `cargo build`, `cargo test`, and
 `cargo clippy --all-targets -- -D warnings` green; the npm package typechecks
 (`npm --prefix npm/estrogen run typecheck`); and `npm run format:check` passes.
 
+## Publishing (npm and pm.eli.gift)
+
+When shipping or publishing `@sysce/estrogen`, publish to both registries:
+
+- `npmjs.org`: wait for `.github/workflows/ci.yml` to pass on `main`, then
+  dispatch `.github/workflows/release.yml` on `main` (or push a `v*` tag for a
+  release). Verify with `npm view @sysce/estrogen@nightly version` (or `latest`).
+- `https://pm.eli.gift`: after the local build and checks pass, call
+  `hw_npm_publish` with `dir: "/home/dev/src/estrogen/npm/estrogen"`,
+  `nightly: true`, and `tag: "nightly"` (or `tag: "latest"` for tagged
+  releases). Verify the published version with `hw_npm_info` on
+  `@sysce/estrogen`.
+
 ## Do not hand-edit
 
 - Generated or build output: `target/`, each npm package's `dist/` and `bin/`.
