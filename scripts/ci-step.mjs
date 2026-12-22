@@ -2,7 +2,7 @@
 // Handles both normal developer checkouts and holywisp-ci's bwrap sandbox,
 // where the working copy has no node_modules/ and /home/dev/src/estrogen is
 // mounted read-only.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -32,6 +32,33 @@ function run(cmd, args, opts = {}) {
 	}
 }
 
+function runAsync(cmd, args, opts = {}) {
+	return new Promise((resolveExit) => {
+		const child = spawn(cmd, args, {
+			stdio: 'inherit',
+			cwd: opts.cwd ?? ROOT,
+			env: opts.env ?? process.env,
+		});
+		child.on('error', (err) => {
+			console.error(`ci-step: failed to launch ${cmd}: ${err.message}`);
+			resolveExit(1);
+		});
+		child.on('close', (code) => {
+			resolveExit(code ?? 1);
+		});
+	});
+}
+
+async function runParallel(tasks) {
+	const codes = await Promise.all(
+		tasks.map(([cmd, args, opts]) => runAsync(cmd, args, opts)),
+	);
+	const failed = codes.find((code) => code !== 0);
+	if (failed !== undefined) {
+		process.exit(failed);
+	}
+}
+
 function findPrettier() {
 	return firstExisting([
 		join(ROOT, 'node_modules', '.bin', 'prettier'),
@@ -55,10 +82,10 @@ function findCargo() {
 function findEstrogenBin() {
 	return firstExisting([
 		process.env.ESTROGEN_BIN,
-		join(ROOT, 'target', 'debug', 'estrogen'),
 		join(ROOT, 'target', 'release', 'estrogen'),
-		join(FALLBACK_REPO, 'target', 'debug', 'estrogen'),
+		join(ROOT, 'target', 'debug', 'estrogen'),
 		join(FALLBACK_REPO, 'target', 'release', 'estrogen'),
+		join(FALLBACK_REPO, 'target', 'debug', 'estrogen'),
 	]);
 }
 
@@ -106,7 +133,7 @@ function fallbackProseCheck() {
 	console.log(`ci-step prose: ${files.length} file(s) ok`);
 }
 
-function withNpmNodeModules(fn) {
+async function withNpmNodeModules(fn) {
 	const localMods = join(NPM_DIR, 'node_modules');
 	const fallbackMods = join(FALLBACK_REPO, 'npm', 'estrogen', 'node_modules');
 	let linked = false;
@@ -115,7 +142,7 @@ function withNpmNodeModules(fn) {
 		linked = true;
 	}
 	try {
-		fn();
+		await fn();
 	} finally {
 		if (linked) {
 			rmSync(localMods, { force: true });
@@ -126,78 +153,90 @@ function withNpmNodeModules(fn) {
 const [step, ...rest] = process.argv.slice(2);
 const checkOnly = rest.includes('--check');
 
-if (step === 'format') {
-	const prettier = findPrettier();
-	if (prettier) {
-		run(prettier, [checkOnly ? '--check' : '--write', '.']);
-	} else {
+async function main() {
+	if (step === 'format') {
+		const tasks = [];
+		const prettier = findPrettier();
+		if (prettier) {
+			tasks.push([
+				prettier,
+				[checkOnly ? '--check' : '--write', '--log-level', 'warn', '.'],
+			]);
+		} else {
+			const est = findEstrogenBin();
+			if (!est) {
+				console.error('ci-step format: neither prettier nor estrogen found');
+				process.exit(1);
+			}
+			tasks.push([est, ['fmt', checkOnly ? '--check' : '--write']]);
+		}
+		if (checkOnly) {
+			tasks.push([findCargo(), ['fmt', '--check']]);
+		}
+		await runParallel(tasks);
+	} else if (step === 'lint') {
 		const est = findEstrogenBin();
-		if (!est) {
-			console.error('ci-step format: neither prettier nor estrogen found');
+		if (est) {
+			run(est, ['lint', 'npm/estrogen/src', 'npm/estrogen/test']);
+			return;
+		}
+		const tsc = findTsc();
+		if (!tsc) {
+			console.error('ci-step lint: tsc not found');
 			process.exit(1);
 		}
-		run(est, ['fmt', checkOnly ? '--check' : '--write']);
-	}
-	if (checkOnly) {
-		run(findCargo(), ['fmt', '--check']);
-	}
-} else if (step === 'lint') {
-	const est = findEstrogenBin();
-	if (est) {
-		run(est, ['lint', 'npm/estrogen/src', 'npm/estrogen/test']);
-	} else {
-		run(findCargo(), ['fmt', '--check']);
-	}
-	const tsc = findTsc();
-	if (tsc) {
-		withNpmNodeModules(() => {
-			run(tsc, ['-p', 'tsconfig.json'], { cwd: NPM_DIR });
+		await withNpmNodeModules(async () => {
+			await runParallel([
+				[findCargo(), ['fmt', '--check']],
+				[tsc, ['-p', 'tsconfig.json'], { cwd: NPM_DIR }],
+			]);
+		});
+	} else if (step === 'prose') {
+		const est = findEstrogenBin();
+		if (est) {
+			run(est, ['check', '--prose']);
+		} else {
+			fallbackProseCheck();
+		}
+	} else if (step === 'build') {
+		const tsc = findTsc();
+		if (!tsc) {
+			console.error('ci-step build: tsc not found');
+			process.exit(1);
+		}
+		await withNpmNodeModules(async () => {
+			rmSync(join(NPM_DIR, 'dist'), { recursive: true, force: true });
+			await runParallel([
+				[tsc, ['-p', 'tsconfig.esm.json'], { cwd: NPM_DIR }],
+				[tsc, ['-p', 'tsconfig.cjs.json'], { cwd: NPM_DIR }],
+			]);
+			run(process.execPath, ['scripts/fixup.mjs'], { cwd: NPM_DIR });
+		});
+	} else if (step === 'test') {
+		const est = findEstrogenBin();
+		const env = est
+			? { ...process.env, ESTROGEN_BIN: resolve(est) }
+			: process.env;
+		await withNpmNodeModules(async () => {
+			run(
+				process.execPath,
+				[
+					'--test',
+					'test/cloak.test.mjs',
+					'test/cloak-span.test.mjs',
+					'test/firewall.test.mjs',
+					'test/email.test.mjs',
+					'test/tidy.test.mjs',
+				],
+				{ cwd: NPM_DIR, env },
+			);
 		});
 	} else {
-		console.error('ci-step lint: tsc not found');
-		process.exit(1);
-	}
-} else if (step === 'prose') {
-	const est = findEstrogenBin();
-	if (est) {
-		run(est, ['check', '--prose']);
-	} else {
-		fallbackProseCheck();
-	}
-} else if (step === 'build') {
-	const tsc = findTsc();
-	if (!tsc) {
-		console.error('ci-step build: tsc not found');
-		process.exit(1);
-	}
-	withNpmNodeModules(() => {
-		rmSync(join(NPM_DIR, 'dist'), { recursive: true, force: true });
-		run(tsc, ['-p', 'tsconfig.esm.json'], { cwd: NPM_DIR });
-		run(tsc, ['-p', 'tsconfig.cjs.json'], { cwd: NPM_DIR });
-		run(process.execPath, ['scripts/fixup.mjs'], { cwd: NPM_DIR });
-	});
-} else if (step === 'test') {
-	const est = findEstrogenBin();
-	const env = est
-		? { ...process.env, ESTROGEN_BIN: resolve(est) }
-		: process.env;
-	withNpmNodeModules(() => {
-		run(
-			process.execPath,
-			[
-				'--test',
-				'test/cloak.test.mjs',
-				'test/cloak-span.test.mjs',
-				'test/firewall.test.mjs',
-				'test/email.test.mjs',
-				'test/tidy.test.mjs',
-			],
-			{ cwd: NPM_DIR, env },
+		console.error(
+			'usage: node scripts/ci-step.mjs <format [--check]|lint|prose|build|test>',
 		);
-	});
-} else {
-	console.error(
-		'usage: node scripts/ci-step.mjs <format [--check]|lint|prose|build|test>',
-	);
-	process.exit(2);
+		process.exit(2);
+	}
 }
+
+await main();
