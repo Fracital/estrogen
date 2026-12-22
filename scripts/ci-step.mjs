@@ -46,6 +46,12 @@ function findTsc() {
 	]);
 }
 
+function findCargo() {
+	return (
+		firstExisting(['/home/dev/.cargo/bin/cargo', process.env.CARGO]) ?? 'cargo'
+	);
+}
+
 function findEstrogenBin() {
 	return firstExisting([
 		process.env.ESTROGEN_BIN,
@@ -133,14 +139,14 @@ if (step === 'format') {
 		run(est, ['fmt', checkOnly ? '--check' : '--write']);
 	}
 	if (checkOnly) {
-		run('cargo', ['fmt', '--check']);
+		run(findCargo(), ['fmt', '--check']);
 	}
 } else if (step === 'lint') {
 	const est = findEstrogenBin();
 	if (est) {
 		run(est, ['lint', 'npm/estrogen/src', 'npm/estrogen/test']);
 	} else {
-		run('cargo', ['fmt', '--check']);
+		run(findCargo(), ['fmt', '--check']);
 	}
 	const tsc = findTsc();
 	if (tsc) {
