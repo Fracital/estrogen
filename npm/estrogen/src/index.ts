@@ -37,3 +37,17 @@ export {
 	binSubpath,
 	resolveBinaryPath,
 } from './resolve-binary.js';
+export { check, fmt, lint, tidy } from './tidy.js';
+export type {
+	BaseTidyOptions,
+	CheckOptions,
+	CheckReport,
+	FmtOptions,
+	FmtReport,
+	LintOptions,
+	LintReport,
+	TidyDiagnostic,
+	TidyOptions,
+	TidyReport,
+	TidySeverity,
+} from './tidy.js';

@@ -751,6 +751,7 @@ dependencies = [
  "estrogen-core",
  "notify",
  "notify-debouncer-mini",
+ "serde_json",
 ]
 
 [[package]]

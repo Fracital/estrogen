@@ -72,6 +72,8 @@ pub mod realm;
 pub mod report;
 pub mod site;
 mod sourcemap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod tidy;
 pub mod tsx;
 mod vendor;
 pub mod vm;

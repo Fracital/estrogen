@@ -16,6 +16,7 @@ estrogen-core = { path = "../estrogen-core" }
 clap = { version = "4", features = ["derive"] }
 notify = "6"
 notify-debouncer-mini = "0.4"
+serde_json.workspace = true
 
 [dev-dependencies]
 clap = { version = "4", features = ["derive"] }

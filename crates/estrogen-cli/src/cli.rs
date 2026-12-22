@@ -36,8 +36,152 @@ pub enum Command {
     Build {
         /// Flags for the build run.
         #[command(flatten)]
-        common: Common,
+        common: Box<Common>,
     },
+    /// Lint JavaScript and TypeScript files with the native OXC linter.
+    Lint(LintArgs),
+    /// Format source files and sort imports deterministically.
+    Fmt(FmtArgs),
+    /// Run repo hygiene checks (prose/slop, commit messages, and changelog fragments).
+    Check(CheckArgs),
+    /// Run fmt, lint, and check together in one fast pass.
+    Tidy(TidyArgs),
+}
+
+/// Arguments for `estrogen lint`.
+#[derive(Debug, Clone, Args)]
+pub struct LintArgs {
+    /// Files or directories to lint (defaults to current directory).
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Apply safe auto-fixes in place.
+    #[arg(long = "fix")]
+    pub fix: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Print nothing when there are no errors.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Explicit estrogen.toml or .estrogen-tidy.toml config file.
+    #[arg(short = 'c', long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+/// Arguments for `estrogen fmt`.
+#[derive(Debug, Clone, Args)]
+pub struct FmtArgs {
+    /// Files or directories to format (defaults to current directory).
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Check whether files are formatted without writing changes (exits 1 if not).
+    #[arg(long = "check")]
+    pub check: bool,
+
+    /// Write formatted files in place (default unless --check is set).
+    #[arg(long = "write")]
+    pub write: bool,
+
+    /// Disable deterministic import sorting for this run.
+    #[arg(long = "no-sort-imports")]
+    pub no_sort_imports: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Print nothing unless files need formatting or errors occur.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Explicit estrogen.toml or .estrogen-tidy.toml config file.
+    #[arg(short = 'c', long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+/// Arguments for `estrogen check`.
+#[derive(Debug, Clone, Args)]
+pub struct CheckArgs {
+    /// Files or directories to check (defaults to current directory).
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Run only the prose/slop check.
+    #[arg(long = "prose")]
+    pub prose: bool,
+
+    /// Run only the changelog fragment check.
+    #[arg(long = "changelog")]
+    pub changelog: bool,
+
+    /// Fold validated changes/*.md fragments into CHANGELOG.md.
+    #[arg(long = "changelog-fold")]
+    pub changelog_fold: bool,
+
+    /// Release heading to fold changelog fragments into (e.g. "0.6.0").
+    #[arg(long = "release", value_name = "VERSION")]
+    pub release: Option<String>,
+
+    /// Show what --changelog-fold would move without writing files.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+
+    /// Check git commit messages in `<base>..<head>` for em dashes and AI attribution.
+    #[arg(long = "commits", num_args = 2, value_names = ["BASE", "HEAD"])]
+    pub commits: Option<Vec<String>>,
+
+    /// Enable strict AGENTS.md slop-word scanning.
+    #[arg(long = "strict-slop")]
+    pub strict_slop: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Print nothing when all checks pass.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Explicit estrogen.toml or .estrogen-tidy.toml config file.
+    #[arg(short = 'c', long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+}
+
+/// Arguments for `estrogen tidy`.
+#[derive(Debug, Clone, Args)]
+pub struct TidyArgs {
+    /// Files or directories to check or fix (defaults to current directory).
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<PathBuf>,
+
+    /// Format files and apply safe lint fixes in place.
+    #[arg(long = "fix")]
+    pub fix: bool,
+
+    /// Enable strict AGENTS.md slop-word scanning.
+    #[arg(long = "strict-slop")]
+    pub strict_slop: bool,
+
+    /// Disable deterministic import sorting for this run.
+    #[arg(long = "no-sort-imports")]
+    pub no_sort_imports: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Print nothing when all checks pass.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Explicit estrogen.toml or .estrogen-tidy.toml config file.
+    #[arg(short = 'c', long = "config", value_name = "FILE")]
+    pub config: Option<PathBuf>,
 }
 
 /// The arguments shared by every run mode.
@@ -255,8 +399,8 @@ impl Cli {
     /// The active flags, from the subcommand or the top-level run.
     pub fn common(&self) -> &Common {
         match &self.command {
-            Some(Command::Build { common }) => common,
-            None => &self.common,
+            Some(Command::Build { common }) => common.as_ref(),
+            _ => &self.common,
         }
     }
 

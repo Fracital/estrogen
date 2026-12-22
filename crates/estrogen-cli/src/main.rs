@@ -8,6 +8,7 @@
 //! nonzero exit.
 
 mod cli;
+mod tidy_cmd;
 mod warning;
 mod watch;
 
@@ -69,6 +70,14 @@ fn main() -> ExitCode {
 /// Load options, run the obfuscator over every directory, print the report, and
 /// return the exit code. Errors come back as a message for `main` to print.
 fn run(cli: &Cli) -> Result<u8, Failed> {
+    match &cli.command {
+        Some(cli::Command::Lint(args)) => return tidy_cmd::handle_lint(args),
+        Some(cli::Command::Fmt(args)) => return tidy_cmd::handle_fmt(args),
+        Some(cli::Command::Check(args)) => return tidy_cmd::handle_check(args),
+        Some(cli::Command::Tidy(args)) => return tidy_cmd::handle_tidy(args),
+        Some(cli::Command::Build { .. }) | None => {}
+    }
+
     let common = cli.common();
     let dirs = cli.dirs();
     if dirs.is_empty() {
