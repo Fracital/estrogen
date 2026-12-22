@@ -12,7 +12,7 @@
 # `estrogen --version` names the nightly. Nothing here bumps the number in
 # Cargo.toml: a release bumps it by hand to the next version right after
 # tagging, since 0.5.4-nightly.* sorts below 0.5.4. A commit is published once
-# (a night with no new commit publishes nothing), and only after ci.yml has
+# (a night with no new commit publishes nothing), and only after holywisp-ci has
 # passed on it.
 #
 # Both modes live in this one file because an npm trusted publisher names one
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: read
+      statuses: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       channel: ${{ steps.version.outputs.channel }}
@@ -128,11 +128,12 @@ jobs:
             echo "publish=true" | tee -a "$GITHUB_OUTPUT"
           fi
 
-      # ci.yml must have passed on this commit before a nightly goes out. It is
-      # waited for while it runs, up to 45 minutes; a query that fails counts
-      # as not finished yet. A cancelled run is fine only when main has moved
-      # on, since the newer commit gets its own nightly.
-      - name: ci passed on this commit
+      # holywisp-ci (https://ci.eli.gift/) must have passed on this commit and
+      # posted a green "holywisp-ci" commit status before a nightly goes out.
+      # Wait while it is pending, up to 45 minutes; a failed API query counts
+      # as not finished yet. An error state (cancelled or superseded) is fine
+      # only when main has moved on, since the newer commit gets its own nightly.
+      - name: holywisp-ci passed on this commit
         id: ci
         if: steps.version.outputs.channel == 'nightly' && steps.fresh.outputs.publish == 'true'
         env:
@@ -141,35 +142,42 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          missing=0
           for _ in $(seq 1 90); do
-            run="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=20" \
-              --jq '[.workflow_runs[] | select(.event == "push")][0] | "\(.status) \(.conclusion) \(.id)"')" ||
-              run="unknown null null"
-            read -r status conclusion id <<<"$run"
-            if [ "$status" = completed ]; then
-              case "$conclusion" in
-                success)
-                  echo "publish=true" | tee -a "$GITHUB_OUTPUT"
-                  ;;
-                cancelled)
-                  head="$(gh api "repos/$REPO/commits/main" --jq .sha)"
-                  if [ "$head" = "$SHA" ]; then
-                    echo "::error::ci on $SHA was cancelled (run $id) and main has not moved"
-                    exit 1
-                  fi
-                  echo "::notice::ci on $SHA was cancelled (run $id), overtaken by $head; nothing to publish"
-                  echo "publish=false" | tee -a "$GITHUB_OUTPUT"
-                  ;;
-                *)
-                  echo "::error::ci on $SHA: $conclusion (run $id)"
+            status="$(gh api "repos/$REPO/commits/$SHA/status" \
+              --jq '[.statuses[] | select(.context == "holywisp-ci")][0] | "\(.state) \(.target_url)"')" ||
+              status="unknown null"
+            read -r state url <<<"$status"
+            case "$state" in
+              success)
+                echo "publish=true" | tee -a "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              error)
+                head="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+                if [ "$head" = "$SHA" ]; then
+                  echo "::error::holywisp-ci on $SHA ended in error ($url) and main has not moved"
                   exit 1
-                  ;;
-              esac
-              exit 0
-            fi
+                fi
+                echo "::notice::holywisp-ci on $SHA ended in error ($url), overtaken by $head; nothing to publish"
+                echo "publish=false" | tee -a "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              failure)
+                echo "::error::holywisp-ci on $SHA: failure ($url)"
+                exit 1
+                ;;
+              null)
+                missing=$((missing + 1))
+                if [ "$missing" -ge 10 ]; then
+                  echo "::error::no holywisp-ci status for $SHA; trigger holywisp-ci on main, then this workflow"
+                  exit 1
+                fi
+                ;;
+            esac
             sleep 30
           done
-          echo "::error::ci on $SHA did not finish in 45 minutes"
+          echo "::error::holywisp-ci on $SHA did not finish in 45 minutes"
           exit 1
 
   # Build one release binary per target on a native runner and hand it to the
