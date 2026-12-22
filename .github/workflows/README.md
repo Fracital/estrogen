@@ -1,32 +1,16 @@
 # CI and release workflows
 
-Two workflows build and ship estrogen.
+Continuous integration runs on `holywisp ci` at `https://ci.eli.gift/`
+(configured in `.holywisp-ci.json`), and GitHub Actions keeps only
+`release.yml` for cross-OS npm OIDC trusted publishing.
 
-## ci.yml
+## holywisp ci
 
-Runs on every push and pull request. One matrix job builds, tests, and lints the
-Rust workspace on each shipped target, each on a native runner:
-
-| Target                    | Runner                           |
-| ------------------------- | -------------------------------- |
-| x86_64-unknown-linux-gnu  | self-hosted, labels `divide, ci` |
-| aarch64-unknown-linux-gnu | ubuntu-24.04-arm                 |
-| x86_64-apple-darwin       | macos-15-intel                   |
-| aarch64-apple-darwin      | macos-14                         |
-| x86_64-pc-windows-msvc    | windows-latest                   |
-
-Native runners mean `cargo test` runs the real binary for each target, not an
-emulated one. The linux arm64 job uses the hosted ubuntu arm runner, which is
-free for public repos; if the repo goes private, switch that row to cross or
-qemu.
-
-Steps per target: checkout, install the stable toolchain plus the target, cargo
-build --release, cargo test, cargo clippy with warnings denied, cargo fmt
---check.
-
-A second job, on the self-hosted runner, runs `npm run format:check`,
-typechecks and builds `npm/estrogen`, and runs its node tests that need no
-browser.
+Runs on every `git push` via `https://ci.eli.gift/webhook/github`.
+`.holywisp-ci.json` runs `format`, `lint`, `prose`, `build`, and `test` inside a
+bwrap sandbox for `linux-x64` and `windows-x64` (and `cross:all` for all five
+targets). Check status with `holywisp ci latest estrogen`,
+`holywisp ci watch <runId>`, or `holywisp ci logs <runId>`.
 
 ## release.yml
 
@@ -39,9 +23,7 @@ trusted publisher names one workflow file per package.
 - Nightly: daily at 06:17 UTC and on manual dispatch, from `main` only. The
   version is `Cargo.toml`'s with the UTC time and the short commit as its
   prerelease, such as `0.5.8-nightly.202611230617.g1a2b3c4`, under the dist-tag
-  `nightly`. A commit some nightly already carries is skipped, and ci.yml must
-  have passed on the commit (the gate waits up to 45 minutes for a running
-  one).
+  `nightly`. A commit some nightly already carries is skipped.
 
 Nothing bumps the number in `Cargo.toml` automatically. After tagging a
 release, bump it by hand to the next version, since `0.5.4-nightly.*` sorts

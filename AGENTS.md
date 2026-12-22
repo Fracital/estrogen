@@ -63,16 +63,21 @@ Before handing work off: `cargo build`, `cargo test`, and
 
 ## Publishing (npm and pm.eli.gift)
 
+CI runs on pure C11 `holywisp ci` at `https://ci.eli.gift/` (configured in
+`.holywisp-ci.json`, triggered automatically on `git push`). Track runs with
+`holywisp ci latest estrogen`, `holywisp ci watch <runId>`, or
+`holywisp ci logs <runId>` (or `hw_ci` in `holywisp-mcp`).
+
 When shipping or publishing `@sysce/estrogen`, publish to both registries:
 
-- `npmjs.org`: wait for `.github/workflows/ci.yml` to pass on `main`, then
-  dispatch `.github/workflows/release.yml` on `main` (or push a `v*` tag for a
+- `npmjs.org`: wait for `holywisp ci` to pass on `main`, then dispatch
+  `.github/workflows/release.yml` on `main` (or push a `v*` tag for a
   release). Verify with `npm view @sysce/estrogen@nightly version` (or `latest`).
 - `https://pm.eli.gift`: after the local build and checks pass, call
   `hw_npm_publish` with `dir: "/home/dev/src/estrogen/npm/estrogen"`,
-  `nightly: true`, and `tag: "nightly"` (or `tag: "latest"` for tagged
-  releases). Verify the published version with `hw_npm_info` on
-  `@sysce/estrogen`.
+  `registry: "https://pm.int.eli.gift"`, `nightly: true`, and `tag: "nightly"`
+  (or `tag: "latest"` for tagged releases), then run `hw_pm_deploy` and verify
+  the published version with `hw_npm_info` on `@sysce/estrogen`.
 
 ## Do not hand-edit
 
